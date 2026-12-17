@@ -57,6 +57,17 @@ pub enum PierStream {
 }
 
 impl PierStream {
+    /// The transport capability this stream carries. The in-process lane
+    /// relay and the network service's relayed socket both carry the Deck's
+    /// QUIC session lane; the hello and the offer check state this and
+    /// nothing else. A new form must name its own capability here.
+    #[must_use]
+    pub const fn transport_capability(&self) -> &'static str {
+        match self {
+            Self::Lanes { .. } | Self::Relayed(_) => arcen_protocol::CAPABILITY_TRANSPORT_QUIC,
+        }
+    }
+
     /// Clones the live QUIC connection for in-process sessions. Relayed
     /// agent sessions receive path signal as injected relay control messages
     /// instead.

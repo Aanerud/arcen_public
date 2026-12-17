@@ -5,6 +5,31 @@
 //! plain data, compiled on every target; the Metal layers that produce them
 //! live in `video_metal_layer` (macOS only).
 
+use arcen_deck_core::present::depth::{
+    effective_output_depth, OutputDepthEvidence, OutputDepthVerdict, PrecisionPath, PresentedDepth,
+};
+use arcen_deck_core::present::PresenterPipeline;
+
+/// The verdict on what a wide Mac stream shows at the glass. The Mac proves
+/// the presenter (the dedicated RGB10A2 layer or the eight-bit fallback) and
+/// nothing else: layer format, EDR and the colour space are not evidence of
+/// the display's scanout depth or of the compositor, so a working ten-bit
+/// layer is `Unproven` until a measured fact says more.
+pub(crate) const fn output_depth_verdict(
+    contract: PresenterPipeline,
+    presentation: DedicatedPresentationStatus,
+    layer_has_picture: bool,
+) -> OutputDepthVerdict {
+    effective_output_depth(
+        contract,
+        OutputDepthEvidence {
+            presented: presentation.presented_depth(layer_has_picture),
+            scanout_bits_per_color: None,
+            path: PrecisionPath::Unknown,
+        },
+    )
+}
+
 /// The exact-still-image identity of a presented frame (ADR 0016 R2): the
 /// presenter composites exactly the tiles valid at `fence` and reports the
 /// fence presented once the GPU finished. The shared presenter seam's type.
@@ -132,6 +157,19 @@ impl DedicatedPresentationStatus {
             self
         } else {
             incoming
+        }
+    }
+
+    /// What the presenter itself renders, from this status and whether the
+    /// dedicated layer holds a picture: the ten-bit layer's RGB10A2 surface,
+    /// or the eight-bit fallback. `None` while no presentation has been
+    /// established. This is evidence about the presenter only, never about
+    /// scanout or the compositor.
+    pub(crate) const fn presented_depth(self, has_picture: bool) -> Option<PresentedDepth> {
+        match self {
+            Self::DedicatedTenBit if has_picture => Some(PresentedDepth::TenOrMore),
+            Self::FallbackToEightBit(_) => Some(PresentedDepth::Eight),
+            _ => None,
         }
     }
 
@@ -276,4 +314,57 @@ pub(crate) struct LayerColourState {
     pub edr: bool,
     /// The layer's colour space name, without the `kCGColorSpace` prefix.
     pub colour_space: Option<String>,
+}
+
+#[cfg(test)]
+mod output_depth_tests {
+    use super::*;
+    use arcen_deck_core::present::depth::{DepthEvidenceGap, DepthReduction};
+
+    #[test]
+    fn a_working_ten_bit_layer_is_unproven_at_the_glass_not_proven() {
+        assert_eq!(
+            output_depth_verdict(
+                PresenterPipeline::TenBit,
+                DedicatedPresentationStatus::DedicatedTenBit,
+                true
+            ),
+            OutputDepthVerdict::Unproven(DepthEvidenceGap::Scanout)
+        );
+    }
+
+    #[test]
+    fn the_eight_bit_fallback_is_a_reduction_and_an_eight_bit_contract_is_not() {
+        assert_eq!(
+            output_depth_verdict(
+                PresenterPipeline::TenBit,
+                DedicatedPresentationStatus::FallbackToEightBit(
+                    DedicatedLayerOutcome::NoMetalDevice
+                ),
+                false
+            ),
+            OutputDepthVerdict::ReducedToEightBit(DepthReduction::PresenterEightBit)
+        );
+        assert_eq!(
+            output_depth_verdict(
+                PresenterPipeline::EightBit,
+                DedicatedPresentationStatus::Inactive,
+                false
+            ),
+            OutputDepthVerdict::EightBitContract
+        );
+    }
+
+    #[test]
+    fn nothing_presented_yet_is_unproven_for_the_presenter() {
+        for status in [
+            DedicatedPresentationStatus::Inactive,
+            DedicatedPresentationStatus::DroppedFrame,
+        ] {
+            assert_eq!(
+                output_depth_verdict(PresenterPipeline::TenBit, status, false),
+                OutputDepthVerdict::Unproven(DepthEvidenceGap::Presenter)
+            );
+        }
+    }
 }

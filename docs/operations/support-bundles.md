@@ -53,8 +53,19 @@ report's stack can hold what the program was handling at the time, a sign-in
 password included, and no redaction can find that reliably. The manifest
 records the choice under `crash`: `crash_reports_not_requested` (left out),
 `crash_reports_requested` (included), or `crash_reports_not_collected` (asked
-for, but the product does not collect crash reports yet; today every Pier, see
-GAP-040 in the platform-differences ledger).
+for, but the product has no source proved free of process memory; today the
+Linux and Windows Piers, see GAP-040 in the platform-differences ledger). The
+macOS Pier reads only its own `.ips` reports for the service and the
+login-window agent in `/Library/Logs/DiagnosticReports`, newest three. A file
+name is not trusted: the report must itself name that executable, and the
+bundle gets `crash/report-N.json`, a document built from fixed fields only:
+versions and times in their own formats, the exception and signal names, each
+frame's image index and offset, and each image's UUID, architecture and file
+name. Symbols, messages, registers, addresses, paths and account names are
+never copied; a stack that is cut keeps its faulting thread and says how much
+was left out; a report of another program, a malformed one or one with no
+stack is left out with a notice. A user's own agent reports (in that user's
+home) are not read.
 
 Every manifest carries a random `bundle_id` (`ARC-XXXX-XXXX`). It identifies
 the bundle in a public report without revealing anything about it.

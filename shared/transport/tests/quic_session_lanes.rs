@@ -29,7 +29,7 @@ use arcen_transport::quic::{
     ADMISSION_DEADLINE_CLOSE_REASON, DirectQuicDialParams, LaneConnection, LaneExit,
     LaneRecoveryStep, LaneRuntimeConfig, LaneSenderSlot, SessionLane, SessionLaneSetupError,
     accept_attachment, accept_direct, accept_session_lanes, connect_direct, connect_session_lanes,
-    follow_lane_exit, grant_attachment, lane_transport_config_arc,
+    follow_lane_exit, grant_attachment, lane_transport_config, lane_transport_config_arc,
     recommended_transport_config_arc, session_record_bytes,
 };
 use bytes::Bytes;
@@ -53,6 +53,21 @@ struct Endpoints {
 }
 
 fn endpoints(lane_server: bool, lane_client: bool) -> Endpoints {
+    endpoints_with(lane_server, lane_client, None)
+}
+
+/// `idle` shortens the lane carrier's idle timeout and stops its keep-alive,
+/// so a quiet connection really expires.
+fn endpoints_with(lane_server: bool, lane_client: bool, idle: Option<Duration>) -> Endpoints {
+    let lane_config = |local| match idle {
+        None => lane_transport_config_arc(&BoundedTransportPolicy::default(), local),
+        Some(idle) => {
+            let mut config = lane_transport_config(&BoundedTransportPolicy::default(), local);
+            config.keep_alive_interval(None);
+            config.max_idle_timeout(Some(idle.try_into().unwrap()));
+            Arc::new(config)
+        }
+    };
     let policy = BoundedTransportPolicy::default();
     let server = server_identity();
     let client = client_identity();
@@ -62,7 +77,7 @@ fn endpoints(lane_server: bool, lane_client: bool) -> Endpoints {
     .unwrap();
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(server_crypto));
     server_config.transport_config(if lane_server {
-        lane_transport_config_arc(&policy, LaneEndpoint::Pier)
+        lane_config(LaneEndpoint::Pier)
     } else {
         recommended_transport_config_arc(&policy)
     });
@@ -72,7 +87,7 @@ fn endpoints(lane_server: bool, lane_client: bool) -> Endpoints {
     .unwrap();
     let mut client_config = quinn::ClientConfig::new(Arc::new(client_crypto));
     client_config.transport_config(if lane_client {
-        lane_transport_config_arc(&policy, LaneEndpoint::Deck)
+        lane_config(LaneEndpoint::Deck)
     } else {
         recommended_transport_config_arc(&policy)
     });
@@ -98,7 +113,10 @@ struct Session {
 }
 
 async fn session() -> Session {
-    let endpoints = endpoints(true, true);
+    session_on(endpoints(true, true)).await
+}
+
+async fn session_on(endpoints: Endpoints) -> Session {
     let server = endpoints.server.clone();
     let accept = tokio::spawn(async move {
         let connection = server.accept().await.unwrap().await.unwrap();
@@ -807,7 +825,9 @@ mod graceful_close {
     use std::pin::Pin;
 
     use arcen_protocol::lanes::{SESSION_CLOSED_CLOSE_CODE, SESSION_CLOSED_CLOSE_REASON};
-    use arcen_transport::quic::{SESSION_CONTROL_LINGER, SessionLaneSocket, closed_in_order};
+    use arcen_transport::quic::{
+        ControlEnd, SESSION_CONTROL_LINGER, SessionLaneSocket, closed_in_order,
+    };
     use futures_core::Stream;
     use futures_sink::Sink;
 
@@ -850,13 +870,17 @@ mod graceful_close {
     }
 
     async fn sockets() -> (SessionLaneSocket, SessionLaneSocket, Endpoints) {
+        sockets_on(endpoints(true, true)).await
+    }
+
+    async fn sockets_on(endpoints: Endpoints) -> (SessionLaneSocket, SessionLaneSocket, Endpoints) {
         let Session {
             _endpoints: endpoints,
             pier,
             deck,
             pier_control,
             deck_control,
-        } = session().await;
+        } = session_on(endpoints).await;
         (
             SessionLaneSocket::new(pier, pier_control),
             SessionLaneSocket::new(deck, deck_control),
@@ -917,6 +941,224 @@ mod graceful_close {
         assert_eq!(next(&mut deck).await, Some(Ok(auth_refusal())));
         assert_eq!(next(&mut deck).await, None);
         assert!(closed_in_order(&deck_connection));
+    }
+
+    #[derive(Clone, Default)]
+    struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self {
+            self.clone()
+        }
+    }
+
+    // The close logs from spawned tasks, so the subscriber is global.
+    fn shared_log() -> LogBuffer {
+        static LOG: std::sync::OnceLock<LogBuffer> = std::sync::OnceLock::new();
+        LOG.get_or_init(|| {
+            let log = LogBuffer::default();
+            tracing::subscriber::set_global_default(
+                tracing_subscriber::fmt()
+                    .with_writer(log.clone())
+                    .with_ansi(false)
+                    .finish(),
+            )
+            .unwrap();
+            log
+        })
+        .clone()
+    }
+
+    /// Quinn's connection ids are reused once a connection is freed, so
+    /// only what is logged after the connection exists is its own.
+    fn mark(log: &LogBuffer) -> usize {
+        log.0.lock().unwrap().len()
+    }
+
+    /// What `connection` logged about its end: the initiating event and
+    /// the QUIC cause, once the cause has arrived and a moment more has
+    /// shown no extra line.
+    async fn end_lines(
+        log: &LogBuffer,
+        connection: &quinn::Connection,
+        from: usize,
+    ) -> Vec<String> {
+        let tag = format!(" connection={}", connection.stable_id());
+        let lines = || {
+            let text = String::from_utf8(log.0.lock().unwrap()[from..].to_vec()).unwrap();
+            text.lines()
+                .filter_map(|line| {
+                    let what = line.strip_suffix(tag.as_str())?;
+                    let what = what.split_once("arcen::transport: ")?.1;
+                    Some(what.to_owned())
+                })
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..60 {
+            if lines().iter().any(|line| line.starts_with("QUIC")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        lines()
+    }
+
+    fn peer_closed_in_order() -> String {
+        format!("QUIC connection ended: peer_closed({SESSION_CLOSED_CLOSE_CODE})")
+    }
+
+    /// Both ends close in order at about the same time; which close QUIC
+    /// reports first is a race, but it is always one of these.
+    fn in_order_cause(line: &str) -> bool {
+        line == "QUIC connection ended: local_close" || line == peer_closed_in_order()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_clean_leave_is_logged_as_the_end_of_the_control_lane_before_any_close() {
+        let log = shared_log();
+        let (mut pier, deck, _endpoints) = sockets().await;
+        let from = mark(&log);
+        let pier_connection = pier.lanes().connection().clone();
+        // A bare FIN, no Close record.
+        deck.control_sender().finish();
+        drop(deck);
+        // The Pier reads the FIN, then drops: no wait for the connection to
+        // close first.
+        assert_eq!(next(&mut pier).await, None);
+        drop(pier);
+        let lines = end_lines(&log, &pier_connection, from).await;
+        assert!(
+            matches!(lines.as_slice(), [first, cause]
+                if first == "control lane ended: clean_eof" && in_order_cause(cause)),
+            "{lines:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peers_close_record_is_the_end_when_the_owner_drops_without_reading_on() {
+        let log = shared_log();
+        let (mut pier, mut deck, _endpoints) = sockets().await;
+        let from = mark(&log);
+        let pier_connection = pier.lanes().connection().clone();
+        close(&mut deck).await;
+        drop(deck);
+        // The real consumers stop at the Close record and drop.
+        assert!(matches!(
+            next(&mut pier).await,
+            Some(Ok(SessionRecord::Close(_)))
+        ));
+        drop(pier);
+        let lines = end_lines(&log, &pier_connection, from).await;
+        assert!(
+            matches!(lines.as_slice(), [first, cause]
+                if first == "control lane ended: peer_close_record" && in_order_cause(cause)),
+            "{lines:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peers_own_close_code_is_the_cause_not_a_local_close() {
+        let log = shared_log();
+        let (mut pier, deck, _endpoints) = sockets().await;
+        let from = mark(&log);
+        let pier_connection = pier.lanes().connection().clone();
+        deck.lanes()
+            .connection()
+            .close(quinn::VarInt::from_u32(42), b"test");
+        assert!(matches!(next(&mut pier).await, Some(Err(_))));
+        assert_eq!(
+            end_lines(&log, &pier_connection, from).await,
+            [
+                "control lane ended: read_error",
+                "QUIC connection ended: peer_closed(42)"
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn simultaneous_drops_each_name_their_cause() {
+        let log = shared_log();
+        let (pier, deck, _endpoints) = sockets().await;
+        let from = mark(&log);
+        let pier_connection = pier.lanes().connection().clone();
+        let deck_connection = deck.lanes().connection().clone();
+        drop(pier);
+        drop(deck);
+        for connection in [&pier_connection, &deck_connection] {
+            let lines = end_lines(&log, connection, from).await;
+            assert!(
+                matches!(lines.as_slice(), [first, cause]
+                    if first == "control lane ended: local_drop" && in_order_cause(cause)),
+                "{lines:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stalled_deck_that_closes_after_the_linger_names_both_ends() {
+        let log = shared_log();
+        let (mut pier, deck, _endpoints) = sockets().await;
+        let from = mark(&log);
+        let pier_connection = pier.lanes().connection().clone();
+        let deck_connection = deck.lanes().connection().clone();
+        // The Pier stays open but silent; the Deck gives up on the stalled
+        // control lane, drops its socket, and closes locally once its
+        // linger runs out.
+        deck.record_control_end(ControlEnd::LocalStall);
+        drop(deck);
+        assert_eq!(
+            end_lines(&log, &deck_connection, from).await,
+            [
+                "control lane ended: local_stall",
+                "QUIC connection ended: local_close"
+            ]
+        );
+        // The Pier reads the Deck's end later and names the Deck's code.
+        let first = next(&mut pier).await;
+        assert!(matches!(first, Some(Ok(_)) | None), "{first:?}");
+        let lines = end_lines(&log, &pier_connection, from).await;
+        assert!(
+            matches!(lines.as_slice(), [first, cause]
+                if (first == "control lane ended: clean_eof"
+                    || first == "control lane ended: peer_closed_in_order")
+                    && *cause == peer_closed_in_order()),
+            "{lines:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_real_idle_expiry_is_named_on_both_ends() {
+        let log = shared_log();
+        let (mut pier, mut deck, _endpoints) =
+            sockets_on(endpoints_with(true, true, Some(Duration::from_millis(500)))).await;
+        let from = mark(&log);
+        let pier_connection = pier.lanes().connection().clone();
+        let deck_connection = deck.lanes().connection().clone();
+        assert!(matches!(next(&mut pier).await, Some(Err(_))));
+        assert!(matches!(next(&mut deck).await, Some(Err(_))));
+        for connection in [&pier_connection, &deck_connection] {
+            assert_eq!(
+                end_lines(&log, connection, from).await,
+                [
+                    "control lane ended: read_error",
+                    "QUIC connection ended: idle_timeout"
+                ]
+            );
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

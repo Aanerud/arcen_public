@@ -67,6 +67,42 @@ pub fn random_correlation_bytes() -> [u8; 16] {
     bytes
 }
 
+/// The `SERVICE_STOP` fields for a service the service manager asked to stop.
+///
+/// launchd sends the same `SIGTERM` for a stop, an uninstall and a shutdown,
+/// so the Pier can observe only the request and never claims
+/// `host_shutdown`: that class needs an operating-system notice it does not
+/// receive.
+#[must_use]
+pub fn service_stop_fields(uptime: std::time::Duration) -> Option<StructuredFields> {
+    let mut fields = StructuredFields::default();
+    fields
+        .insert(
+            "component",
+            arcen_telemetry::FieldValue::String("arcen-pier-macos".to_owned()),
+        )
+        .ok()?;
+    fields
+        .insert(
+            "reason_class",
+            arcen_telemetry::FieldValue::String(
+                arcen_session::host_shutdown::StopCause::Requested
+                    .service_stop_reason()
+                    .to_owned(),
+            ),
+        )
+        .ok()?;
+    fields
+        .insert(
+            "uptime_ms",
+            arcen_telemetry::FieldValue::Integer(
+                i64::try_from(uptime.as_millis()).unwrap_or(i64::MAX),
+            ),
+        )
+        .ok()?;
+    Some(fields)
+}
+
 /// Who a record is about.
 ///
 /// Grouped rather than passed as loose arguments so that a call site cannot
@@ -142,6 +178,18 @@ impl HostTelemetry {
         self.handle.is_some()
     }
 
+    /// Makes the records emitted so far durable, waiting at most `timeout`
+    /// for each sink. A disabled emitter has nothing to flush.
+    ///
+    /// # Errors
+    ///
+    /// The sinks that did not flush in time, as text.
+    pub fn flush(&self, timeout: std::time::Duration) -> Result<(), String> {
+        self.handle.as_ref().map_or(Ok(()), |handle| {
+            handle.flush(timeout).map_err(|error| error.to_string())
+        })
+    }
+
     /// Emits a session-scoped event, ignoring delivery failure after the first.
     pub fn emit(
         &self,
@@ -202,6 +250,28 @@ impl HostTelemetry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_service_stop_is_a_valid_requested_stop_never_a_claimed_host_shutdown() {
+        let fields = service_stop_fields(std::time::Duration::from_secs(90))
+            .expect("the stop fields are well formed");
+        let event = ValidatedLifecycleEvent::new(
+            LifecycleEventKind::ServiceStop,
+            CorrelationId::from_uuid_v4_bytes([7; 16]),
+            fields.clone(),
+        );
+        assert!(event.is_ok(), "{event:?}");
+        assert_eq!(
+            fields.as_map().get("reason_class"),
+            Some(&arcen_telemetry::FieldValue::String(
+                "clean_shutdown".to_owned()
+            ))
+        );
+        assert_eq!(
+            fields.as_map().get("uptime_ms"),
+            Some(&arcen_telemetry::FieldValue::Integer(90_000))
+        );
+    }
 
     #[test]
     fn a_disabled_emitter_accepts_events_and_writes_nothing() {

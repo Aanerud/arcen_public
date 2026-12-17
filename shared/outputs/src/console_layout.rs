@@ -815,6 +815,27 @@ pub fn console_monitor_capacity(outputs: &[ConsoleOutput]) -> usize {
         .min(MAX_VIRTUAL_OUTPUTS)
 }
 
+/// The names of the outputs a console can show a Deck monitor on: those
+/// that take one now ([`takes_a_monitor`]) and the `hidden` ones a layout
+/// still on the console marked `non-desktop`, which read as absent until
+/// their restore is done but are the console's own.
+#[must_use]
+pub fn console_outputs_with_hidden(outputs: &[ConsoleOutput], hidden: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = outputs
+        .iter()
+        .filter(|output| takes_a_monitor(output))
+        .map(|output| output.name.clone())
+        .collect();
+    names.extend(
+        hidden
+            .iter()
+            .filter(|name| !names.contains(name))
+            .cloned()
+            .collect::<Vec<_>>(),
+    );
+    names
+}
+
 /// Plans `requests` onto the console's `outputs`: the i-th Deck monitor on
 /// the i-th output that can show one ([`takes_a_monitor`], `RandR` order),
 /// every other such output off; outputs listing no mode are not touched.
@@ -2277,6 +2298,20 @@ mod tests {
             match_shown_layout(&[request(10, 10, 0, 0, false)], &field_desktop()),
             Err(ConsoleLayoutError::PrimaryCount(0))
         );
+    }
+
+    #[test]
+    fn outputs_a_layout_still_hides_count_for_the_next_sign_in() {
+        let outputs = [
+            output("DVI-D-0", true, &[(2560, 1440, 59_950)]),
+            output("DVI-D-1", false, &[]),
+        ];
+        let hidden = ["DVI-D-1".to_owned(), "DVI-D-2".to_owned()];
+        assert_eq!(
+            console_outputs_with_hidden(&outputs, &hidden),
+            ["DVI-D-0", "DVI-D-1", "DVI-D-2"]
+        );
+        assert_eq!(console_outputs_with_hidden(&outputs, &[]), ["DVI-D-0"]);
     }
 
     #[test]

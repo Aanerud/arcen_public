@@ -21,6 +21,7 @@
 //! lands on it, is one shared value: [`fit::PictureRect`].
 
 pub mod confirmation;
+pub mod depth;
 pub mod fit;
 pub mod rate;
 

@@ -5,8 +5,8 @@
 
 use arcen_input::ScrollPhase;
 use arcen_input::deck_pen::ImageRect;
-use arcen_input::deck_wheel::{WheelAccumulator, WheelAxis, WheelScroll};
-use arcen_protocol::messages::ScrollUnitMsg;
+use arcen_input::deck_wheel::{WheelAccumulator, WheelAxis};
+use arcen_protocol::messages::{GestureRouteMsg, MouseButtonsMsg};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
@@ -32,8 +32,14 @@ const SIGNATURE_MASK: isize = 0xFFFF_FF00;
 /// The session window's mouse.
 #[derive(Debug, Default)]
 pub(super) struct Mouse {
-    /// Wire buttons held (bit 1 left, 2 middle, 3 right).
+    /// Wire buttons held (bit 1 left, 2 middle, 3 right, 4 back, 5 forward).
     buttons: u8,
+    /// The buttons the host said it injects: the side buttons go only to a
+    /// host that proved them.
+    host_buttons: MouseButtonsMsg,
+    /// How the host takes a `pixel` scroll: only a native or emulated route
+    /// is sent pixels; otherwise a touchpad goes as wheel travel.
+    pixel_route: GestureRouteMsg,
     wheel: WheelAccumulator,
     locked: bool,
     last: (f64, f64),
@@ -44,6 +50,14 @@ pub(super) struct Mouse {
 impl Mouse {
     pub(super) fn set_precise_scroll(&mut self, precise: bool) {
         self.wheel = WheelAccumulator::new(precise);
+    }
+
+    pub(super) fn set_host_buttons(&mut self, buttons: MouseButtonsMsg) {
+        self.host_buttons = buttons;
+    }
+
+    pub(super) fn set_pixel_scroll_route(&mut self, route: GestureRouteMsg) {
+        self.pixel_route = route;
     }
 
     pub(super) const fn locked(&self) -> bool {
@@ -121,9 +135,13 @@ impl Mouse {
                 self.button(hwnd, button, pressed, &mut emit);
                 handled
             }
-            // The wire has no side buttons yet (no Pier injects them); kept
-            // from the Deck's system too, as the macOS Deck does.
-            WM_XBUTTONDOWN | WM_XBUTTONUP | WM_XBUTTONDBLCLK => Some(LRESULT(1)),
+            // Back and forward go to a host that injects them. Either way the
+            // Deck's system never sees them (TRUE: handled; the default
+            // procedure would turn them into browser commands).
+            WM_XBUTTONDOWN | WM_XBUTTONUP | WM_XBUTTONDBLCLK => {
+                self.side_button_message(hwnd, msg != WM_XBUTTONUP, wparam, lparam, image, emit);
+                Some(LRESULT(1))
+            }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
                 #[allow(
                     clippy::cast_possible_truncation,
@@ -176,6 +194,35 @@ impl Mouse {
         }
     }
 
+    /// A back or forward press or release: a press only to a host that
+    /// offers the button, a release always (it ends a press the host took,
+    /// whatever the offer is now; `button` drops one that was never held).
+    /// Either way the system never sees it: the caller answers TRUE
+    /// (handled), as the default procedure would turn it into a browser
+    /// command.
+    fn side_button_message(
+        &mut self,
+        hwnd: HWND,
+        pressed: bool,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        image: ImageRect,
+        mut emit: impl FnMut(InputEvent),
+    ) {
+        let Some(button) = side_button(wparam) else {
+            return;
+        };
+        if !side_edge_allowed(self.host_buttons, button, pressed) {
+            return;
+        }
+        if !self.locked
+            && let Some(position) = self.locate(image, client_x(lparam), client_y(lparam))
+        {
+            self.last = position;
+        }
+        self.button(hwnd, button, pressed, &mut emit);
+    }
+
     /// Where a client point is on the picture: clamped to it, except while
     /// a button is held. Then this window has the capture and reports where
     /// the cursor really is, past its own edges, so the session can follow
@@ -193,18 +240,22 @@ impl Mouse {
         ))
     }
 
-    /// A touchpad's scroll of `dx`/`dy` host pixels (signed as a wheel) at
-    /// the system cursor: precise and phased to a host that takes it,
-    /// gathered into notches for others.
+    /// A touchpad's scroll of `dx`/`dy` window pixels (canonical: vertical
+    /// positive up, horizontal positive right) at the system cursor: content
+    /// travel in pixels, phased, to a host that takes it; for any other host
+    /// a wheel fallback of one wheel unit per pixel, gathered into notches. A
+    /// phase marker without travel is sent as it is.
     pub(super) fn touchpad_scroll(
         &mut self,
         hwnd: HWND,
-        image: ImageRect,
+        image: Option<ImageRect>,
         (dx, dy): (f64, f64),
         phase: ScrollPhase,
         mut emit: impl FnMut(InputEvent),
     ) {
-        if !self.locked {
+        if !self.locked
+            && let Some(image) = image
+        {
             let mut point = POINT::default();
             // SAFETY: plain reads into a local point.
             let placed = unsafe {
@@ -218,23 +269,7 @@ impl Mouse {
             }
         }
         let (x, y) = self.last;
-        if self.wheel.precise_host() {
-            emit(InputEvent::Scroll {
-                scroll: WheelScroll {
-                    dx,
-                    dy,
-                    unit: ScrollUnitMsg::Point,
-                    phase,
-                },
-                x,
-                y,
-            });
-            return;
-        }
-        // A host without precise scroll: a pixel is a 120th of a notch, as
-        // the macOS Deck gathers a trackpad for such a host. A step of less
-        // than a pixel is kept, not rounded away.
-        if let Some(scroll) = self.wheel.travel_xy(dx, dy) {
+        if let Some(scroll) = pad_scroll(&mut self.wheel, self.pixel_route, dx, dy, phase) {
             emit(InputEvent::Scroll { scroll, x, y });
         }
     }
@@ -255,7 +290,7 @@ impl Mouse {
 
     /// Releases every button held on the host (focus loss).
     pub(super) fn release_buttons(&mut self, mut emit: impl FnMut(InputEvent)) {
-        for button in 1..=3 {
+        for button in 1..=5 {
             if self.buttons & (1 << button) != 0 {
                 emit(InputEvent::Button {
                     button,
@@ -357,6 +392,41 @@ impl Drop for Mouse {
     fn drop(&mut self) {
         // A lock never outlives the window's input: the cursor comes back.
         self.unlock();
+    }
+}
+
+/// What a touchpad frame sends: content pixels (phase markers included) to a
+/// host that takes precise scroll and has a native or emulated pixel route;
+/// otherwise wheel travel, one wheel unit per pixel, a step of less than a
+/// unit kept, not rounded away.
+fn pad_scroll(
+    wheel: &mut WheelAccumulator,
+    pixel_route: GestureRouteMsg,
+    dx: f64,
+    dy: f64,
+    phase: ScrollPhase,
+) -> Option<arcen_input::deck_wheel::WheelScroll> {
+    if wheel.precise_host() && pixel_route.accepted() {
+        WheelAccumulator::pixels(dx, dy, phase)
+    } else {
+        wheel.travel_xy(dx, dy)
+    }
+}
+
+/// Whether a side-button edge may go to the host: a press only if the host
+/// offers the button; a release always, since it ends a press the host took
+/// while the button was offered.
+const fn side_edge_allowed(offer: MouseButtonsMsg, button: u8, pressed: bool) -> bool {
+    !pressed || offer.accepts(button)
+}
+
+/// The wire button of a side-button message (`XBUTTON1` back = 4,
+/// `XBUTTON2` forward = 5), from the high word of its `wParam`.
+pub(super) fn side_button(wparam: WPARAM) -> Option<u8> {
+    match (wparam.0 >> 16) & 0xFFFF {
+        1 => Some(4),
+        2 => Some(5),
+        _ => None,
     }
 }
 
@@ -473,4 +543,79 @@ fn relative_motion(lparam: LPARAM) -> Option<(i32, i32)> {
         return None;
     }
     (mouse.lLastX != 0 || mouse.lLastY != 0).then_some((mouse.lLastX, mouse.lLastY))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arcen_protocol::messages::ScrollUnitMsg;
+
+    #[test]
+    fn a_precise_host_with_a_pixel_route_gets_pixels_and_zero_distance_phases() {
+        for route in [GestureRouteMsg::Native, GestureRouteMsg::Emulated] {
+            let mut wheel = WheelAccumulator::new(true);
+            let moved =
+                pad_scroll(&mut wheel, route, -2.0, 3.0, ScrollPhase::Began).expect("scroll");
+            assert_eq!(
+                (moved.dx, moved.dy, moved.unit),
+                (-2.0, 3.0, ScrollUnitMsg::Pixel)
+            );
+            let ended =
+                pad_scroll(&mut wheel, route, 0.0, 0.0, ScrollPhase::Ended).expect("boundary");
+            assert_eq!(
+                (ended.dx, ended.dy, ended.unit, ended.phase),
+                (0.0, 0.0, ScrollUnitMsg::Pixel, ScrollPhase::Ended)
+            );
+            assert!(pad_scroll(&mut wheel, route, 0.0, 0.0, ScrollPhase::Changed).is_none());
+        }
+    }
+
+    #[test]
+    fn without_a_pixel_route_a_touchpad_is_wheel_travel_never_pixels() {
+        for (precise, route) in [
+            (true, GestureRouteMsg::Unknown),
+            (true, GestureRouteMsg::Refused),
+            (false, GestureRouteMsg::Emulated),
+        ] {
+            let mut wheel = WheelAccumulator::new(precise);
+            let travel = pad_scroll(&mut wheel, route, 0.0, 60.0, ScrollPhase::Began);
+            assert!(
+                travel.is_none_or(|scroll| scroll.unit != ScrollUnitMsg::Pixel),
+                "{precise} {route:?}"
+            );
+        }
+        // 60 + 60 wheel units on a host without precise scroll: kept until
+        // they make a notch, then a line.
+        let mut wheel = WheelAccumulator::new(false);
+        let none = GestureRouteMsg::Emulated;
+        assert!(pad_scroll(&mut wheel, none, 0.0, 60.0, ScrollPhase::Changed).is_none());
+        let line = pad_scroll(&mut wheel, none, 0.0, 60.0, ScrollPhase::Changed).expect("a notch");
+        assert_eq!(
+            (line.dx, line.dy, line.unit),
+            (0.0, 1.0, ScrollUnitMsg::Line)
+        );
+    }
+
+    #[test]
+    fn a_side_press_needs_the_offer_but_its_release_never_does() {
+        use arcen_protocol::messages::InputCapabilityAvailability::Available;
+        let offered = MouseButtonsMsg {
+            back: Available,
+            ..MouseButtonsMsg::default()
+        };
+        assert!(side_edge_allowed(offered, 4, true));
+        assert!(!side_edge_allowed(offered, 5, true));
+        assert!(!side_edge_allowed(MouseButtonsMsg::default(), 4, true));
+        // The offer is gone (a new session, a narrower hello) while the
+        // button is held: its release still reaches the host.
+        assert!(side_edge_allowed(MouseButtonsMsg::default(), 4, false));
+        assert!(side_edge_allowed(offered, 5, false));
+    }
+
+    #[test]
+    fn the_high_word_names_the_side_button() {
+        assert_eq!(side_button(WPARAM(1 << 16)), Some(4));
+        assert_eq!(side_button(WPARAM((2 << 16) | 0x20)), Some(5));
+        assert_eq!(side_button(WPARAM(3 << 16)), None);
+    }
 }

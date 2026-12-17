@@ -42,12 +42,17 @@ use sha2::{Digest, Sha256};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, System, ZipWriter};
 
+pub mod crash;
 mod native_identity;
 pub mod pier;
 pub mod seal;
 mod source;
 pub mod summary;
 
+pub use crash::{
+    CrashReportRefusal, DiagnosticReportSource, PIER_CRASH_REPORTS_KEPT, PierCrashSource,
+    is_product_diagnostic_report, matched_executable, sanitize_diagnostic_report,
+};
 pub use pier::{
     LogListingError, PIER_CONFIG_ARCHIVE_PATH, PierLogListing, pier_archive_name,
     write_pier_archive, write_pier_bundle,

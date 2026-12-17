@@ -93,6 +93,7 @@
         "direct_reconnect",
         "foreground_vt",
         "host_lifecycle",
+        "host_shutdown",
         "local_playback",
         "operator_policy",
         "pier_config",
@@ -341,6 +342,9 @@
         {
           "id": "linux-session",
           "entry_points": [
+            "hosts/linux/src/stop_cause.rs",
+            "hosts/linux/src/net/server.rs",
+            "hosts/linux/src/session/console.rs",
             "hosts/linux/src/session/launcher.rs",
             "hosts/linux/src/session/lifecycle.rs",
             "hosts/linux/src/cli.rs",
@@ -407,6 +411,8 @@
         {
           "id": "linux-wayland-session",
           "entry_points": [
+            "hosts/linux/src/session/console_wayland.rs",
+            "hosts/linux/src/session/diagnose.rs",
             "hosts/linux/src/session/wayland/agent.rs",
             "hosts/linux/src/session/wayland/output.rs",
             "hosts/linux/src/session/wayland/mod.rs",
@@ -666,6 +672,7 @@
         "desktop_provider",
         "direct_reconnect",
         "host_lifecycle",
+        "host_shutdown",
         "install_lifecycle",
         "local_playback",
         "native_warmup",
@@ -784,6 +791,8 @@
           "id": "macos-pier-session",
           "entry_points": [
             "hosts/macos/src/console.rs",
+            "hosts/macos/src/desk_privacy.rs",
+            "hosts/macos/src/observability.rs",
             "hosts/macos/src/session.rs",
             "hosts/macos/src/activation.rs",
             "hosts/macos/src/main.rs"
@@ -1040,6 +1049,7 @@
           "id": "windows-session",
           "entry_points": [
             "hosts/windows/src/windows_session.rs",
+            "hosts/windows/src/deskside.rs",
             "hosts/windows/src/session.rs",
             "hosts/windows/src/resume.rs",
             "hosts/windows/src/main.rs"

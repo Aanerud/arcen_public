@@ -5,10 +5,16 @@
 //! Both the Xorg uinput devices and the session-bound Wayland injector speak
 //! evdev codes, so the decisions that do not depend on a device — which key
 //! and modifier edges a Deck key event produces, which releases a reset
-//! needs, how legacy scroll becomes 120-unit wheel steps — live here once
+//! needs, how a scroll becomes 120-unit wheel steps — live here once
 //! and compile and test on every platform.
 
 use std::collections::HashSet;
+
+use arcen_input::host_scroll::{HostScroll, HostScrollError, HostScrollTranslator};
+use arcen_input::{ScrollPhase, ScrollUnit};
+use arcen_protocol::messages::{
+    GestureRouteMsg, InputCapabilityAvailability, MouseButtonsMsg, MouseScrollMsg,
+};
 
 use super::keymap::{MODIFIER_CODES, MOD_ALT, MOD_CTRL, MOD_META, MOD_SHIFT};
 use super::InputError;
@@ -20,10 +26,16 @@ pub const BTN_RIGHT: u16 = 0x111;
 /// evdev `BTN_MIDDLE`.
 pub const BTN_MIDDLE: u16 = 0x112;
 
+/// evdev `BTN_SIDE`: the back button.
+pub const BTN_SIDE: u16 = 0x113;
+/// evdev `BTN_EXTRA`: the forward button.
+pub const BTN_EXTRA: u16 = 0x114;
+
 /// Hi-res wheel units per legacy detent.
 pub const WHEEL_UNITS_PER_DETENT: i64 = 120;
 
-/// The evdev button for a protocol mouse button (1 left, 2 middle, 3 right).
+/// The evdev button for a protocol mouse button (1 left, 2 middle, 3 right,
+/// 4 back, 5 forward).
 ///
 /// # Errors
 ///
@@ -33,7 +45,30 @@ pub fn mouse_button_code(button: u8) -> Result<u16, InputError> {
         1 => Ok(BTN_LEFT),
         2 => Ok(BTN_MIDDLE),
         3 => Ok(BTN_RIGHT),
+        4 => Ok(BTN_SIDE),
+        5 => Ok(BTN_EXTRA),
         button => Err(InputError::InvalidButton(button)),
+    }
+}
+
+/// The buttons this host injects, as the hello states them: exactly those
+/// [`mouse_button_code`] accepts, so the offer cannot drift from the
+/// injector.
+#[must_use]
+pub fn accepted_mouse_buttons() -> MouseButtonsMsg {
+    let state = |button| {
+        if mouse_button_code(button).is_ok() {
+            InputCapabilityAvailability::Available
+        } else {
+            InputCapabilityAvailability::Unavailable
+        }
+    };
+    MouseButtonsMsg {
+        left: state(1),
+        middle: state(2),
+        right: state(3),
+        back: state(4),
+        forward: state(5),
     }
 }
 
@@ -145,44 +180,6 @@ pub fn is_modifier(code: u16) -> bool {
     MODIFIER_CODES.contains(&code)
 }
 
-/// Whole legacy scroll lines, never rounding a nonzero value to zero.
-#[must_use]
-pub fn scroll_steps(value: f64) -> i32 {
-    if value == 0.0 || !value.is_finite() {
-        return 0;
-    }
-    let rounded = value.round() as i32;
-    if rounded == 0 {
-        value.signum() as i32
-    } else {
-        rounded
-    }
-}
-
-/// A legacy scroll value in 120-unit hi-res wheel units.
-#[must_use]
-pub fn legacy_scroll_to_wheel_units(value: f64, unit: arcen_input::ScrollUnit) -> i64 {
-    match unit {
-        arcen_input::ScrollUnit::Line => i64::from(scroll_steps(value)) * WHEEL_UNITS_PER_DETENT,
-        arcen_input::ScrollUnit::Point => {
-            if value == 0.0 || !value.is_finite() {
-                0
-            } else {
-                let rounded = value.round();
-                if rounded == 0.0 {
-                    value.signum() as i64
-                } else if rounded > i64::MAX as f64 {
-                    i64::MAX
-                } else if rounded < i64::MIN as f64 {
-                    i64::MIN
-                } else {
-                    rounded as i64
-                }
-            }
-        }
-    }
-}
-
 /// Adds `hi_res_units` to `remainder` and returns the whole legacy detents
 /// it completes, keeping the rest.
 pub fn split_legacy_detents(remainder: &mut i64, hi_res_units: i64) -> i32 {
@@ -209,22 +206,255 @@ pub fn saturating_hi_res_units(value: i64) -> i32 {
     })
 }
 
+/// The Pixel route this Pier offers and applies: the evdev wheel and
+/// Mutter's continuous axis cannot place logical content pixels, so a pixel
+/// is the wheel fallback (`Emulated`), never `Native`. The hello states
+/// this same constant, and only where an injector exists.
+pub const PIXEL_SCROLL_ROUTE: GestureRouteMsg = GestureRouteMsg::Emulated;
+
+/// One scroll sample as a Linux injector applies it: the shared
+/// [`HostScroll`] wheel travel with this Pier's native legacy detents.
+/// Both the single-display and the region wire reach this one shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WheelTravel {
+    /// What the sample measured on the wire; it picks the Mutter route
+    /// (whole detents for `Line`, continuous scroll otherwise).
+    pub unit: ScrollUnit,
+    /// Where the sample is in its gesture.
+    pub phase: ScrollPhase,
+    /// Vertical travel in high-resolution wheel units (120 per notch),
+    /// positive up.
+    pub vertical: i64,
+    /// Horizontal travel in high-resolution wheel units, positive right.
+    pub horizontal: i64,
+    /// Whole legacy detents the vertical travel completed (positive up).
+    pub vertical_detents: i32,
+    /// Whole legacy detents the horizontal travel completed (positive right).
+    pub horizontal_detents: i32,
+}
+
+impl WheelTravel {
+    /// Whether the sample moves nothing (a phase-only boundary).
+    #[must_use]
+    pub const fn is_still(&self) -> bool {
+        self.vertical == 0 && self.horizontal == 0
+    }
+
+    /// Whether the gesture ended or was interrupted with this sample.
+    #[must_use]
+    pub const fn closes_gesture(&self) -> bool {
+        matches!(self.phase, ScrollPhase::Ended | ScrollPhase::Cancelled)
+    }
+}
+
+/// The scroll adapter of a Linux Pier, for uinput and Mutter alike: the
+/// shared [`HostScrollTranslator`] converts (units, sign, phase, fractions,
+/// the Pixel wheel fallback), and this adds only what is native here, the
+/// whole legacy detents an evdev wheel and a Mutter discrete step need.
+///
+/// Clear it on focus loss, region or monitor switch, topology replacement
+/// and reset; a rejected sample changes nothing, detents included.
+#[derive(Debug, Clone, Default)]
+pub struct LinuxScroll {
+    host: HostScrollTranslator,
+    /// High-resolution units kept below one legacy detent.
+    detent_remainder: [i64; 2],
+}
+
+impl LinuxScroll {
+    /// Forgets every kept fraction.
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// A single-display `mouse_scroll`.
+    ///
+    /// # Errors
+    ///
+    /// [`InputError::InvalidScroll`] for a non-finite or out-of-range sample.
+    pub fn single(&mut self, message: &MouseScrollMsg) -> Result<WheelTravel, InputError> {
+        let scroll = self.host.single(message, PIXEL_SCROLL_ROUTE)?;
+        self.native(scroll)
+    }
+
+    /// A region `region_pointer_scroll`, already fixed point.
+    ///
+    /// # Errors
+    ///
+    /// [`InputError::InvalidScroll`] for an out-of-range sample.
+    pub fn region(
+        &mut self,
+        unit: ScrollUnit,
+        phase: ScrollPhase,
+        horizontal: i64,
+        vertical: i64,
+    ) -> Result<WheelTravel, InputError> {
+        let scroll = self
+            .host
+            .region(unit, phase, horizontal, vertical, PIXEL_SCROLL_ROUTE)?;
+        self.native(scroll)
+    }
+
+    fn native(&mut self, scroll: HostScroll) -> Result<WheelTravel, InputError> {
+        let HostScroll::Wheel {
+            horizontal,
+            vertical,
+            source,
+            phase,
+        } = scroll
+        else {
+            // Never wheel travel in disguise: this injector offers no
+            // native pixels.
+            return Err(InputError::PixelScrollUnavailable);
+        };
+        if phase == ScrollPhase::Began {
+            self.detent_remainder = [0; 2];
+        }
+        let travel = WheelTravel {
+            unit: source,
+            phase,
+            vertical,
+            horizontal,
+            vertical_detents: split_legacy_detents(&mut self.detent_remainder[1], vertical),
+            horizontal_detents: split_legacy_detents(&mut self.detent_remainder[0], horizontal),
+        };
+        if travel.closes_gesture() {
+            self.detent_remainder = [0; 2];
+        }
+        Ok(travel)
+    }
+}
+
+impl From<HostScrollError> for InputError {
+    fn from(error: HostScrollError) -> Self {
+        match error {
+            HostScrollError::InvalidDelta => Self::InvalidScroll,
+            HostScrollError::PixelRouteUnavailable(_) => Self::PixelScrollUnavailable,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arcen_protocol::messages::{ScrollPhaseMsg, ScrollUnitMsg};
+
+    fn single(unit: ScrollUnitMsg, phase: ScrollPhaseMsg, dx: f64, dy: f64) -> MouseScrollMsg {
+        MouseScrollMsg {
+            dx,
+            dy,
+            unit,
+            phase,
+            ..MouseScrollMsg::default()
+        }
+    }
 
     #[test]
-    fn fractional_scroll_preserves_direction() {
-        assert_eq!(scroll_steps(0.1), 1);
-        assert_eq!(scroll_steps(-0.1), -1);
-        assert_eq!(scroll_steps(f64::NAN), 0);
+    fn every_button_the_injector_takes_is_offered_and_no_other() {
+        let offered = accepted_mouse_buttons();
+        assert!((1..=5).all(|button| offered.accepts(button)));
+        assert!(!offered.accepts(0) && !offered.accepts(6));
+    }
+
+    #[test]
+    fn this_pier_offers_the_pixel_wheel_fallback_and_never_native_pixels() {
+        assert_eq!(PIXEL_SCROLL_ROUTE, GestureRouteMsg::Emulated);
+        // The adapter carries the shared fallback: one wheel unit per pixel,
+        // the unit kept so Mutter and uinput choose their own routes.
+        let mut scroll = LinuxScroll::default();
+        let travel = scroll
+            .single(&single(
+                ScrollUnitMsg::Pixel,
+                ScrollPhaseMsg::None,
+                -2.0,
+                3.0,
+            ))
+            .unwrap();
         assert_eq!(
-            legacy_scroll_to_wheel_units(0.1, arcen_input::ScrollUnit::Line),
-            120
+            (travel.unit, travel.horizontal, travel.vertical),
+            (ScrollUnit::Pixel, -2, 3)
         );
+        // A region sample reaches the same totals.
+        let region = LinuxScroll::default()
+            .region(ScrollUnit::Pixel, ScrollPhase::None, -240, 360)
+            .unwrap();
+        assert_eq!((region.horizontal, region.vertical), (-2, 3));
+        // Native pixels would not be a wheel: refused, not cast.
+        let native = HostScroll::NativePixels {
+            horizontal: 120,
+            vertical: 0,
+            phase: ScrollPhase::None,
+        };
+        assert!(matches!(
+            LinuxScroll::default().native(native),
+            Err(InputError::PixelScrollUnavailable)
+        ));
+    }
+
+    #[test]
+    fn a_rejected_sample_changes_neither_the_travel_nor_the_detents() {
+        let mut scroll = LinuxScroll::default();
+        let sample = |dx: f64, dy: f64| single(ScrollUnitMsg::Wheel, ScrollPhaseMsg::None, dx, dy);
+        assert_eq!(scroll.single(&sample(0.0, 50.0)).unwrap().vertical, 50);
+        for bad in [sample(f64::NAN, 10.0), sample(f64::MAX, 10.0)] {
+            assert!(matches!(
+                scroll.single(&bad),
+                Err(InputError::InvalidScroll)
+            ));
+        }
+        assert!(matches!(
+            scroll.region(ScrollUnit::Wheel, ScrollPhase::None, 1 << 40, 0),
+            Err(InputError::InvalidScroll)
+        ));
+        let next = scroll.single(&sample(3.0, 70.0)).unwrap();
+        assert_eq!((next.horizontal, next.vertical), (3, 70));
         assert_eq!(
-            legacy_scroll_to_wheel_units(30.4, arcen_input::ScrollUnit::Point),
-            30
+            next.vertical_detents, 1,
+            "50 + 70 crosses one legacy detent"
+        );
+    }
+
+    #[test]
+    fn legacy_detents_come_from_the_same_travel_and_keep_their_remainder() {
+        let mut scroll = LinuxScroll::default();
+        let mut send = |dy: f64| {
+            scroll
+                .single(&single(ScrollUnitMsg::Wheel, ScrollPhaseMsg::None, 0.0, dy))
+                .unwrap()
+        };
+        assert_eq!(send(100.0).vertical_detents, 0);
+        let crossed = send(140.0);
+        assert_eq!((crossed.vertical, crossed.vertical_detents), (140, 2));
+        assert_eq!(send(-30.0).vertical_detents, 0);
+    }
+
+    #[test]
+    fn a_gesture_boundary_and_a_clear_drop_the_kept_detent_fraction() {
+        let mut scroll = LinuxScroll::default();
+        let mut send = |phase, dy: f64| {
+            scroll
+                .single(&single(ScrollUnitMsg::Wheel, phase, 0.0, dy))
+                .unwrap()
+        };
+        assert_eq!(send(ScrollPhaseMsg::Changed, 100.0).vertical_detents, 0);
+        let ended = send(ScrollPhaseMsg::Ended, 0.0);
+        assert!(ended.is_still() && ended.closes_gesture());
+        // The 100 units kept before the end do not complete a detent.
+        assert_eq!(send(ScrollPhaseMsg::Changed, 50.0).vertical_detents, 0);
+        assert_eq!(send(ScrollPhaseMsg::Changed, 60.0).vertical_detents, 0);
+        scroll.clear();
+        assert_eq!(
+            scroll
+                .single(&single(
+                    ScrollUnitMsg::Wheel,
+                    ScrollPhaseMsg::Changed,
+                    0.0,
+                    70.0
+                ))
+                .unwrap()
+                .vertical_detents,
+            0,
+            "after a clear, 70 alone is no detent"
         );
     }
 
@@ -337,6 +567,9 @@ mod tests {
         assert_eq!(mouse_button_code(1).unwrap(), BTN_LEFT);
         assert_eq!(mouse_button_code(2).unwrap(), BTN_MIDDLE);
         assert_eq!(mouse_button_code(3).unwrap(), BTN_RIGHT);
-        assert!(mouse_button_code(4).is_err());
+        assert_eq!(mouse_button_code(4).unwrap(), BTN_SIDE);
+        assert_eq!(mouse_button_code(5).unwrap(), BTN_EXTRA);
+        assert!(mouse_button_code(0).is_err());
+        assert!(mouse_button_code(6).is_err());
     }
 }

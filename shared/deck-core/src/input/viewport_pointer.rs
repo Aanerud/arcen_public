@@ -34,7 +34,8 @@ pub enum ViewportPointerEvent {
         x: f32,
         y: f32,
     },
-    /// `button`: 0 primary, 1 middle, 2 secondary (wire button minus one).
+    /// `button`: 0 primary, 1 middle, 2 secondary, 3 back, 4 forward
+    /// (wire button minus one).
     Button {
         x: f32,
         y: f32,
@@ -54,23 +55,23 @@ pub struct ViewportPointerSample {
     /// say in the pointer.
     pub fraction: Option<(f64, f64)>,
     /// The buttons this window holds down on the host after the event
-    /// (primary, middle, secondary).
-    pub held: [bool; 3],
+    /// (primary, middle, secondary, back, forward).
+    pub held: [bool; 5],
 }
 
 /// One window's pointer state between its events.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ViewportPointer {
     /// Buttons pressed inside the picture and not yet released.
-    accepted: [bool; 3],
+    accepted: [bool; 5],
     /// Buttons pressed outside the picture and not yet released.
-    ignored: [bool; 3],
+    ignored: [bool; 5],
 }
 
 impl ViewportPointer {
     /// The buttons this window holds on the host.
     #[must_use]
-    pub const fn held(&self) -> [bool; 3] {
+    pub const fn held(&self) -> [bool; 5] {
         self.accepted
     }
 
@@ -182,7 +183,7 @@ mod tests {
         for (step, sample) in (0..120u16).zip(&samples) {
             let sample = sample.expect("a move over the picture is a sample");
             assert!(close(sample.fraction, (f64::from(step) * 0.005, 0.5)));
-            assert_eq!(sample.held, [false; 3]);
+            assert_eq!(sample.held, [false; 5]);
         }
     }
 
@@ -195,13 +196,13 @@ mod tests {
         let press = pointer
             .apply(Some(PICTURE), button(500.0, 450.0, 0, true))
             .unwrap();
-        assert_eq!(press.held, [true, false, false]);
+        assert_eq!(press.held, [true, false, false, false, false]);
         let drag = pointer.apply(Some(PICTURE), moved(600.0, 500.0)).unwrap();
-        assert_eq!(drag.held, [true, false, false]);
+        assert_eq!(drag.held, [true, false, false, false, false]);
         let release = pointer
             .apply(Some(PICTURE), button(600.0, 500.0, 0, false))
             .unwrap();
-        assert_eq!(release.held, [false; 3]);
+        assert_eq!(release.held, [false; 5]);
         assert!(close(release.fraction, (0.6, 0.6)));
     }
 
@@ -217,12 +218,12 @@ mod tests {
         );
         let outside = pointer.apply(Some(PICTURE), moved(1500.0, 450.0)).unwrap();
         assert!(close(outside.fraction, (1.5, 0.5)));
-        assert_eq!(outside.held, [true, false, false]);
+        assert_eq!(outside.held, [true, false, false, false, false]);
         let release = pointer
             .apply(Some(PICTURE), button(1500.0, 100.0, 0, false))
             .unwrap();
         assert!(close(release.fraction, (1.5, -0.2)));
-        assert_eq!(release.held, [false; 3]);
+        assert_eq!(release.held, [false; 5]);
     }
 
     #[test]
@@ -232,13 +233,13 @@ mod tests {
             .apply(Some(PICTURE), button(500.0, 100.0, 0, true))
             .unwrap();
         assert_eq!(press.fraction, None, "no remote edge click");
-        assert_eq!(press.held, [false; 3]);
+        assert_eq!(press.held, [false; 5]);
         let into_picture = pointer.apply(Some(PICTURE), moved(500.0, 450.0)).unwrap();
-        assert_eq!(into_picture.held, [false; 3]);
+        assert_eq!(into_picture.held, [false; 5]);
         let release = pointer
             .apply(Some(PICTURE), button(500.0, 450.0, 0, false))
             .unwrap();
-        assert_eq!(release.held, [false; 3]);
+        assert_eq!(release.held, [false; 5]);
         // A free hover over the picture: no release is synthesised.
         assert!(close(release.fraction, (0.5, 0.5)));
         let release_outside = {
@@ -258,12 +259,12 @@ mod tests {
         let right = pointer
             .apply(Some(PICTURE), button(500.0, 100.0, 2, true))
             .unwrap();
-        assert_eq!(right.held, [true, false, false]);
+        assert_eq!(right.held, [true, false, false, false, false]);
         assert!(close(right.fraction, (0.5, -0.2)));
         let release_left = pointer
             .apply(Some(PICTURE), button(500.0, 100.0, 0, false))
             .unwrap();
-        assert_eq!(release_left.held, [false; 3]);
+        assert_eq!(release_left.held, [false; 5]);
         assert!(close(release_left.fraction, (0.5, -0.2)));
         let release_right = pointer
             .apply(Some(PICTURE), button(500.0, 100.0, 2, false))
@@ -289,7 +290,7 @@ mod tests {
         let mut pointer = ViewportPointer::default();
         let press = pointer.apply(None, button(10.0, 10.0, 0, true)).unwrap();
         assert_eq!(press.fraction, None);
-        assert_eq!(press.held, [false; 3]);
+        assert_eq!(press.held, [false; 5]);
         let empty = PictureRect {
             width: 0.0,
             ..PICTURE
@@ -307,9 +308,32 @@ mod tests {
     fn a_button_without_a_wire_code_is_skipped() {
         let mut pointer = ViewportPointer::default();
         assert_eq!(
-            pointer.apply(Some(PICTURE), button(1.0, 300.0, 3, true)),
+            pointer.apply(Some(PICTURE), button(1.0, 300.0, 5, true)),
             None
         );
-        assert_eq!(pointer.held(), [false; 3]);
+        assert_eq!(pointer.held(), [false; 5]);
+    }
+
+    #[test]
+    fn side_buttons_are_held_through_drag_and_released_even_outside() {
+        let mut pointer = ViewportPointer::default();
+        for index in [3, 4] {
+            let pressed = pointer
+                .apply(Some(PICTURE), button(500.0, 400.0, index, true))
+                .unwrap();
+            assert!(pressed.held[index]);
+        }
+        assert!(
+            pointer
+                .apply(Some(PICTURE), ViewportPointerEvent::Left)
+                .is_none()
+        );
+        for index in [3, 4] {
+            let released = pointer
+                .apply(Some(PICTURE), button(1100.0, 400.0, index, false))
+                .unwrap();
+            assert!(!released.held[index]);
+        }
+        assert_eq!(pointer.held(), [false; 5]);
     }
 }

@@ -53,9 +53,66 @@ pub enum StopReason {
     SessionEnded,
 }
 
+/// What a paste in progress may keep going on, read by the shell before
+/// every poll: a paste belongs to the session and window it began in and to
+/// the host policy that allowed it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts the shell reads each pass, each ending a paste on its own"
+)]
+pub struct PasteContext {
+    /// The connection now on screen ([`PasteKeys::bind`] names the one the
+    /// paste began in).
+    pub session: u64,
+    /// A session is in front and streaming.
+    pub in_session: bool,
+    /// The host's clipboard policy still lets Deck text be typed.
+    pub policy_allows: bool,
+    /// A local window of the Deck's own (Help, Colour check) has the
+    /// keyboard.
+    pub local_ui_open: bool,
+    /// A session window has the keyboard focus.
+    pub focused: bool,
+    /// The host, not this computer, has the keyboard.
+    pub keyboard_with_host: bool,
+}
+
+/// Why a paste in progress was ended by [`PasteKeys::guard`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteHalt {
+    /// Another connection is on screen: a paste never reaches a new session.
+    NewSession,
+    /// No session is in front.
+    NotInSession,
+    /// The host no longer lets Deck text be typed.
+    PolicyWithdrawn,
+    /// A local window took the keyboard.
+    LocalUiOpen,
+    /// The window lost the keyboard focus.
+    FocusLost,
+    /// The keyboard was given to this computer.
+    KeyboardAway,
+}
+
+impl PasteHalt {
+    const fn token(self) -> &'static str {
+        match self {
+            Self::NewSession => "new_session",
+            Self::NotInSession => "not_in_session",
+            Self::PolicyWithdrawn => "policy_withdrawn",
+            Self::LocalUiOpen => "local_ui_open",
+            Self::FocusLost => "focus_lost",
+            Self::KeyboardAway => "keyboard_away",
+        }
+    }
+}
+
 /// The session's paste, if any.
 #[derive(Debug, Default)]
 pub struct PasteKeys {
+    /// The connection the paste began in.
+    session: Option<u64>,
     settings: PasteSettings,
     pending: Option<PasteText>,
     /// The host said it cannot read its own keyboard layout, so the paste
@@ -69,9 +126,91 @@ pub struct PasteKeys {
     /// The host typed some of it without being able to check its layout.
     unverified: bool,
     notice: Option<(Instant, String)>,
+    /// Whose clipboard the text comes from, as the Deck says it ("this
+    /// Mac's", "this PC's").
+    clipboard_owner: Option<&'static str>,
 }
 
 impl PasteKeys {
+    /// Ties the paste just requested to the connection it began in. A paste
+    /// that is not bound never types ([`Self::guard`] ends it).
+    pub fn bind(&mut self, session: u64) {
+        self.session = Some(session);
+    }
+
+    /// Whether a long paste waits for the user's confirmation (typing has
+    /// not begun).
+    #[must_use]
+    pub const fn awaiting_confirmation(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// Ends a paste in progress, before anything more is sent, when what it
+    /// began on no longer holds: another connection, no session, a withdrawn
+    /// policy, a local window with the keyboard, a lost focus or a keyboard
+    /// that went to this computer. Does nothing for no paste. A withdrawn
+    /// policy is told; the rest end silently (the user caused them).
+    pub fn guard(&mut self, context: &PasteContext, now: Instant) -> Option<PasteHalt> {
+        if !self.captures_keyboard() {
+            return None;
+        }
+        let halt = if self.session != Some(context.session) {
+            PasteHalt::NewSession
+        } else if !context.in_session {
+            PasteHalt::NotInSession
+        } else if !context.policy_allows {
+            PasteHalt::PolicyWithdrawn
+        } else if context.local_ui_open {
+            PasteHalt::LocalUiOpen
+        } else if !context.focused {
+            PasteHalt::FocusLost
+        } else if !context.keyboard_with_host {
+            PasteHalt::KeyboardAway
+        } else {
+            return None;
+        };
+        tracing::info!(
+            target: crate::log_target::INPUT,
+            halt = halt.token(),
+            "paste as keystrokes ended"
+        );
+        self.stop(StopReason::SessionEnded, now);
+        self.session = None;
+        if halt == PasteHalt::PolicyWithdrawn {
+            self.tell(
+                now,
+                "Typing stopped: this host no longer allows text from the clipboard.".to_owned(),
+            );
+        }
+        Some(halt)
+    }
+
+    /// The session did not take a unit of the paste: typing stops (nothing
+    /// is counted as typed past it) and the user is told.
+    pub fn send_failed(&mut self, now: Instant) {
+        if let Some(typing) = self.typing.as_mut().filter(|typing| typing.active()) {
+            typing.cancel();
+            let (typed, total) = typing.progress();
+            tracing::info!(
+                target: crate::log_target::INPUT,
+                typed,
+                total,
+                "paste as keystrokes stopped: the session did not take it"
+            );
+            self.typing = None;
+            self.tell(
+                now,
+                format!("Typing stopped after {typed} of {total}: the session did not take it."),
+            );
+        }
+    }
+
+    /// Names the machine whose clipboard is typed, for the notice that its
+    /// text may not be (`screens::wording::DeckPlatform::this_machines`).
+    pub fn set_clipboard_owner(&mut self, owner: &'static str) {
+        self.clipboard_owner = Some(owner);
+    }
+
     /// Applies the user's settings to the next paste.
     pub fn configure(&mut self, settings: PasteSettings) {
         self.settings = settings.clamped();
@@ -115,9 +254,11 @@ impl PasteKeys {
         if !allowed {
             self.tell(
                 now,
-                "This host's administrator does not allow text from this Mac's clipboard, \
-                 typed or pasted."
-                    .to_owned(),
+                format!(
+                    "This host's administrator does not allow text from {} clipboard, typed or \
+                     pasted.",
+                    self.clipboard_owner.unwrap_or("this computer's")
+                ),
             );
             return PasteRequest::Refused;
         }
@@ -497,6 +638,170 @@ mod tests {
         );
         assert!(!paste.captures_keyboard());
         assert!(paste.notice.is_some());
+    }
+
+    fn context() -> PasteContext {
+        PasteContext {
+            session: 7,
+            in_session: true,
+            policy_allows: true,
+            local_ui_open: false,
+            focused: true,
+            keyboard_with_host: true,
+        }
+    }
+
+    #[test]
+    fn a_paste_ends_before_the_next_poll_when_what_it_began_on_changes() {
+        let now = Instant::now();
+        let halts = [
+            (
+                PasteContext {
+                    session: 8,
+                    ..context()
+                },
+                PasteHalt::NewSession,
+            ),
+            (
+                PasteContext {
+                    in_session: false,
+                    ..context()
+                },
+                PasteHalt::NotInSession,
+            ),
+            (
+                PasteContext {
+                    policy_allows: false,
+                    ..context()
+                },
+                PasteHalt::PolicyWithdrawn,
+            ),
+            (
+                PasteContext {
+                    local_ui_open: true,
+                    ..context()
+                },
+                PasteHalt::LocalUiOpen,
+            ),
+            (
+                PasteContext {
+                    focused: false,
+                    ..context()
+                },
+                PasteHalt::FocusLost,
+            ),
+            (
+                PasteContext {
+                    keyboard_with_host: false,
+                    ..context()
+                },
+                PasteHalt::KeyboardAway,
+            ),
+        ];
+        for (changed, expected) in halts {
+            let mut paste = PasteKeys::default();
+            assert_eq!(
+                paste.request(Some("hunter2"), HOST, true, false, now),
+                PasteRequest::Started
+            );
+            paste.bind(7);
+            assert_eq!(paste.guard(&context(), now), None, "nothing changed");
+            assert_eq!(paste.guard(&changed, now), Some(expected));
+            assert!(!paste.captures_keyboard() && !paste.typing());
+            // Ended: it types nothing more, and a later poll is empty.
+            assert!(paste.poll(now, false).units.is_empty());
+            assert_eq!(paste.guard(&changed, now), None);
+        }
+    }
+
+    #[test]
+    fn a_confirmation_does_not_survive_into_a_new_session_and_an_unbound_paste_never_types() {
+        let now = Instant::now();
+        let mut paste = PasteKeys::default();
+        paste.configure(PasteSettings {
+            confirm_above: 3,
+            ..PasteSettings::default()
+        });
+        assert_eq!(
+            paste.request(Some("four"), HOST, true, false, now),
+            PasteRequest::AskFirst
+        );
+        paste.bind(7);
+        assert!(paste.awaiting_confirmation());
+        assert_eq!(
+            paste.guard(
+                &PasteContext {
+                    session: 9,
+                    ..context()
+                },
+                now
+            ),
+            Some(PasteHalt::NewSession)
+        );
+        assert!(!paste.awaiting_confirmation() && !paste.confirm());
+        // Never bound to a session: ended at the first check.
+        assert_eq!(
+            paste.request(Some("pw"), HOST, true, false, now),
+            PasteRequest::Started
+        );
+        assert_eq!(paste.guard(&context(), now), Some(PasteHalt::NewSession));
+    }
+
+    #[test]
+    fn a_withdrawn_policy_is_told_without_quoting_the_text() {
+        let now = Instant::now();
+        let mut paste = PasteKeys::default();
+        let _ = paste.request(Some("secret"), HOST, true, false, now);
+        paste.bind(7);
+        let _ = paste.guard(
+            &PasteContext {
+                policy_allows: false,
+                ..context()
+            },
+            now,
+        );
+        let (_, text) = paste.notice.clone().expect("told");
+        assert!(text.contains("no longer allows") && !text.contains("secret"));
+    }
+
+    #[test]
+    fn a_unit_the_session_did_not_take_stops_the_paste_and_says_how_far_it_got() {
+        let now = Instant::now();
+        let mut paste = PasteKeys::default();
+        let _ = paste.request(Some("abcd"), HOST, true, false, now);
+        paste.bind(7);
+        paste.send_failed(now);
+        assert!(!paste.typing() && !paste.captures_keyboard());
+        let (_, text) = paste.notice.clone().expect("told");
+        assert!(text.contains("did not take it") && !text.contains("abcd"));
+        // Nothing to stop: no notice for a paste that is not typing.
+        let mut idle = PasteKeys::default();
+        idle.send_failed(now);
+        assert!(idle.notice.is_none());
+    }
+
+    #[test]
+    fn the_policy_refusal_names_whose_clipboard_it_is() {
+        let now = Instant::now();
+        for (owner, expected) in [
+            (None, "this computer's"),
+            (Some("this Mac's"), "this Mac's"),
+            (Some("this PC's"), "this PC's"),
+        ] {
+            let mut paste = PasteKeys::default();
+            if let Some(owner) = owner {
+                paste.set_clipboard_owner(owner);
+            }
+            assert_eq!(
+                paste.request(Some("x"), HOST, false, false, now),
+                PasteRequest::Refused
+            );
+            let (_, text) = paste.notice.expect("the refusal is told");
+            assert!(
+                text.contains(&format!("from {expected} clipboard")),
+                "{text}"
+            );
+        }
     }
 
     #[test]

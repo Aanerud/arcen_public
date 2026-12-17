@@ -29,9 +29,50 @@ handles, capture APIs, or injection APIs and forbids unsafe code.
   `DeckCursorState` applies it on the Deck. Named shapes
   (`shape_for_x_cursor_name`) remain the fallback for a Deck that does not
   take images.
-- `InputLaneOutbox` holds what the bounded input/cursor lane queue could not
-  take, in order: edges are never dropped, merged or reordered, and only
-  motion behind motion of the same kind is coalesced.
+- `InputLaneOutbox` holds input in order. Checked admission accounts for
+  framed bytes, record count and original enqueue time. Coalescing a
+  trailing motion does not give it a new age. A refused record never
+  advances the accepted region state. Deck Core applies the same budget
+  to the handoff before this outbox and ends the attachment explicitly
+  when it can no longer deliver edges safely.
+
+## Scroll and gesture input (input revision 5)
+
+The Deck and Pier must agree on the input revision before input starts.
+This is independent of the transport version. A mismatched peer needs an
+update, not a guess about what its scroll deltas mean.
+
+Positive wheel travel scrolls the viewport up or right. A content
+translation to the right and down therefore becomes `(-x, +y)` through
+`touchpad::content_translation_to_scroll`. Apply this once at capture,
+not to raw wheel messages. Use the OS's delivered translation: do not
+apply the user's scrolling preference a second time.
+
+| Unit | Single-display value | Region value for the same travel |
+| --- | --- | --- |
+| `line` | 1 notch | 120 |
+| `wheel` | 30 high-resolution wheel units (a quarter notch) | 30 |
+| `pixel` | 3 logical pixels | 360 |
+
+`deck_wheel::RegionScrollFraction` and `region_scroll_to_single` convert
+the scroll values. The region's **pointer position** uses its own logical
+pixel coordinates regardless of scroll unit. A phase boundary can carry
+zero travel on both axes. Keep the boundary without sending a wheel tick.
+Do not carry fractional travel into a different window or attachment.
+
+`host_scroll::HostScrollTranslator` accepts both message forms. On a
+`Native` pixel route it returns fixed-point pixel travel. On an `Emulated`
+route it conserves fractions and returns one high-resolution wheel unit per
+pixel. The remote application and OS decide how far a wheel step scrolls.
+`precise_scroll_v1` alone does not authorize pixels: check `pixel_scroll`
+too. An unknown or refused pixel route must not receive pixel samples.
+
+`gesture_routes` distinguishes native handling, shortcut emulation and
+refusal for magnify, rotate, smart zoom and swipe individually. Neither
+an unknown route nor a generic gesture capability promises native input.
+Button ids 1–5 mean left, middle, right, back and forward; use the
+peer's `mouse_buttons` facts rather than inferring support from its OS.
+See [ED-0007](../../docs/earned-differences/ED-0007-shared-input-parity.md).
 
 ## Contracts
 
@@ -79,7 +120,7 @@ handles, capture APIs, or injection APIs and forbids unsafe code.
   indices `0..width-1` / `0..height-1` and back across every output
   rotation/reflection and negative origin. Mapping uses the descriptor's
   explicit physical stream size; `Scale120` remains presentation metadata.
-- `RegionInputState` is the one semantic aggregate for the dormant
+- `RegionInputState` is the one semantic aggregate for the
   region-scoped input wire. It validates the current `AppliedRegionSet`
   generation/id and exclusive local logical bounds before atomically advancing
   one nonzero sequence. It owns pointer focus/active region/latest position,

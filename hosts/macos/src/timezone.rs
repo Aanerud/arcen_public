@@ -300,8 +300,16 @@ fn apply_locked(
         .map_err(|_| "session timezone launchctl mutex is poisoned".to_owned())?;
     let sentinel = env_guard.getenv(SESSION_SENTINEL)?;
     let current_tz = env_guard.getenv(TZ)?;
-    if sentinel.is_none() && current_tz.is_some() {
-        return Ok(SessionTimezoneOutcome::UserDefinedTimezone);
+    match (sentinel.as_deref(), current_tz.as_deref()) {
+        (None, Some(_)) => return Ok(SessionTimezoneOutcome::UserDefinedTimezone),
+        // A marker a crashed agent left whose zone the user has since changed
+        // no longer describes anything Arcen set: drop the marker, keep their
+        // zone, as the restore does.
+        (Some(marker), Some(current)) if marker != current => {
+            env_guard.unsetenv(SESSION_SENTINEL)?;
+            return Ok(SessionTimezoneOutcome::UserDefinedTimezone);
+        }
+        _ => {}
     }
     env_guard.setenv(SESSION_SENTINEL, timezone)?;
     if let Err(error) = env_guard.setenv(TZ, timezone) {
@@ -420,6 +428,7 @@ mod tests {
     struct FakeState {
         vars: BTreeMap<String, String>,
         operations: Vec<String>,
+        failing_unset: Option<String>,
     }
 
     #[derive(Clone, Default)]
@@ -457,6 +466,10 @@ mod tests {
         fn operations(&self) -> Vec<String> {
             self.state.lock().unwrap().operations.clone()
         }
+
+        fn fail_unset_of(&self, name: Option<&str>) {
+            self.state.lock().unwrap().failing_unset = name.map(str::to_owned);
+        }
     }
 
     impl LaunchctlEnv for SharedFake {
@@ -473,6 +486,9 @@ mod tests {
 
         fn unsetenv(&mut self, name: &str) -> Result<(), String> {
             let mut state = self.state.lock().unwrap();
+            if state.failing_unset.as_deref() == Some(name) {
+                return Err(format!("launchctl: could not unset {name}"));
+            }
             state.operations.push(format!("unset:{name}"));
             state.vars.remove(name);
             Ok(())
@@ -593,6 +609,77 @@ mod tests {
         assert_eq!(fake.var(TZ).as_deref(), Some("Europe/Oslo"));
         assert_eq!(fake.var(SESSION_SENTINEL), None);
         assert_eq!(fake.operations(), ["unset:ARCEN_SESSION_TZ"]);
+    }
+
+    #[test]
+    fn apply_keeps_a_zone_the_user_changed_after_a_crashed_agent() {
+        let fake = SharedFake::default();
+        fake.set_var(SESSION_SENTINEL, "Asia/Tokyo");
+        fake.set_var(TZ, "Europe/Oslo");
+        let env = fake.env();
+        let mut runtime = runtime();
+        assert!(matches!(
+            apply_locked(&env, &mut runtime, "Asia/Seoul").unwrap(),
+            SessionTimezoneOutcome::UserDefinedTimezone
+        ));
+        assert_eq!(fake.var(TZ).as_deref(), Some("Europe/Oslo"));
+        assert_eq!(fake.var(SESSION_SENTINEL), None);
+        assert_eq!(fake.operations(), ["unset:ARCEN_SESSION_TZ"]);
+    }
+
+    #[test]
+    fn apply_takes_over_a_marker_that_still_matches_its_zone() {
+        let fake = SharedFake::default();
+        fake.set_var(SESSION_SENTINEL, "Asia/Tokyo");
+        fake.set_var(TZ, "Asia/Tokyo");
+        let env = fake.env();
+        let mut runtime = runtime();
+        let SessionTimezoneOutcome::Applied(lease) =
+            apply_locked(&env, &mut runtime, "Asia/Seoul").unwrap()
+        else {
+            panic!("expected applied lease");
+        };
+        assert_eq!(fake.var(TZ).as_deref(), Some("Asia/Seoul"));
+        std::mem::forget(lease);
+    }
+
+    #[test]
+    fn a_restore_that_fails_keeps_the_marker_so_recovery_can_retry() {
+        let fake = SharedFake::default();
+        fake.set_var(SESSION_SENTINEL, "Asia/Tokyo");
+        fake.set_var(TZ, "Asia/Tokyo");
+        let env = fake.env();
+        let mut runtime = runtime();
+        fake.fail_unset_of(Some(TZ));
+        assert!(restore_locked(&env, &mut runtime).is_err());
+        assert_eq!(fake.var(TZ).as_deref(), Some("Asia/Tokyo"));
+        assert_eq!(fake.var(SESSION_SENTINEL).as_deref(), Some("Asia/Tokyo"));
+        fake.fail_unset_of(None);
+        let restored = restore_locked(&env, &mut runtime).unwrap().unwrap();
+        assert!(restored.unset_tz);
+        assert_eq!(fake.var(TZ), None);
+        assert_eq!(fake.var(SESSION_SENTINEL), None);
+    }
+
+    #[test]
+    fn a_repeated_restore_never_overwrites_a_zone_set_after_an_interrupted_one() {
+        let fake = SharedFake::default();
+        fake.set_var(SESSION_SENTINEL, "Asia/Tokyo");
+        fake.set_var(TZ, "Asia/Tokyo");
+        let env = fake.env();
+        let mut runtime = runtime();
+        // Interrupted after TZ went and before the marker did.
+        fake.fail_unset_of(Some(SESSION_SENTINEL));
+        assert!(restore_locked(&env, &mut runtime).is_err());
+        assert_eq!(fake.var(TZ), None);
+        fake.fail_unset_of(None);
+        fake.set_var(TZ, "Europe/Oslo");
+        let restored = restore_locked(&env, &mut runtime).unwrap().unwrap();
+        assert!(!restored.unset_tz);
+        assert_eq!(fake.var(TZ).as_deref(), Some("Europe/Oslo"));
+        assert_eq!(fake.var(SESSION_SENTINEL), None);
+        assert_eq!(restore_locked(&env, &mut runtime).unwrap(), None);
+        assert_eq!(fake.var(TZ).as_deref(), Some("Europe/Oslo"));
     }
 
     #[test]

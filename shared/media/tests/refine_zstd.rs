@@ -395,6 +395,7 @@ fn the_hub_and_a_compositor_reach_level_three() {
         readbacks: Vec::new(),
     };
     let mut frame_fence = None;
+    let mut abandoned_first_readback = false;
     runtime.observe_whole(&pixels, grid.width as usize * 4);
     for _ in 0..400 {
         let mut out = Vec::new();
@@ -415,11 +416,22 @@ fn the_hub_and_a_compositor_reach_level_three() {
         }
         // The presenter draws the last frame with its fence.
         if let Some((monitor, fence)) = frame_fence {
-            hub.compose(&mut compositor, monitor, fence);
+            let (_, mut ticket) = hub.compose_tracked(&mut compositor, monitor, fence);
+            if !abandoned_first_readback && let Some(abandoned) = ticket.take() {
+                let first = compositor.readbacks.pop().unwrap();
+                drop(abandoned);
+                let (active, retry) = hub.compose_tracked(&mut compositor, monitor, fence);
+                assert!(active);
+                assert!(retry.is_some(), "the abandoned readback must be reissued");
+                assert_eq!(compositor.readbacks.last(), Some(&first));
+                ticket = retry;
+                abandoned_first_readback = true;
+            }
             hub.presented(monitor, fence);
-            for request in std::mem::take(&mut compositor.readbacks) {
+            if let Some(ticket) = ticket {
+                let request = compositor.readbacks.pop().unwrap();
                 let blocks = compositor.read(&request);
-                assert!(hub.complete_readback(&ReadbackResult { request, blocks }));
+                assert!(ticket.complete(&ReadbackResult { request, blocks }));
             }
         }
         if hub.status(1).text == "Exact: 100% of picture verified (level 3)" {
@@ -429,6 +441,207 @@ fn the_hub_and_a_compositor_reach_level_three() {
         std::thread::sleep(Duration::from_millis(10));
     }
     panic!("not verified to level 3: {}", hub.status(1).text);
+}
+
+fn stage_readback(hub: &arcen_media::refine::hub::DeckRefineHub, monitor_id: u16) {
+    use arcen_media::refine::deck::RefineAdmission;
+    use arcen_media::refine::digest::{DigestContext, block_fingerprint, canonical_digest};
+    use arcen_media::refine::tile::RefineGrid;
+    use arcen_protocol::refine::{
+        BarrierReason, BlockRuns, CODEC_DELTA_ZSTD1, RefineBarrier, RefineContractBytes,
+        RefineDigest, RefineDomain, RefineFence, RefineScope, RefineTileHeader,
+    };
+    use std::{num::NonZeroU32, time::Duration};
+
+    let scope = RefineScope {
+        monitor_id,
+        topology_generation: 1,
+        stream_epoch: 1,
+        generation: NonZeroU32::new(1).unwrap(),
+    };
+    let contract = RefineContractBytes {
+        domain: RefineDomain::Rgb.wire(),
+        depth: 10,
+        transfer: 1,
+        primaries: 1,
+        matrix: 0,
+        range: 1,
+        chroma: 2,
+    };
+    let grid = RefineGrid {
+        width: 16,
+        height: 16,
+    };
+    let now = Duration::ZERO;
+    hub.with_session(|session| {
+        session
+            .on_video_record(
+                &RefineBarrier {
+                    scope,
+                    reason: BarrierReason::Start,
+                    contract,
+                    source_width: grid.width,
+                    source_height: grid.height,
+                }
+                .encode(),
+                now,
+            )
+            .unwrap();
+        session
+            .on_video_record(
+                &RefineFence {
+                    scope,
+                    fence: 1,
+                    block_count: 1,
+                    invalidated: BlockRuns::from_sorted_indices([]),
+                }
+                .encode(),
+                now,
+            )
+            .unwrap();
+        let tile = RefineTileHeader {
+            scope,
+            valid_from_fence: 1,
+            domain: RefineDomain::Rgb,
+            depth: 10,
+            codec: CODEC_DELTA_ZSTD1,
+            x: 0,
+            y: 0,
+            width: 16,
+            height: 16,
+            payload_len: 1,
+        };
+        let RefineAdmission::Tile(ticket) = session.on_refine_record(&tile.encode_with(&[0]), now)
+        else {
+            panic!("tile admission failed");
+        };
+        let codes = TileCodes::new(16, 16, vec![61; 768]).unwrap();
+        session.commit(&ticket, &codes, now).unwrap();
+        let context = DigestContext {
+            scope,
+            fence: 1,
+            contract,
+            grid,
+        };
+        let digest = RefineDigest {
+            scope,
+            fence: 1,
+            digest: canonical_digest(&context, &[(0, block_fingerprint(16, 16, &[61; 768]))]),
+            block_count: 1,
+            coverage: BlockRuns::from_sorted_indices([0]),
+        };
+        assert_eq!(
+            session.on_refine_record(&digest.encode(), now),
+            RefineAdmission::Digest
+        );
+        session.on_presented(monitor_id, 1, now);
+    });
+}
+
+#[test]
+fn an_abandoned_readback_can_be_reissued_for_the_same_fence() {
+    use arcen_media::refine::hub::{DeckRefineHub, ReadbackResult};
+
+    let hub = DeckRefineHub::new();
+    stage_readback(&hub, 1);
+    let mut compositor = MemoryCompositor {
+        width: 0,
+        overlay: Vec::new(),
+        readbacks: Vec::new(),
+    };
+    let (active, abandoned) = hub.compose_tracked(&mut compositor, 1, 1);
+    assert!(active);
+    let abandoned = abandoned.unwrap();
+    let first = compositor.readbacks.pop().unwrap();
+    let (active, duplicate) = hub.compose_tracked(&mut compositor, 1, 1);
+    assert!(active);
+    assert!(duplicate.is_none());
+    assert!(compositor.readbacks.is_empty());
+
+    drop(abandoned);
+    let (_, retry) = hub.compose_tracked(&mut compositor, 1, 1);
+    let retry = retry.expect("the first GPU request never completed");
+    let request = compositor.readbacks.pop().unwrap();
+    assert_eq!(request, first);
+    assert!(!retry.complete(&ReadbackResult {
+        request,
+        blocks: Vec::new(),
+    }));
+
+    let (_, retry) = hub.compose_tracked(&mut compositor, 1, 1);
+    let mut request = compositor.readbacks.pop().unwrap();
+    let blocks = compositor.read(&request);
+    request.blocks[0].width = u32::MAX;
+    request.blocks[0].x = 16;
+    assert!(!retry.unwrap().complete(&ReadbackResult { request, blocks }));
+
+    let (_, retry) = hub.compose_tracked(&mut compositor, 1, 1);
+    let request = compositor.readbacks.pop().unwrap();
+    let blocks = compositor.read(&request);
+    assert!(retry.unwrap().complete(&ReadbackResult { request, blocks }));
+}
+
+#[test]
+fn a_readback_from_before_reset_cannot_complete_a_reused_fence() {
+    use arcen_media::refine::hub::{DeckRefineHub, ReadbackResult};
+
+    let hub = DeckRefineHub::new();
+    stage_readback(&hub, 1);
+    let mut compositor = MemoryCompositor {
+        width: 0,
+        overlay: Vec::new(),
+        readbacks: Vec::new(),
+    };
+    let (_, old) = hub.compose_tracked(&mut compositor, 1, 1);
+    let request = compositor.readbacks.pop().unwrap();
+    let blocks = compositor.read(&request);
+    let result = ReadbackResult { request, blocks };
+
+    hub.reset();
+    stage_readback(&hub, 1);
+    let (_, current) = hub.compose_tracked(&mut compositor, 1, 1);
+    let current = current.unwrap();
+    assert_eq!(compositor.readbacks.pop().unwrap(), result.request);
+    assert!(!old.unwrap().complete(&result));
+    assert!(hub.compose_tracked(&mut compositor, 1, 1).1.is_none());
+    assert!(current.complete(&result));
+}
+
+#[test]
+fn readback_claims_are_independent_across_active_monitors() {
+    use arcen_media::refine::deck::DeckRefineSession;
+    use arcen_media::refine::hub::{DeckRefineHub, ReadbackResult};
+
+    let hub = DeckRefineHub::new();
+    hub.with_session(|session| *session = DeckRefineSession::new().with_max_monitors(2));
+    stage_readback(&hub, 1);
+    stage_readback(&hub, 2);
+    let mut compositor = MemoryCompositor {
+        width: 0,
+        overlay: Vec::new(),
+        readbacks: Vec::new(),
+    };
+    let (_, first) = hub.compose_tracked(&mut compositor, 1, 1);
+    let first = first.unwrap();
+    let request = compositor.readbacks.pop().unwrap();
+    let blocks = compositor.read(&request);
+    let first_result = ReadbackResult { request, blocks };
+    let (_, second) = hub.compose_tracked(&mut compositor, 2, 1);
+    let second = second.unwrap();
+    let request = compositor.readbacks.pop().unwrap();
+    assert_eq!(request.monitor_id, 2);
+    let blocks = compositor.read(&request);
+    let second_result = ReadbackResult { request, blocks };
+
+    assert!(hub.compose(&mut compositor, 1, 1));
+    assert!(compositor.readbacks.is_empty());
+    assert!(!hub.complete_readback(&first_result));
+    assert!(!first.complete(&second_result));
+    assert!(hub.compose_tracked(&mut compositor, 2, 1).1.is_none());
+    assert!(second.complete(&second_result));
+    let (_, retry) = hub.compose_tracked(&mut compositor, 1, 1);
+    assert_eq!(compositor.readbacks.pop().unwrap(), first_result.request);
+    assert!(retry.unwrap().complete(&first_result));
 }
 
 /// The macOS Pier's path: an `xf44`-shaped Y′CbCr 4:4:4 source, observed

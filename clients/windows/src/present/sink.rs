@@ -221,6 +221,30 @@ impl D3d11VideoSink {
     }
 }
 
+impl D3d11VideoSink {
+    /// What this presenter knows of the path to the glass: its contract, the
+    /// mode it presents and how DWM showed the last presents. The window's
+    /// output (bits per colour, advanced colour) is the caller's to add.
+    #[must_use]
+    pub fn depth_facts(&self) -> super::depth::DepthFacts {
+        let handle = self.thread.as_ref().map(PresenterThread::handle);
+        super::depth::DepthFacts {
+            pipeline: self.pipeline,
+            // A mode only counts once a picture was presented in it.
+            mode: handle
+                .as_ref()
+                .filter(|handle| handle.has_presented())
+                .and_then(super::thread::PresenterHandle::mode),
+            output_bits_per_color: None,
+            advanced_color_enabled: None,
+            composition: handle.as_ref().map_or(
+                super::depth::CompositionPath::Unknown,
+                super::thread::PresenterHandle::composition,
+            ),
+        }
+    }
+}
+
 impl VideoPresenterSink for D3d11VideoSink {
     type NativeFrame = D3d11Picture;
 
@@ -414,7 +438,9 @@ impl VideoPresenterSink for D3d11VideoSink {
                 "DXGI_COLOR_SPACE_{}",
                 super::display::color_space_name(mode.color_space())
             )),
-            // `present` fills this from `depth::effective_depth`.
+            // The verdict needs the window's output, which only the UI
+            // thread reads: the shell decides it from [`Self::depth_facts`]
+            // (shared `screens::statistics::output_depth_row`).
             depth_warning: None,
         })
     }

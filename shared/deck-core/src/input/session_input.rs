@@ -25,9 +25,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use arcen_input::deck_events::{DeckInputEvent, DeckInputSink, LedCursor};
 use arcen_input::deck_pen::ImageRect;
-use arcen_input::deck_wheel::WheelScroll;
+use arcen_input::deck_wheel::{RegionScrollFraction, WheelScroll};
 use arcen_input::keyboard::HostKeyEdge;
-use arcen_input::{GestureSample, PenEvent, RegionInputWireMessage, ScrollPhase, ScrollUnit};
+use arcen_input::{GestureSample, PenEvent, RegionInputWireMessage, ScrollPhase};
 use arcen_media::{MonitorDesktopRect, RequestedMonitorTopology, SessionMonitorId};
 use arcen_protocol::messages::{
     KeyEventMsg, KeyResetModifiersMsg, MouseMoveRelativeMsg, PointerMotionMode, ScrollUnitMsg,
@@ -76,8 +76,12 @@ struct State {
     pen: PenOutlet,
     /// The window the pen was last in.
     pen_monitor: Option<SessionMonitorId>,
-    /// The host advertised gestures (`supports_gestures_v1`).
-    gestures: bool,
+    /// What each gesture really does on the host.
+    gestures: arcen_protocol::messages::GestureRoutesMsg,
+    /// Pixel scroll needs an explicit native or emulated host route.
+    pixel_scroll: arcen_protocol::messages::GestureRouteMsg,
+    /// Five independently offered mouse buttons; unknown is not acceptance.
+    mouse_buttons: arcen_protocol::messages::MouseButtonsMsg,
     sequence: u64,
     last_keyboard_ns: u64,
     /// The Deck's Caps Lock, stated on every key event (`None`: unknown).
@@ -91,6 +95,9 @@ struct State {
     surfaces: Vec<PictureSurface>,
     /// The host's applied layout, the drag's fallback geometry.
     host_layout: Vec<(SessionMonitorId, MonitorDesktopRect)>,
+    scroll_fraction: RegionScrollFraction,
+    scroll_monitor: Option<SessionMonitorId>,
+    scroll_seen: bool,
 }
 
 /// What a pointer message does to the drag.
@@ -142,6 +149,9 @@ impl SessionInput {
             .collect();
         state.surfaces.clear();
         state.drag.reset();
+        state.scroll_fraction.clear();
+        state.scroll_monitor = None;
+        state.scroll_seen = false;
         Ok(())
     }
 
@@ -163,6 +173,9 @@ impl SessionInput {
             state.host_layout.clear();
             state.surfaces.clear();
             state.drag.reset();
+            state.scroll_fraction.clear();
+            state.scroll_monitor = None;
+            state.scroll_seen = false;
         }
         Ok(())
     }
@@ -201,10 +214,21 @@ impl SessionInput {
         self.lock().pen.set_host_buttons(host);
     }
 
-    /// Whether the host takes trackpad gestures (`supports_gestures_v1`);
-    /// otherwise a pinch sends nothing, as on the macOS Deck.
-    pub fn set_gestures(&self, gestures: bool) {
+    /// The host's explicit gesture routes. Unknown/refused samples are not
+    /// sent; an emulated shortcut is never described as native.
+    pub fn set_gestures(&self, gestures: arcen_protocol::messages::GestureRoutesMsg) {
         self.lock().gestures = gestures;
+    }
+
+    /// The host's separately advertised Pixel scroll route.
+    pub fn set_pixel_scroll_route(&self, route: arcen_protocol::messages::GestureRouteMsg) {
+        self.lock().pixel_scroll = route;
+    }
+
+    /// Only explicitly accepted buttons may be pressed. A release of a
+    /// button already held remains deliverable if the offer changes.
+    pub fn set_mouse_buttons(&self, buttons: arcen_protocol::messages::MouseButtonsMsg) {
+        self.lock().mouse_buttons = buttons;
     }
 
     /// Where the window showing `monitor` is on the Deck's desktop: its
@@ -240,16 +264,21 @@ impl SessionInput {
     /// One event from the window showing `monitor`.
     pub fn input(&self, monitor: Option<SessionMonitorId>, event: DeckInputEvent) {
         match event {
-            DeckInputEvent::Keys(edges) => self.keys(&edges),
+            DeckInputEvent::Keys(edges) => {
+                self.keys(&edges);
+            }
             DeckInputEvent::CapsLock(on) => self.lock().caps_lock = on,
             DeckInputEvent::Reset { reason } => {
+                self.lock().scroll_fraction.clear();
                 let reset = KeyResetModifiersMsg {
                     reason: reason.to_owned(),
                     ..KeyResetModifiersMsg::default()
                 };
                 self.send_value(serde_json::to_value(reset));
             }
-            DeckInputEvent::Text(text) => self.text(text),
+            DeckInputEvent::Text(text) => {
+                self.text(text);
+            }
             DeckInputEvent::PointerMove { x, y } => {
                 self.lock().relative = false;
                 let Some((monitor, at)) = self.place(monitor, (x, y), PointerEdge::Motion) else {
@@ -288,7 +317,9 @@ impl SessionInput {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn keys(&self, edges: &[HostKeyEdge]) {
+    /// Whether every edge was handed to the session.
+    fn keys(&self, edges: &[HostKeyEdge]) -> bool {
+        let mut all_sent = true;
         for edge in edges {
             let message = {
                 let mut state = self.lock();
@@ -313,11 +344,14 @@ impl SessionInput {
                     ..KeyEventMsg::default()
                 }
             };
-            self.send_value(serde_json::to_value(message));
+            all_sent &= self.send_value(serde_json::to_value(message));
         }
+        all_sent
     }
 
-    fn text(&self, text: String) {
+    /// Sends committed text; the sequence it carries when it was sent, for
+    /// matching the host's report on it.
+    fn text(&self, text: String) -> Option<u64> {
         let sequence = {
             let mut state = self.lock();
             state.sequence = state.sequence.saturating_add(1);
@@ -330,12 +364,56 @@ impl SessionInput {
                 sequence,
                 "committed text not sendable; dropped"
             );
-            return;
+            return None;
         }
-        self.send_value(serde_json::to_value(message));
+        self.send_value(serde_json::to_value(message))
+            .then_some(sequence)
+    }
+
+    /// One unit of an explicit Paste as Keystrokes
+    /// ([`arcen_input::text::PasteUnit`]), in the order the paste produced
+    /// it: text goes as a commit (its sequence is returned, for
+    /// [`crate::paste_keys::PasteKeys::sent_commit`]); a key goes as a press
+    /// and its release with no modifier. A unit the session did not take is
+    /// [`PasteDelivery::Rejected`], never counted as typed. Only the unit's
+    /// size is logged, never what it says.
+    #[must_use]
+    pub fn paste_unit(&self, unit: arcen_input::text::PasteUnit) -> PasteDelivery {
+        match unit {
+            arcen_input::text::PasteUnit::Text(text) => self
+                .text(text)
+                .map_or(PasteDelivery::Rejected, PasteDelivery::Commit),
+            arcen_input::text::PasteUnit::Key(key) => {
+                let qt_key = key.qt_key();
+                let edge = |pressed| HostKeyEdge {
+                    qt_key,
+                    pressed,
+                    modifiers: 0,
+                };
+                if self.keys(&[edge(true), edge(false)]) {
+                    PasteDelivery::Tapped
+                } else {
+                    PasteDelivery::Rejected
+                }
+            }
+        }
     }
 
     fn button(&self, monitor: Option<SessionMonitorId>, button: u8, pressed: bool, at: (f64, f64)) {
+        let accepted_or_held = {
+            let state = self.lock();
+            state.mouse_buttons.accepts(button)
+                || (!pressed
+                    && state.runtime.as_ref().is_some_and(|runtime| {
+                        runtime
+                            .input_state()
+                            .held_buttons()
+                            .any(|held| held == button)
+                    }))
+        };
+        if !accepted_or_held {
+            return;
+        }
         if self.lock().relative {
             // Locked: the button goes where the host pointer already is.
             let messages = {
@@ -408,6 +486,12 @@ impl SessionInput {
     }
 
     fn scroll(&self, monitor: Option<SessionMonitorId>, scroll: WheelScroll, at: (f64, f64)) {
+        if scroll.unit == ScrollUnitMsg::Pixel && !self.lock().pixel_scroll.accepted() {
+            return;
+        }
+        if !scroll.dx.is_finite() || !scroll.dy.is_finite() {
+            return;
+        }
         // While locked the host scrolls where its pointer is (the macOS rule).
         let mode = if self.lock().relative {
             PointerMotionMode::Relative
@@ -422,44 +506,41 @@ impl SessionInput {
                 let (Some(dx), Some(dy)) = (whole_ticks(scroll.dx), whole_ticks(scroll.dy)) else {
                     return;
                 };
+                self.lock().scroll_fraction.clear();
                 self.pointer(monitor, at, mode, |runtime, viewport, at, sequence, now| {
                     runtime.pointer_scroll(viewport, at, dx, dy, sequence, now)
                 });
             }
-            ScrollUnitMsg::Point => {
-                #[allow(clippy::cast_precision_loss, reason = "a small constant")]
-                let units =
-                    |value: f64| (value * arcen_media::LOGICAL_UNITS_PER_PIXEL as f64).round();
-                let (dx, dy) = (units(scroll.dx), units(scroll.dy));
-                #[allow(
-                    clippy::cast_possible_truncation,
-                    reason = "rounded and range-checked by the runtime"
-                )]
-                let (dx, dy) = (dx as i64, dy as i64);
-                // A phase without travel still matters: a gesture's end is
-                // what lets the host start its own momentum (the macOS rule).
-                let (dx, dy) = match scroll.phase {
-                    ScrollPhase::Began | ScrollPhase::Ended | ScrollPhase::Cancelled
-                        if dx == 0 && dy == 0 =>
-                    {
-                        (0, 1)
+            ScrollUnitMsg::Wheel | ScrollUnitMsg::Pixel => {
+                let delta = {
+                    let mut state = self.lock();
+                    let mut fraction = if !state.scroll_seen || state.scroll_monitor != monitor {
+                        RegionScrollFraction::new()
+                    } else {
+                        state.scroll_fraction
+                    };
+                    let delta = fraction.encode(scroll);
+                    if delta.is_some() {
+                        state.scroll_fraction = fraction;
+                        state.scroll_monitor = monitor;
+                        state.scroll_seen = true;
                     }
-                    _ => (dx, dy),
+                    delta
                 };
-                if dx == 0 && dy == 0 {
+                let Some((dx, dy)) = delta else {
+                    return;
+                };
+                if dx == 0
+                    && dy == 0
+                    && matches!(scroll.phase, ScrollPhase::None | ScrollPhase::Changed)
+                {
                     return;
                 }
                 let phase = scroll.phase;
+                let unit = scroll.unit.into();
                 self.pointer(monitor, at, mode, |runtime, viewport, at, sequence, now| {
                     runtime.pointer_scroll_units_with_details(
-                        viewport,
-                        at,
-                        dx,
-                        dy,
-                        ScrollUnit::Point,
-                        phase,
-                        sequence,
-                        now,
+                        viewport, at, dx, dy, unit, phase, sequence, now,
                     )
                 });
             }
@@ -469,7 +550,7 @@ impl SessionInput {
     fn gesture(&self, sample: GestureSample) {
         let value = {
             let mut state = self.lock();
-            if !state.gestures {
+            if !sample.route(state.gestures).accepted() {
                 return;
             }
             state.sequence = state.sequence.saturating_add(1);
@@ -641,7 +722,7 @@ impl SessionInput {
                 if !state.region_input_confirmed {
                     tracing::error!(
                         target: crate::log_target::INPUT,
-                        "region input send blocked because input-v4 capability was not negotiated",
+                        "region input send blocked because region-input capability was not negotiated",
                     );
                     return;
                 }
@@ -673,17 +754,31 @@ impl SessionInput {
         }
     }
 
-    fn send_value(&self, value: Result<serde_json::Value, serde_json::Error>) {
+    /// Whether the record was handed to the session.
+    fn send_value(&self, value: Result<serde_json::Value, serde_json::Error>) -> bool {
         let Ok(value) = value else {
-            return;
+            return false;
         };
         if self.commands.send(SessionCommand::Json(value)).is_err() {
             tracing::debug!(
                 target: crate::log_target::INPUT,
                 "input after the session ended; dropped"
             );
+            return false;
         }
+        true
     }
+}
+
+/// What became of one unit of a paste ([`SessionInput::paste_unit`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteDelivery {
+    /// Text was sent as the commit with this sequence.
+    Commit(u64),
+    /// A key press and release were sent.
+    Tapped,
+    /// The session did not take it.
+    Rejected,
 }
 
 /// The input sink of one session window.
@@ -743,6 +838,8 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
 
     use super::*;
+    use arcen_input::deck_wheel::{WheelAccumulator, WheelAxis, region_scroll_to_single};
+    use arcen_input::host_scroll::{HostScroll, HostScrollTranslator};
     use arcen_input::keyboard::DeckShortcut;
     use arcen_input::{LowLatencyMetadata, PenTool};
     use arcen_media::video::EncoderBackend;
@@ -751,9 +848,222 @@ mod tests {
         RegionMediaRoster, ResolvedAppliedMonitor, TopologyGeneration, ValidatedAppliedTopology,
         VideoConfiguration,
     };
-    use arcen_protocol::messages::MultiMonitorCarrierMsg;
+    use arcen_protocol::messages::{
+        GestureRouteMsg, MouseScrollMsg, MultiMonitorCarrierMsg, RegionPointerScrollMsg,
+        ScrollPhaseMsg,
+    };
     use serde_json::Value;
     use tokio::sync::mpsc;
+
+    #[derive(serde::Deserialize)]
+    struct ReadinessFixture {
+        cases: Vec<ReadinessRoute>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct ReadinessRoute {
+        deck: String,
+        pier: String,
+        scroll: Option<ReadinessScroll>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct ReadinessScroll {
+        display: String,
+        device: String,
+        samples: Vec<i32>,
+        scale: Option<f64>,
+        precise: bool,
+        pixel_route: Option<String>,
+        unit: String,
+        phase: String,
+        wire: [f64; 2],
+        host_kind: String,
+        host: [i64; 2],
+    }
+
+    fn fixture_scroll(case: &ReadinessScroll, pixel_route: GestureRouteMsg) -> WheelScroll {
+        if case.device.starts_with("mac_") {
+            use crate::input::window_scroll::{WindowScroll, WindowWheelEvent, WindowWheelUnit};
+            let unit = match case.device.as_str() {
+                "mac_line" => WindowWheelUnit::Line,
+                "mac_point" => WindowWheelUnit::Point,
+                other => panic!("unexpected Mac source: {other}"),
+            };
+            let scroll = WindowScroll::for_host(case.precise, pixel_route)
+                .scroll(
+                    WindowWheelEvent {
+                        unit,
+                        content_x: f64::from(case.samples[0]),
+                        content_y: f64::from(case.samples[1]),
+                        phase: ScrollPhase::Began,
+                    },
+                    case.scale.unwrap_or(1.0),
+                )
+                .expect("one Mac scroll");
+            let unit = ScrollUnitMsg::from(scroll.unit);
+            WheelScroll {
+                dx: region_scroll_to_single(scroll.dx, unit),
+                dy: region_scroll_to_single(scroll.dy, unit),
+                unit,
+                phase: scroll.phase,
+            }
+        } else {
+            let axis = match case.device.as_str() {
+                "windows_wheel_x" => WheelAxis::Horizontal,
+                "windows_wheel_y" => WheelAxis::Vertical,
+                other => panic!("unexpected Windows source: {other}"),
+            };
+            let mut wheel = WheelAccumulator::new(case.precise);
+            let emitted: Vec<_> = case
+                .samples
+                .iter()
+                .filter_map(|delta| wheel.wheel(axis, *delta))
+                .collect();
+            assert_eq!(emitted.len(), 1, "partial wheel travel must be conserved");
+            emitted[0]
+        }
+    }
+
+    fn fixture_setup(
+        case: &ReadinessRoute,
+        scroll: &ReadinessScroll,
+    ) -> (GestureRouteMsg, WheelScroll, ScrollUnitMsg, ScrollPhaseMsg) {
+        let mac_source = match case.deck.as_str() {
+            "macos" => true,
+            "windows" => false,
+            other => panic!("unexpected Deck: {other}"),
+        };
+        assert_eq!(scroll.device.starts_with("mac_"), mac_source);
+        let pixel_route = match scroll.pixel_route.as_deref() {
+            None => GestureRouteMsg::Unknown,
+            Some("native") => GestureRouteMsg::Native,
+            Some("emulated") => GestureRouteMsg::Emulated,
+            other => panic!("unexpected host Pixel route: {other:?}"),
+        };
+        let generated = fixture_scroll(scroll, pixel_route);
+        let expected_unit = match scroll.unit.as_str() {
+            "line" => ScrollUnitMsg::Line,
+            "wheel" => ScrollUnitMsg::Wheel,
+            "pixel" => ScrollUnitMsg::Pixel,
+            other => panic!("unexpected scroll unit: {other}"),
+        };
+        let expected_phase = match scroll.phase.as_str() {
+            "none" => ScrollPhaseMsg::None,
+            "began" => ScrollPhaseMsg::Began,
+            other => panic!("unexpected scroll phase: {other}"),
+        };
+        assert_eq!(
+            generated.unit, expected_unit,
+            "{} → {}",
+            case.deck, case.pier
+        );
+        assert_eq!(generated.phase, expected_phase.into());
+        (pixel_route, generated, expected_unit, expected_phase)
+    }
+
+    #[test]
+    #[expect(
+        clippy::float_cmp,
+        reason = "The fixture requires exact scroll values, with signed zeros equivalent"
+    )]
+    fn admitted_deck_input_converts_independent_scroll_oracles_for_each_pier_pair() {
+        // Fixture capabilities are synthetic; native capture/injection needs platform runs.
+        let fixture: ReadinessFixture = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/runtime/session_readiness.json"
+        ))
+        .expect("valid conformance fixture");
+        let mut pairs = std::collections::BTreeSet::new();
+        for case in fixture.cases {
+            let Some(scroll) = &case.scroll else {
+                continue;
+            };
+            let pier = case.pier.split('_').next().unwrap();
+            pairs.insert((pier.to_owned(), case.deck.clone()));
+            let (pixel_route, generated, expected_unit, expected_phase) =
+                fixture_setup(&case, scroll);
+            let (input, mut receiver, _) = session();
+            input.set_pixel_scroll_route(pixel_route);
+            let regional = scroll.display == "region";
+            if regional {
+                input
+                    .set_region_topology(&two_monitors(), None, false)
+                    .unwrap();
+            } else {
+                assert_eq!(scroll.display, "legacy");
+                input.set_legacy_frame(1920, 1080).unwrap();
+            }
+            let sink = input.sink(regional.then(|| SessionMonitorId::new(2).unwrap()));
+            let event = DeckInputEvent::Scroll {
+                scroll: generated,
+                x: 0.5,
+                y: 0.5,
+            };
+            if regional {
+                sink.input(event.clone());
+                assert!(sent(&mut receiver).is_empty(), "unadmitted display");
+                input
+                    .set_region_topology(&two_monitors(), None, true)
+                    .unwrap();
+            }
+            sink.input(event);
+            let sent = sent(&mut receiver);
+            let name = if regional {
+                "region_pointer_scroll"
+            } else {
+                "mouse_scroll"
+            };
+            let matching: Vec<_> = sent.iter().filter(|value| kind(value) == name).collect();
+            assert_eq!(matching.len(), 1, "{} → {}: {sent:?}", case.deck, case.pier);
+            let mut host = HostScrollTranslator::new();
+            let (wire, applied) = if regional {
+                let wire: RegionPointerScrollMsg =
+                    serde_json::from_value(matching[0].clone()).unwrap();
+                assert_eq!(wire.position.region_id, 2);
+                assert_eq!(wire.unit, expected_unit);
+                assert_eq!(wire.phase, expected_phase);
+                let applied = host
+                    .region(
+                        wire.unit.into(),
+                        wire.phase.into(),
+                        wire.delta_x,
+                        wire.delta_y,
+                        pixel_route,
+                    )
+                    .unwrap();
+                (
+                    [
+                        f64::from(i32::try_from(wire.delta_x).unwrap()),
+                        f64::from(i32::try_from(wire.delta_y).unwrap()),
+                    ],
+                    applied,
+                )
+            } else {
+                let wire: MouseScrollMsg = serde_json::from_value(matching[0].clone()).unwrap();
+                assert_eq!(wire.unit, expected_unit);
+                assert_eq!(wire.phase, expected_phase);
+                let applied = host.single(&wire, pixel_route).unwrap();
+                ([wire.dx, wire.dy], applied)
+            };
+            assert_eq!(wire, scroll.wire, "{} → {}", case.deck, case.pier);
+            let expected_host = match scroll.host_kind.as_str() {
+                "wheel" => HostScroll::Wheel {
+                    horizontal: scroll.host[0],
+                    vertical: scroll.host[1],
+                    source: expected_unit.into(),
+                    phase: expected_phase.into(),
+                },
+                "native_pixels" => HostScroll::NativePixels {
+                    horizontal: scroll.host[0],
+                    vertical: scroll.host[1],
+                    phase: expected_phase.into(),
+                },
+                other => panic!("unexpected host conversion: {other}"),
+            };
+            assert_eq!(applied, expected_host, "{} → {}", case.deck, case.pier);
+        }
+        assert_eq!(pairs.len(), 6, "all three Piers × both Decks");
+    }
 
     #[derive(Default)]
     struct Local(Mutex<Vec<DeckInputEvent>>);
@@ -772,7 +1082,81 @@ mod tests {
         let (sender, receiver) = mpsc::unbounded_channel();
         let local = Arc::new(Local::default());
         let input = SessionInput::new(SessionCommandSender::for_test(sender), local.clone());
+        input.set_pixel_scroll_route(arcen_protocol::messages::GestureRouteMsg::Native);
+        input.set_mouse_buttons(arcen_protocol::messages::MouseButtonsMsg {
+            left: arcen_protocol::messages::InputCapabilityAvailability::Available,
+            middle: arcen_protocol::messages::InputCapabilityAvailability::Available,
+            right: arcen_protocol::messages::InputCapabilityAvailability::Available,
+            back: arcen_protocol::messages::InputCapabilityAvailability::Available,
+            forward: arcen_protocol::messages::InputCapabilityAvailability::Available,
+        });
         (input, receiver, local)
+    }
+
+    #[test]
+    fn pixel_route_and_side_button_offer_gate_input_but_not_held_releases() {
+        use arcen_protocol::messages::{
+            GestureRouteMsg, InputCapabilityAvailability, MouseButtonsMsg,
+        };
+        let (input, mut receiver, _) = session();
+        input.set_legacy_frame(1920, 1080).unwrap();
+        input.set_pixel_scroll_route(GestureRouteMsg::Unknown);
+        input.input(
+            None,
+            DeckInputEvent::Scroll {
+                scroll: WheelScroll {
+                    dx: 0.0,
+                    dy: 2.0,
+                    unit: ScrollUnitMsg::Pixel,
+                    phase: ScrollPhase::Began,
+                },
+                x: 0.5,
+                y: 0.5,
+            },
+        );
+        assert!(sent(&mut receiver).is_empty());
+        input.set_pixel_scroll_route(GestureRouteMsg::Emulated);
+        input.input(
+            None,
+            DeckInputEvent::Scroll {
+                scroll: WheelScroll {
+                    dx: 0.0,
+                    dy: 2.0,
+                    unit: ScrollUnitMsg::Pixel,
+                    phase: ScrollPhase::Began,
+                },
+                x: 0.5,
+                y: 0.5,
+            },
+        );
+        assert_eq!(
+            sent(&mut receiver)
+                .iter()
+                .filter(|value| kind(value) == "mouse_scroll")
+                .count(),
+            1
+        );
+        let button = |button, pressed| DeckInputEvent::Button {
+            button,
+            pressed,
+            x: 0.5,
+            y: 0.5,
+        };
+        input.input(None, button(4, true));
+        assert!(sent(&mut receiver).iter().any(|value| {
+            kind(value) == "mouse_button" && value["button"] == 4 && value["pressed"] == true
+        }));
+        input.set_mouse_buttons(MouseButtonsMsg {
+            left: InputCapabilityAvailability::Available,
+            ..Default::default()
+        });
+        input.input(None, button(4, false));
+        input.input(None, button(5, true));
+        let released = sent(&mut receiver);
+        assert!(released.iter().any(|value| {
+            kind(value) == "mouse_button" && value["button"] == 4 && value["pressed"] == false
+        }));
+        assert!(!released.iter().any(|value| value["button"] == 5));
     }
 
     fn sent(receiver: &mut mpsc::UnboundedReceiver<SessionCommand>) -> Vec<Value> {
@@ -837,6 +1221,47 @@ mod tests {
             pressed,
             modifiers: 0,
         }
+    }
+
+    #[test]
+    fn a_pasted_unit_is_a_commit_with_its_sequence_or_a_key_tap() {
+        use arcen_input::text::{PasteKey, PasteUnit};
+        let (input, mut receiver, _local) = session();
+        let first = input.paste_unit(PasteUnit::Text("ab".to_owned()));
+        let tap = input.paste_unit(PasteUnit::Key(PasteKey::Return));
+        let second = input.paste_unit(PasteUnit::Text("c".to_owned()));
+        let values = sent(&mut receiver);
+        assert_eq!(
+            values.iter().map(kind).collect::<Vec<_>>(),
+            ["text_commit", "key_event", "key_event", "text_commit"]
+        );
+        assert_eq!(
+            tap,
+            PasteDelivery::Tapped,
+            "a key tap has no commit to report on"
+        );
+        assert_eq!(values[1]["pressed"], true);
+        assert_eq!(values[2]["pressed"], false);
+        assert_eq!(values[1]["scan_code"], values[2]["scan_code"]);
+        // The sequences the host answers on are the ones the commits carry.
+        let sequence = |delivery| match delivery {
+            PasteDelivery::Commit(sequence) => Some(sequence),
+            _ => None,
+        };
+        assert_eq!(sequence(first), values[0]["sequence"].as_u64());
+        assert_eq!(sequence(second), values[3]["sequence"].as_u64());
+        assert!(second != first);
+        // Nothing is reported as sent once the session has ended: neither
+        // text nor a key tap counts as typed.
+        drop(receiver);
+        assert_eq!(
+            input.paste_unit(PasteUnit::Text("d".to_owned())),
+            PasteDelivery::Rejected
+        );
+        assert_eq!(
+            input.paste_unit(PasteUnit::Key(PasteKey::Return)),
+            PasteDelivery::Rejected
+        );
     }
 
     #[test]
@@ -949,7 +1374,7 @@ mod tests {
         second.input(DeckInputEvent::PointerMove { x: 0.5, y: 0.5 });
         assert!(
             sent(&mut receiver).is_empty(),
-            "region input before input-v4"
+            "region input before its capability was confirmed"
         );
 
         input
@@ -1327,7 +1752,7 @@ mod tests {
             scroll: WheelScroll {
                 dx: 0.0,
                 dy,
-                unit: ScrollUnitMsg::Point,
+                unit: ScrollUnitMsg::Pixel,
                 phase,
             },
             x: 0.5,
@@ -1344,17 +1769,58 @@ mod tests {
             .map(|value| value["phase"].as_str().unwrap_or_default())
             .collect();
         assert_eq!(phases, ["began", "changed", "ended"], "{values:?}");
+        let ended = values
+            .iter()
+            .find(|value| value["phase"] == "ended")
+            .unwrap();
+        assert_eq!(
+            (ended["dx"].as_f64(), ended["dy"].as_f64()),
+            (Some(0.0), Some(0.0))
+        );
+        input.input(None, scroll(0.0, ScrollPhase::Began));
+        input.input(None, scroll(0.0, ScrollPhase::Cancelled));
+        let boundaries = sent(&mut receiver);
+        let phases: Vec<_> = boundaries
+            .iter()
+            .filter(|value| kind(value) == "mouse_scroll")
+            .map(|value| (value["phase"].as_str(), value["dy"].as_f64()))
+            .collect();
+        assert_eq!(
+            phases,
+            [(Some("began"), Some(0.0)), (Some("cancelled"), Some(0.0))]
+        );
+        input.input(None, scroll(0.004, ScrollPhase::Changed));
+        input.input(None, scroll(f64::MAX, ScrollPhase::Changed));
+        input.input(None, scroll(0.005, ScrollPhase::Changed));
+        let accepted: Vec<_> = sent(&mut receiver)
+            .into_iter()
+            .filter(|value| kind(value) == "mouse_scroll")
+            .collect();
+        assert_eq!(accepted.len(), 1);
+        assert_eq!(accepted[0]["unit"], "pixel");
+        assert!(
+            (accepted[0]["dy"].as_f64().unwrap() - 1.0 / 120.0).abs() < 1e-9,
+            "{accepted:?}"
+        );
         let pinch = DeckInputEvent::Gesture(GestureSample::Magnify {
             scale_delta: 0.1,
             phase: ScrollPhaseMsg::Began,
         });
         input.input(None, pinch.clone());
         assert!(sent(&mut receiver).is_empty(), "no gestures advertised");
-        input.set_gestures(true);
+        input.set_gestures(arcen_protocol::messages::GestureRoutesMsg {
+            magnify: arcen_protocol::messages::GestureRouteMsg::Emulated,
+            ..Default::default()
+        });
         input.input(None, pinch);
         let values = sent(&mut receiver);
         assert_eq!(values.len(), 1);
         assert_eq!(kind(&values[0]), "gesture_magnify");
         assert!(values[0]["sequence"].as_u64().unwrap() > 0);
+        input.input(None, DeckInputEvent::Gesture(GestureSample::SmartZoom));
+        assert!(
+            sent(&mut receiver).is_empty(),
+            "unadvertised gesture is refused"
+        );
     }
 }

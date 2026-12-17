@@ -219,6 +219,49 @@ pub struct InputStats {
     pub caps_lock_used: bool,
 }
 
+/// The mouse buttons this host injects: the wire's 1 left, 2 middle, 3 right,
+/// 4 back and 5 forward, through `CGEvent` on a desktop and through the
+/// virtual pointer's five buttons at the login window. The hello advertises
+/// exactly this, and nothing outside it is injected.
+pub const ADVERTISED_MOUSE_BUTTONS: arcen_protocol::messages::MouseButtonsMsg = {
+    use arcen_protocol::messages::InputCapabilityAvailability::Available;
+    arcen_protocol::messages::MouseButtonsMsg {
+        left: Available,
+        middle: Available,
+        right: Available,
+        back: Available,
+        forward: Available,
+    }
+};
+
+/// What each gesture becomes on this host, for the hello.
+///
+/// None is native: AppKit has no public constructor for a pinch, rotation or
+/// swipe event. A pinch and a smart zoom are the Control-scroll zoom
+/// shortcut, a swipe is the Control-arrow Spaces shortcut (`Emulated`), and a
+/// rotation has no equivalent at all (`Refused`). The login window creates no
+/// `CGEvent`, so every gesture is refused there.
+#[must_use]
+pub const fn advertised_gesture_routes(
+    login_window: bool,
+) -> arcen_protocol::messages::GestureRoutesMsg {
+    use arcen_protocol::messages::GestureRouteMsg::{Emulated, Refused};
+    if login_window {
+        return arcen_protocol::messages::GestureRoutesMsg {
+            magnify: Refused,
+            rotate: Refused,
+            smart_zoom: Refused,
+            swipe: Refused,
+        };
+    }
+    arcen_protocol::messages::GestureRoutesMsg {
+        magnify: Emulated,
+        rotate: Refused,
+        smart_zoom: Emulated,
+        swipe: Emulated,
+    }
+}
+
 /// Applies client input to the local desktop.
 pub struct InputSession {
     controller: InputController,
@@ -235,6 +278,13 @@ pub struct InputSession {
     /// Whether input was ever held this session (the session-end summary
     /// says only that, never how much: that would be a password's length).
     held_any: bool,
+    /// The shared conversion of every scroll, single-display and region, to
+    /// what this host injects; one per session, cleared with the rest of the
+    /// held state.
+    scroll: arcen_input::host_scroll::HostScrollTranslator,
+    /// The region the last accepted pointer message was for: another one is a
+    /// retarget, which clears what was gathered.
+    scroll_region: Option<u32>,
 }
 
 /// One item of [`InputSession::held`].
@@ -270,6 +320,8 @@ impl InputSession {
             replies: std::collections::VecDeque::new(),
             held: arcen_input::keyboard::InputHold::default(),
             held_any: false,
+            scroll: arcen_input::host_scroll::HostScrollTranslator::new(),
+            scroll_region: None,
         })
     }
 
@@ -296,6 +348,8 @@ impl InputSession {
             replies: std::collections::VecDeque::new(),
             held: arcen_input::keyboard::InputHold::default(),
             held_any: false,
+            scroll: arcen_input::host_scroll::HostScrollTranslator::new(),
+            scroll_region: None,
         })
     }
 
@@ -414,6 +468,8 @@ impl InputSession {
             // everything to be let go. Honouring it is what keeps a modifier
             // from sticking after an alt-tab away from the client window.
             KEY_RESET_MODIFIERS => {
+                // What a gesture left half-gathered belongs to no screen now.
+                self.clear_scroll();
                 self.controller.release_all()?;
                 self.stats.applied += 1;
                 Ok(())
@@ -433,9 +489,29 @@ impl InputSession {
         if !self.accepts(message.sequence) {
             return Ok(());
         }
-        self.controller.gesture_magnify(&message)?;
-        self.stats.applied += 1;
+        let posted = self.controller.gesture_magnify(&message)?;
+        self.count_gesture(posted);
         Ok(())
+    }
+
+    /// Forgets every fraction of a notch or pixel, in the session's shared
+    /// converter and in the injector's own: a gesture's leftover is never
+    /// posted at another screen, after a reset or a retarget.
+    fn clear_scroll(&mut self) {
+        self.scroll.clear();
+        self.controller.clear_scroll();
+        self.scroll_region = None;
+    }
+
+    /// A gesture this host declined, or could not post, is not applied: the
+    /// Deck is told what is carried out by the hello's routes, and this
+    /// count must say what really was.
+    fn count_gesture(&mut self, posted: bool) {
+        if posted {
+            self.stats.applied += 1;
+        } else {
+            self.stats.unsupported += 1;
+        }
     }
 
     fn apply_gesture_rotate(&mut self, value: &serde_json::Value) -> Result<(), InputError> {
@@ -446,8 +522,8 @@ impl InputSession {
         if !self.accepts(message.sequence) {
             return Ok(());
         }
-        self.controller.gesture_rotate(&message)?;
-        self.stats.applied += 1;
+        let posted = self.controller.gesture_rotate(&message)?;
+        self.count_gesture(posted);
         Ok(())
     }
 
@@ -459,8 +535,8 @@ impl InputSession {
         if !self.accepts(message.sequence) {
             return Ok(());
         }
-        self.controller.gesture_smart_zoom(&message)?;
-        self.stats.applied += 1;
+        let posted = self.controller.gesture_smart_zoom(&message)?;
+        self.count_gesture(posted);
         Ok(())
     }
 
@@ -560,6 +636,10 @@ impl InputSession {
         if !self.accepts(message.sequence) {
             return Ok(());
         }
+        if !ADVERTISED_MOUSE_BUTTONS.accepts(message.button) {
+            self.stats.unsupported += 1;
+            return Ok(());
+        }
         self.controller.pointer_button(&pointer_button(&message))?;
         self.stats.applied += 1;
         Ok(())
@@ -573,7 +653,23 @@ impl InputSession {
         if !self.accepts(message.sequence) {
             return Ok(());
         }
-        self.controller.pointer_scroll(&pointer_scroll(&message))?;
+        let route = self.controller.pixel_scroll_route();
+        let host = match self.scroll.single(&message, route) {
+            Ok(host) => host,
+            Err(error) => {
+                // A refused route or an unusable sample moves nothing and
+                // leaves the converter as it was.
+                tracing::debug!(
+                    target: arcen_telemetry::names::target::HID,
+                    %error,
+                    "scroll refused"
+                );
+                self.stats.malformed += 1;
+                return Ok(());
+            }
+        };
+        self.controller
+            .pointer_scroll(&pointer_scroll(&message), host)?;
         self.stats.applied += 1;
         Ok(())
     }
@@ -665,6 +761,7 @@ impl InputSession {
             self.stats.unsupported += 1;
             return Ok(());
         };
+        let mut region_id = None;
         let result = match kind {
             REGION_POINTER_ENTER => {
                 let Ok(message) = serde_json::from_value::<RegionPointerEnterMsg>(value.clone())
@@ -672,6 +769,7 @@ impl InputSession {
                     self.stats.malformed += 1;
                     return Ok(());
                 };
+                region_id = Some(message.position.region_id);
                 pipeline
                     .pointer_enter(&message)
                     .map(|point| RegionAction::Motion(point))
@@ -682,6 +780,7 @@ impl InputSession {
                     self.stats.malformed += 1;
                     return Ok(());
                 };
+                region_id = Some(message.position.region_id);
                 pipeline
                     .pointer_leave(&message)
                     .map(|point| RegionAction::Motion(point))
@@ -692,6 +791,7 @@ impl InputSession {
                     self.stats.malformed += 1;
                     return Ok(());
                 };
+                region_id = Some(message.position.region_id);
                 pipeline
                     .pointer_motion(&message)
                     .map(|point| RegionAction::Motion(point))
@@ -710,6 +810,7 @@ impl InputSession {
                     self.stats.malformed += 1;
                     return Ok(());
                 };
+                region_id = Some(message.position.region_id);
                 pipeline.pointer_scroll(&message).map(RegionAction::Scroll)
             }
             REGION_PEN_EVENT => {
@@ -722,7 +823,21 @@ impl InputSession {
             _ => unreachable!("region kind was prefiltered"),
         };
         match result {
-            Ok(action) => self.inject_region_action(action),
+            Ok(action) => {
+                // The pointer entering or leaving, or any accepted message for
+                // another region, retargets: what a gesture left gathered
+                // never reaches another screen.
+                if matches!(kind, REGION_POINTER_ENTER | REGION_POINTER_LEAVE) {
+                    self.clear_scroll();
+                }
+                if let Some(region) = region_id {
+                    if self.scroll_region != Some(region) {
+                        self.clear_scroll();
+                        self.scroll_region = Some(region);
+                    }
+                }
+                self.inject_region_action(action)
+            }
             Err(RegionInputPipelineError::State(_)) => {
                 self.stats.out_of_order += 1;
                 Ok(())
@@ -745,6 +860,10 @@ impl InputSession {
                 self.stats.applied += 1;
             }
             RegionAction::Button(button) => {
+                if !ADVERTISED_MOUSE_BUTTONS.accepts(button.button) {
+                    self.stats.unsupported += 1;
+                    return Ok(());
+                }
                 self.controller.native_pointer_button(
                     button.button,
                     button.pressed,
@@ -753,14 +872,29 @@ impl InputSession {
                 self.stats.applied += 1;
             }
             RegionAction::Scroll(scroll) => {
-                let denom = arcen_media::LOGICAL_UNITS_PER_PIXEL as f64;
-                self.controller.native_pointer_scroll(
-                    scroll.position,
-                    scroll.delta_x as f64 / denom,
-                    scroll.delta_y as f64 / denom,
+                // One conversion for both wires: wheel units, or native
+                // pixels only because the route says so.
+                let route = self.controller.pixel_scroll_route();
+                let host = match self.scroll.region(
                     scroll.unit,
                     scroll.phase,
-                )?;
+                    scroll.delta_x,
+                    scroll.delta_y,
+                    route,
+                ) {
+                    Ok(host) => host,
+                    Err(error) => {
+                        tracing::debug!(
+                            target: arcen_telemetry::names::target::HID,
+                            %error,
+                            "region scroll refused"
+                        );
+                        self.stats.malformed += 1;
+                        return Ok(());
+                    }
+                };
+                self.controller
+                    .native_pointer_scroll(scroll.position, host)?;
                 self.stats.applied += 1;
             }
             RegionAction::Pen(pen) => {
@@ -812,6 +946,7 @@ impl InputSession {
                 "lock screen typing this session"
             );
         }
+        self.scroll.clear();
         self.controller.release_all()
     }
 }
@@ -854,10 +989,7 @@ fn pointer_scroll(message: &MouseScrollMsg) -> PointerScroll {
     PointerScroll {
         delta_x: message.dx,
         delta_y: message.dy,
-        unit: match message.unit {
-            arcen_protocol::messages::ScrollUnitMsg::Line => arcen_input::ScrollUnit::Line,
-            arcen_protocol::messages::ScrollUnitMsg::Point => arcen_input::ScrollUnit::Point,
-        },
+        unit: message.unit.into(),
         phase: match message.phase {
             arcen_protocol::messages::ScrollPhaseMsg::None => arcen_input::ScrollPhase::None,
             arcen_protocol::messages::ScrollPhaseMsg::Began => arcen_input::ScrollPhase::Began,
@@ -1040,6 +1172,124 @@ mod tests {
         assert!((event.position.x - 0.75).abs() < f64::EPSILON);
         assert!((event.position.y - 0.25).abs() < f64::EPSILON);
         assert_eq!(event.position.metadata.sequence, 43);
+        assert_eq!(event.unit, arcen_input::ScrollUnit::Line, "the default");
+    }
+
+    #[test]
+    fn each_wire_scroll_unit_keeps_its_own_meaning_through_decode() {
+        let unit = |name: &str| {
+            let message = serde_json::from_value::<MouseScrollMsg>(json!({
+                "type": MOUSE_SCROLL, "x": 0.5, "y": 0.5, "dx": 0.0, "dy": 30.0,
+                "unit": name, "phase": "began", "sequence": 1, "timestamp_ns": 0
+            }))
+            .expect("scroll message");
+            pointer_scroll(&message)
+        };
+        assert_eq!(unit("wheel").unit, arcen_input::ScrollUnit::Wheel);
+        assert_eq!(unit("pixel").unit, arcen_input::ScrollUnit::Pixel);
+        assert_eq!(unit("pixel").phase, arcen_input::ScrollPhase::Began);
+        assert!((unit("wheel").delta_y - 30.0).abs() < f64::EPSILON);
+        // The retired point unit is not read as any of them.
+        assert!(
+            serde_json::from_value::<MouseScrollMsg>(json!({
+                "type": MOUSE_SCROLL, "x": 0.5, "y": 0.5, "dx": 0.0, "dy": 1.0,
+                "unit": "point", "sequence": 1, "timestamp_ns": 0
+            }))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn region_scroll_follows_this_hosts_pixel_route() {
+        use arcen_input::host_scroll::{HostScroll, HostScrollError, HostScrollTranslator};
+        use arcen_input::{
+            ScrollPhase::Changed,
+            ScrollUnit::{Line, Pixel, Wheel},
+        };
+        use arcen_protocol::messages::GestureRouteMsg::Unknown;
+        // A desktop injects logical pixels natively; a notch and a wheel
+        // fraction stay wheel travel in 120ths whatever the pixel route.
+        let native = crate::input::pixel_scroll_route(false);
+        let mut host = HostScrollTranslator::new();
+        assert_eq!(
+            host.region(Pixel, Changed, -240, 360, native),
+            Ok(HostScroll::NativePixels {
+                horizontal: -240,
+                vertical: 360,
+                phase: Changed
+            })
+        );
+        assert_eq!(
+            host.region(Line, Changed, 0, 120, native),
+            Ok(HostScroll::Wheel {
+                horizontal: 0,
+                vertical: 120,
+                source: Line,
+                phase: Changed
+            })
+        );
+        assert_eq!(
+            host.region(Wheel, Changed, 0, 30, native),
+            Ok(HostScroll::Wheel {
+                horizontal: 0,
+                vertical: 30,
+                source: Wheel,
+                phase: Changed
+            })
+        );
+        // The login window's virtual pointer: a pixel is one wheel unit.
+        let emulated = crate::input::pixel_scroll_route(true);
+        let mut host = HostScrollTranslator::new();
+        assert_eq!(
+            host.region(Pixel, Changed, 0, 360, emulated),
+            Ok(HostScroll::Wheel {
+                horizontal: 0,
+                vertical: 3,
+                source: Pixel,
+                phase: Changed
+            })
+        );
+        // A route that is not stated authorizes no pixel at all.
+        assert_eq!(
+            host.region(Pixel, Changed, 0, 120, Unknown),
+            Err(HostScrollError::PixelRouteUnavailable(Unknown))
+        );
+    }
+
+    #[test]
+    fn the_hello_offers_exactly_the_buttons_that_are_injected() {
+        assert!((1..=5).all(|button| ADVERTISED_MOUSE_BUTTONS.accepts(button)));
+        assert!(!ADVERTISED_MOUSE_BUTTONS.accepts(0));
+        assert!(!ADVERTISED_MOUSE_BUTTONS.accepts(6));
+    }
+
+    #[test]
+    fn gestures_are_emulated_or_refused_and_none_is_native() {
+        use arcen_protocol::messages::GestureRouteMsg::{Emulated, Native, Refused};
+        let desktop = advertised_gesture_routes(false);
+        assert_eq!(
+            [
+                desktop.magnify,
+                desktop.rotate,
+                desktop.smart_zoom,
+                desktop.swipe
+            ],
+            [Emulated, Refused, Emulated, Emulated]
+        );
+        let login = advertised_gesture_routes(true);
+        for route in [login.magnify, login.rotate, login.smart_zoom, login.swipe] {
+            assert_eq!(route, Refused, "the login window creates no CGEvent");
+        }
+        assert!(
+            [
+                desktop.magnify,
+                desktop.rotate,
+                desktop.smart_zoom,
+                desktop.swipe
+            ]
+            .iter()
+            .all(|route| *route != Native)
+        );
     }
 
     #[test]

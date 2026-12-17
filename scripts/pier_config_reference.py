@@ -177,7 +177,8 @@ def unwrap(rust_type: str) -> tuple[str, bool]:
 
 def keys_of(registry: Registry, root: str, crate: str, prefix: str) -> dict[str, list[str]]:
     """Every accepted dotted key under `root` -> its aliases."""
-    struct = registry.structs.get((crate, root))
+    # A platform schema may live in a shared crate and be re-exported by its host.
+    struct = registry.structs.get((crate, root)) or registry.resolve(root, crate)
     if struct is None:
         return {}
     keys: dict[str, list[str]] = {}

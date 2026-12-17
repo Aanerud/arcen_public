@@ -191,11 +191,17 @@ from sign-in to the new desktop's hello. Keep it:
   running out of attempts all drop them. `AuthSubmission` wipes itself on drop.
 - On close, `follow_login_window` holds the last frame under "Signing in…" and
   reconnects on the shared schedule (`arcen_session::login_window_handover`:
-  2.5 s, then 2 s, five attempts). It never follows a manual disconnect or a
-  TLS identity change.
+  2.5 s, then 2 s). Ends that say nothing of the desktop get five attempts.
+  While the host says the signed-in desktop is still starting (a macOS Pier's
+  "no Arcen agent running yet", shared `agent_relay::says_desktop_starting`)
+  or a sign-in screen closes again, it keeps following for up to three
+  minutes (`DESKTOP_START_DEADLINE`, #965) under "Signed in — waiting for the
+  Mac's desktop to start…", then goes Home saying so
+  (`reconnect_flow::handover_status`, `handover_gave_up`). It never follows a
+  manual disconnect, a TLS identity change or a definite refusal.
 - `start_connection` calls `disconnect()`, which drops the hand-over, so
   `drive_login_window_handover` carries it across the start. An attempt that
-  lands on a sign-in screen again keeps counting; it does not restart.
+  lands on a sign-in screen again keeps its schedule; it does not restart.
 - Tests: `a_closed_sign_in_screen_is_followed_holding_the_last_frame` and
   `only_a_sign_in_screen_keeps_credentials_past_its_hello`. Change the
   behaviour only on purpose, and change these tests with it.

@@ -33,9 +33,14 @@
 //!   stroke folded (newer wins), and every fold is counted in
 //!   [`InputLaneOutbox::pen_contact_decimated`].
 //!
-//! The backlog itself is bounded. When more than [`INPUT_BACKLOG_CAP`]
-//! records wait, or the oldest has waited [`INPUT_BACKLOG_MAX_AGE`], what
-//! waits is obsolete: replaying it when the lane recovers would act on a
+//! The backlog itself is bounded by [`INPUT_BACKLOG_CAP`] records and
+//! [`INPUT_BACKLOG_MAX_BYTES`] serialized bytes. If either budget would be
+//! exceeded in the checked producer path, admission is refused and the
+//! attachment owner handles the failed delivery obligation. The checked path
+//! also refuses to admit behind an aged record; the owner must end that
+//! attachment rather than silently lose an accepted edge. The older `push`
+//! path keeps its existing count and age-reset behaviour. When the oldest
+//! has waited [`INPUT_BACKLOG_MAX_AGE`], what waits is obsolete: replaying it would act on a
 //! desktop the user has long stopped looking at. It is discarded whole and
 //! replaced by one release of everything held (`key_reset_modifiers` with
 //! [`RELEASE_ALL_HELD_INPUT_REASON`]), so no key or button stays down on the
@@ -55,17 +60,22 @@
 //! with the sequence the emitter leaves unused below it.
 
 use std::collections::VecDeque;
+use std::io::{self, Write};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use arcen_protocol::messages::{
     KeyResetModifiersMsg, MOUSE_MOVE_RELATIVE, MouseMoveRelativeMsg, REGION_PEN_EVENT,
     REGION_POINTER_BUTTON, REGION_POINTER_ENTER, REGION_POINTER_LEAVE, REGION_POINTER_MOTION,
-    REGION_POINTER_SCROLL, RELEASE_ALL_HELD_INPUT_REASON,
+    REGION_POINTER_SCROLL, RELEASE_ALL_HELD_INPUT_REASON, RegionPenEventMsg,
+    RegionPointerButtonMsg, RegionPointerEnterMsg, RegionPointerLeaveMsg, RegionPointerMotionMsg,
+    RegionPointerScrollMsg,
 };
+use serde::Deserialize;
 use serde_json::Value;
 
 use crate::region_state::{RegionInputEvent, RegionLogicalPosition};
-use crate::region_wire::RegionInputWireMessage;
+use crate::region_wire::{RegionInputWireMessage, RegionInputWireRef};
 
 /// How a queued input record may be treated under back-pressure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,7 +111,156 @@ pub const INPUT_BACKLOG_CAP: usize = 2 * PEN_CONTACT_BACKLOG_CAP;
 /// obsolete and reset.
 pub const INPUT_BACKLOG_MAX_AGE: Duration = Duration::from_secs(2);
 
+/// Maximum size of one input text frame, including the five-byte session
+/// record prefix. Matches the default input lane's 64 KiB frame limit.
+pub const INPUT_RECORD_MAX_BYTES: usize = 64 * 1024;
+/// Maximum serialized input retained before the lane writer accepts it.
+/// Eight maximum-size input frames or 512 ordinary edges, whichever fills first.
+pub const INPUT_BACKLOG_MAX_BYTES: usize = 8 * INPUT_RECORD_MAX_BYTES;
+
+const SESSION_TEXT_OVERHEAD: usize = 5;
 const PEN_EVENT: &str = "pen_event";
+
+/// The result of admitting one input record into the bounded outbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputAdmission {
+    /// Appended without changing earlier records.
+    Queued,
+    /// Folded with the trailing motion; its original enqueue time survives.
+    Coalesced,
+}
+
+/// An input record that was not admitted. A rejected edge must never be
+/// retried behind newer input: end the attachment through its cleanup path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputRejection {
+    /// The record cannot fit in one transport input frame. `bytes` is at least
+    /// `max + 1`; counting stops at that bound without buffering the rest.
+    Oversize { bytes: usize, max: usize },
+    /// Retaining it would exceed the producer's record or byte budget.
+    Capacity { records: usize, bytes: usize },
+    /// An accepted record has aged out. End its attachment without replaying it.
+    Stale { age: Duration },
+    /// The input could not be encoded as JSON or its region DTO is invalid.
+    Malformed,
+}
+
+struct FrameSize {
+    bytes: usize,
+}
+
+impl Write for FrameSize {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.len() > INPUT_RECORD_MAX_BYTES.saturating_sub(self.bytes) {
+            self.bytes = INPUT_RECORD_MAX_BYTES + 1;
+            return Err(io::Error::other("input frame exceeds maximum size"));
+        }
+        self.bytes += data.len();
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Checks a JSON input record against the transport frame limit without
+/// allocating an encoded copy; includes the session record's framing bytes.
+///
+/// # Errors
+///
+/// Oversize or malformed JSON is refused before it can enter any queue.
+pub fn checked_input_frame_bytes(message: &Value) -> Result<usize, InputRejection> {
+    let mut counter = FrameSize {
+        bytes: SESSION_TEXT_OVERHEAD,
+    };
+    match serde_json::to_writer(&mut counter, message) {
+        Ok(()) => Ok(counter.bytes),
+        Err(_) if counter.bytes > INPUT_RECORD_MAX_BYTES => Err(InputRejection::Oversize {
+            bytes: counter.bytes,
+            max: INPUT_RECORD_MAX_BYTES,
+        }),
+        Err(_) => Err(InputRejection::Malformed),
+    }
+}
+
+fn record_bytes(message: &Value) -> Result<usize, InputRejection> {
+    checked_input_frame_bytes(message)
+}
+
+/// One immutable, already-checked input record and its exact original frame
+/// charge. The private charge cannot be paired with another caller's value.
+pub struct CheckedInputMessage {
+    message: Arc<Value>,
+    bytes: usize,
+}
+
+impl std::fmt::Debug for CheckedInputMessage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CheckedInputMessage")
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl CheckedInputMessage {
+    /// Validates the value once at producer admission without an encoded copy.
+    ///
+    /// # Errors
+    ///
+    /// The frame is oversized or its JSON cannot be encoded.
+    pub fn new(message: Arc<Value>) -> Result<Self, InputRejection> {
+        let bytes = checked_input_frame_bytes(&message)?;
+        Ok(Self { message, bytes })
+    }
+
+    #[must_use]
+    pub const fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// The immutable value's input class, for admission and recovery policy.
+    #[must_use]
+    pub fn class(&self) -> InputRecordClass {
+        InputRecordClass::of_message(&self.message)
+    }
+
+    fn into_value(self) -> Value {
+        Arc::try_unwrap(self.message).unwrap_or_else(|message| (*message).clone())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingInput {
+    message: Value,
+    class: InputRecordClass,
+    queued: Instant,
+    bytes: usize,
+}
+
+impl PendingInput {
+    fn new(message: Value, bytes: usize, queued: Instant) -> Self {
+        let class = InputRecordClass::of_message(&message);
+        Self {
+            message,
+            class,
+            queued,
+            bytes,
+        }
+    }
+}
+
+enum MotionMerge {
+    Replace,
+    Relative(Value, usize),
+}
+
+struct PreparedInput {
+    record: PendingInput,
+    enter: Option<PendingInput>,
+    merge: Option<MotionMerge>,
+}
 
 /// Where the sender's region pointer is focused, as its records leave it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +328,25 @@ fn is_region_record(message: &Value) -> bool {
         })
 }
 
+fn region_event(message: &Value) -> Option<(RegionInputEvent, u64)> {
+    macro_rules! decode {
+        ($ty:ty, $variant:ident) => {{
+            let wire = <$ty>::deserialize(message).ok()?;
+            let borrowed = RegionInputWireRef::$variant(&wire);
+            Some((borrowed.decode().ok()?, borrowed.metadata().timestamp_ns))
+        }};
+    }
+    match message.get("type").and_then(Value::as_str) {
+        Some(REGION_POINTER_ENTER) => decode!(RegionPointerEnterMsg, PointerEnter),
+        Some(REGION_POINTER_LEAVE) => decode!(RegionPointerLeaveMsg, PointerLeave),
+        Some(REGION_POINTER_MOTION) => decode!(RegionPointerMotionMsg, PointerMotion),
+        Some(REGION_POINTER_BUTTON) => decode!(RegionPointerButtonMsg, PointerButton),
+        Some(REGION_POINTER_SCROLL) => decode!(RegionPointerScrollMsg, PointerScroll),
+        Some(REGION_PEN_EVENT) => decode!(RegionPenEventMsg, Pen),
+        _ => None,
+    }
+}
+
 /// A region pointer enter at `focus`, numbered `sequence`.
 fn region_enter(focus: RegionFocus, sequence: u64) -> Option<Value> {
     RegionInputWireMessage::encode(
@@ -227,7 +405,8 @@ impl InputRecordClass {
 #[derive(Debug, Clone, Default)]
 pub struct InputLaneOutbox {
     /// Each message with its class and when it was queued.
-    pending: VecDeque<(Value, InputRecordClass, Instant)>,
+    pending: VecDeque<PendingInput>,
+    pending_bytes: usize,
     coalesced: u64,
     pen_contact_pending: usize,
     pen_contact_decimated: u64,
@@ -253,25 +432,227 @@ impl InputLaneOutbox {
     }
 
     /// [`Self::push`] at `now`. An obsolete or over-long backlog is reset
-    /// first or after (see the module docs); `message` itself is kept.
+    /// first or after (see the module docs); an admissible newest message
+    /// survives the reset. New producers must use [`Self::try_push_at`] or
+    /// [`Self::try_push_checked_at`] so overload cannot look like delivery.
     pub fn push_at(&mut self, message: Value, now: Instant) {
+        let resets_before = self.backlog_resets;
         self.expire_at(now);
-        self.queue(message, now);
-        if self.pending.len() > INPUT_BACKLOG_CAP {
-            if let Some((newest, class, queued)) = self.pending.pop_back() {
+        let Ok(prepared) = self.prepare(message, now, false, None) else {
+            if self.backlog_resets == resets_before {
                 self.reset_backlog(now);
-                if class == InputRecordClass::PenContactMotion {
-                    self.pen_contact_pending += 1;
+            }
+            return;
+        };
+        self.commit(prepared);
+        if self.pending.len() > INPUT_BACKLOG_CAP || self.pending_bytes > INPUT_BACKLOG_MAX_BYTES {
+            if let Some(newest) = self.pending.pop_back() {
+                self.pending_bytes -= newest.bytes;
+                self.reset_backlog(now);
+                let (enter, message) =
+                    self.reenter_before(newest.message, self.region_sequence_floor);
+                if let Some(enter) = enter
+                    && let Ok(bytes) = record_bytes(&enter)
+                {
+                    self.append(PendingInput::new(enter, bytes, newest.queued));
                 }
-                let (enter, newest) = self.reenter_before(newest, self.region_sequence_floor);
-                if let Some(enter) = enter {
-                    self.pending
-                        .push_back((enter, InputRecordClass::Edge, queued));
+                let charge = if newest.class == InputRecordClass::RegionMotion
+                    && message.get("type").and_then(Value::as_str) == Some(REGION_POINTER_ENTER)
+                {
+                    record_bytes(&message)
+                } else {
+                    Ok(newest.bytes)
+                };
+                if let Ok(bytes) = charge {
+                    self.append(PendingInput::new(message, bytes, newest.queued));
                 }
-                let class = InputRecordClass::of_message(&newest);
-                self.pending.push_back((newest, class, queued));
             }
         }
+    }
+
+    /// Admits from the producer, before any unbounded channel or lane-opening
+    /// wait. Never awaits or silently drops a record. Share this one outbox
+    /// between the input producer and lane worker; the worker uses `front`
+    /// and `pop_front` only after a successful transport `try_send`.
+    ///
+    /// # Errors
+    ///
+    /// Oversize or malformed region records, records that exceed the remaining
+    /// byte or count budget, and records behind an aged accepted record are
+    /// rejected without enqueueing. In particular, a full queue does not
+    /// claim that a release or other edge was accepted.
+    pub fn try_push(&mut self, message: Value) -> Result<InputAdmission, InputRejection> {
+        self.try_push_at(message, Instant::now())
+    }
+
+    /// [`Self::try_push`] with a caller-supplied admission time for testing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InputRejection`] for a record that exceeds the frame size,
+    /// cannot fit the currently retained record/byte budget, has malformed
+    /// region fields, or would follow an accepted record older than
+    /// [`INPUT_BACKLOG_MAX_AGE`].
+    pub fn try_push_at(
+        &mut self,
+        message: Value,
+        now: Instant,
+    ) -> Result<InputAdmission, InputRejection> {
+        self.try_push_with_charge_at(message, now, None)
+    }
+
+    /// Consumes the value already checked at callback admission. Its opaque
+    /// charge is reused unless region focus transforms the record.
+    ///
+    /// # Errors
+    ///
+    /// The record no longer fits, is stale, or fails region validation.
+    pub fn try_push_checked_at(
+        &mut self,
+        message: CheckedInputMessage,
+        now: Instant,
+    ) -> Result<InputAdmission, InputRejection> {
+        let bytes = message.bytes;
+        self.try_push_with_charge_at(message.into_value(), now, Some(bytes))
+    }
+
+    fn try_push_with_charge_at(
+        &mut self,
+        message: Value,
+        now: Instant,
+        validated_bytes: Option<usize>,
+    ) -> Result<InputAdmission, InputRejection> {
+        if let Some(age) = self
+            .oldest_age_at(now)
+            .filter(|age| *age > INPUT_BACKLOG_MAX_AGE)
+        {
+            return Err(InputRejection::Stale { age });
+        }
+        let old_focus = (
+            self.region_focus,
+            self.region_reenter_pending,
+            self.region_sequence_floor,
+            self.region_sequence,
+        );
+        let prepared = self.prepare(message, now, true, validated_bytes)?;
+        let (next_records, next_bytes) = self.proposed_charge(&prepared);
+        if next_records > INPUT_BACKLOG_CAP || next_bytes > INPUT_BACKLOG_MAX_BYTES {
+            self.restore_focus(old_focus);
+            return Err(InputRejection::Capacity {
+                records: next_records,
+                bytes: next_bytes,
+            });
+        }
+        Ok(self.commit(prepared))
+    }
+
+    fn prepare(
+        &mut self,
+        message: Value,
+        now: Instant,
+        checked: bool,
+        validated_bytes: Option<usize>,
+    ) -> Result<PreparedInput, InputRejection> {
+        let old_focus = (
+            self.region_focus,
+            self.region_reenter_pending,
+            self.region_sequence_floor,
+            self.region_sequence,
+        );
+        let was_region_motion =
+            message.get("type").and_then(Value::as_str) == Some(REGION_POINTER_MOTION);
+        let (enter, message) = self.follow_region_focus(message, checked)?;
+        let result = (|| {
+            let rewritten_as_enter = was_region_motion
+                && message.get("type").and_then(Value::as_str) == Some(REGION_POINTER_ENTER);
+            let bytes = if rewritten_as_enter {
+                record_bytes(&message)?
+            } else {
+                validated_bytes.map_or_else(|| record_bytes(&message), Ok)?
+            };
+            let record = PendingInput::new(message, bytes, now);
+            let enter = enter
+                .map(|value| record_bytes(&value).map(|bytes| PendingInput::new(value, bytes, now)))
+                .transpose()?;
+            let merge = if enter.is_none() {
+                self.pending
+                    .back()
+                    .filter(|last| last.class == record.class)
+                    .map(|last| plan_motion_merge(&last.message, &record.message, record.class))
+                    .transpose()?
+                    .flatten()
+            } else {
+                None
+            };
+            Ok(PreparedInput {
+                record,
+                enter,
+                merge,
+            })
+        })();
+        if result.is_err() {
+            self.restore_focus(old_focus);
+        }
+        result
+    }
+
+    fn proposed_charge(&self, prepared: &PreparedInput) -> (usize, usize) {
+        let mut records = self.pending.len() + 1 + usize::from(prepared.enter.is_some());
+        let mut bytes = self.pending_bytes
+            + prepared.record.bytes
+            + prepared.enter.as_ref().map_or(0, |enter| enter.bytes);
+        if let (Some(merge), Some(last)) = (&prepared.merge, self.pending.back()) {
+            records -= 1;
+            bytes = bytes - last.bytes - prepared.record.bytes
+                + match merge {
+                    MotionMerge::Replace => prepared.record.bytes,
+                    MotionMerge::Relative(_, size) => *size,
+                };
+        }
+        (records, bytes)
+    }
+
+    fn commit(&mut self, prepared: PreparedInput) -> InputAdmission {
+        if let Some(enter) = prepared.enter {
+            self.append(enter);
+        }
+        let record = prepared.record;
+        if let (Some(merge), Some(last)) = (prepared.merge, self.pending.back_mut()) {
+            let (message, bytes) = match merge {
+                MotionMerge::Replace => (record.message, record.bytes),
+                MotionMerge::Relative(message, bytes) => (message, bytes),
+            };
+            self.pending_bytes = self.pending_bytes - last.bytes + bytes;
+            last.message = message;
+            last.bytes = bytes;
+            self.coalesced = self.coalesced.saturating_add(1);
+            InputAdmission::Coalesced
+        } else {
+            self.append(record);
+            InputAdmission::Queued
+        }
+    }
+
+    fn append(&mut self, record: PendingInput) {
+        self.pending_bytes += record.bytes;
+        let contact = record.class == InputRecordClass::PenContactMotion;
+        self.pending.push_back(record);
+        if contact {
+            self.pen_contact_pending += 1;
+            if self.pen_contact_pending > PEN_CONTACT_BACKLOG_CAP {
+                self.fold_oldest_contact_pair();
+            }
+        }
+    }
+
+    /// Age of the oldest record retained by the producer. The worker must
+    /// check this before handing accepted records to transport, even when
+    /// no new input arrives; stale records require an attachment failure.
+    #[must_use]
+    pub fn oldest_age_at(&self, now: Instant) -> Option<Duration> {
+        self.pending
+            .front()
+            .map(|record| now.saturating_duration_since(record.queued))
     }
 
     /// Resets the backlog when its oldest record has waited longer than
@@ -282,12 +663,28 @@ impl InputLaneOutbox {
 
     /// [`Self::expire`] at `now`.
     pub fn expire_at(&mut self, now: Instant) {
-        let obsolete = self.pending.front().is_some_and(|(_, _, queued)| {
-            now.saturating_duration_since(*queued) > INPUT_BACKLOG_MAX_AGE
+        let obsolete = self.pending.front().is_some_and(|record| {
+            now.saturating_duration_since(record.queued) > INPUT_BACKLOG_MAX_AGE
         });
         if obsolete {
             self.reset_backlog(now);
         }
+    }
+
+    /// Replaces queued records with a host held-state release after an
+    /// attachment failure. Calling this while keeping the attachment alive
+    /// would break the checked producer's accepted-edge guarantee.
+    pub fn reset_at(&mut self, now: Instant) {
+        self.reset_backlog(now);
+    }
+
+    fn restore_focus(&mut self, state: (Option<RegionFocus>, bool, u64, u64)) {
+        (
+            self.region_focus,
+            self.region_reenter_pending,
+            self.region_sequence_floor,
+            self.region_sequence,
+        ) = state;
     }
 
     /// Discards everything waiting and puts one release of everything held
@@ -299,9 +696,10 @@ impl InputLaneOutbox {
             .pending
             .iter()
             .rev()
-            .find(|(message, _, _)| is_region_record(message))
-            .and_then(|(message, _, _)| message.get("sequence").and_then(Value::as_u64));
+            .find(|record| is_region_record(&record.message))
+            .and_then(|record| record.message.get("sequence").and_then(Value::as_u64));
         self.pending.clear();
+        self.pending_bytes = 0;
         self.pen_contact_pending = 0;
         self.backlog_resets = self.backlog_resets.saturating_add(1);
         self.backlog_discarded = self
@@ -311,36 +709,42 @@ impl InputLaneOutbox {
             reason: RELEASE_ALL_HELD_INPUT_REASON.to_owned(),
             ..KeyResetModifiersMsg::default()
         };
-        if let Ok(release) = serde_json::to_value(release) {
-            self.pending
-                .push_back((release, InputRecordClass::Edge, now));
+        if let Ok(release) = serde_json::to_value(release)
+            && let Ok(bytes) = record_bytes(&release)
+        {
+            self.append(PendingInput::new(release, bytes, now));
         }
         self.region_reenter_pending = false;
         if let Some(focus) = self.region_focus {
             match newest_region_sequence.and_then(|sequence| region_enter(focus, sequence)) {
-                Some(enter) => self.pending.push_back((enter, InputRecordClass::Edge, now)),
+                Some(enter) => {
+                    if let Ok(bytes) = record_bytes(&enter) {
+                        self.append(PendingInput::new(enter, bytes, now));
+                    }
+                }
                 None => self.region_reenter_pending = true,
             }
         }
     }
 
-    /// Follows the sender's region focus through `message`, and sends the
-    /// first region motion after a reset that could not enter at once as an
-    /// enter.
     /// Follows the sender's region focus through `message` and, when a
     /// reset is waiting for an enter, enters with it ([`Self::reenter_before`]).
     /// Returns the enter to send first, if any, and the record.
-    fn follow_region_focus(&mut self, message: Value) -> (Option<Value>, Value) {
+    fn follow_region_focus(
+        &mut self,
+        message: Value,
+        checked: bool,
+    ) -> Result<(Option<Value>, Value), InputRejection> {
         if !is_region_record(&message) {
-            return (None, message);
+            return Ok((None, message));
         }
-        let Ok(wire) = RegionInputWireMessage::from_json_value(&message) else {
-            return (None, message);
+        let Some((event, timestamp_ns)) = region_event(&message) else {
+            return if checked {
+                Err(InputRejection::Malformed)
+            } else {
+                Ok((None, message))
+            };
         };
-        let Ok(event) = wire.decode() else {
-            return (None, message);
-        };
-        let timestamp_ns = wire.metadata().timestamp_ns;
         self.region_focus = region_focus_after(self.region_focus, event, timestamp_ns);
         self.region_sequence_floor = self.region_sequence;
         self.region_sequence = self.region_sequence.max(event.sequence());
@@ -350,7 +754,7 @@ impl InputLaneOutbox {
         ) {
             self.region_reenter_pending = false;
         }
-        self.reenter_before(message, self.region_sequence_floor)
+        Ok(self.reenter_before(message, self.region_sequence_floor))
     }
 
     /// Enters the sender's region again for `record` (a region record whose
@@ -391,59 +795,21 @@ impl InputLaneOutbox {
         (None, record)
     }
 
-    fn queue(&mut self, message: Value, now: Instant) {
-        let (enter, message) = self.follow_region_focus(message);
-        if let Some(enter) = enter {
-            self.pending.push_back((enter, InputRecordClass::Edge, now));
-        }
-        let class = InputRecordClass::of_message(&message);
-        if let Some((last, last_class, _)) = self.pending.back_mut() {
-            if *last_class == class {
-                match class {
-                    InputRecordClass::AbsoluteMotion | InputRecordClass::RegionMotion => {
-                        *last = message;
-                        self.coalesced = self.coalesced.saturating_add(1);
-                        return;
-                    }
-                    InputRecordClass::RelativeMotion => {
-                        if let Some(summed) = sum_relative(last, &message) {
-                            *last = summed;
-                            self.coalesced = self.coalesced.saturating_add(1);
-                            return;
-                        }
-                    }
-                    InputRecordClass::PenHoverMotion => {
-                        if same_pen_stroke(last, &message) {
-                            *last = message;
-                            self.coalesced = self.coalesced.saturating_add(1);
-                            return;
-                        }
-                    }
-                    InputRecordClass::PenContactMotion | InputRecordClass::Edge => {}
-                }
-            }
-        }
-        self.pending.push_back((message, class, now));
-        if class == InputRecordClass::PenContactMotion {
-            self.pen_contact_pending += 1;
-            if self.pen_contact_pending > PEN_CONTACT_BACKLOG_CAP {
-                self.fold_oldest_contact_pair();
-            }
-        }
-    }
-
     /// Folds the oldest adjacent pair of contact samples from the same
     /// stroke, keeping the newer one.
     fn fold_oldest_contact_pair(&mut self) {
         let pair = (1..self.pending.len()).find(|&index| {
-            let (older, older_class, _) = &self.pending[index - 1];
-            let (newer, newer_class, _) = &self.pending[index];
-            *older_class == InputRecordClass::PenContactMotion
-                && *newer_class == InputRecordClass::PenContactMotion
-                && same_pen_stroke(older, newer)
+            let older = &self.pending[index - 1];
+            let newer = &self.pending[index];
+            older.class == InputRecordClass::PenContactMotion
+                && newer.class == InputRecordClass::PenContactMotion
+                && same_pen_stroke(&older.message, &newer.message)
         });
         if let Some(index) = pair {
-            self.pending.remove(index - 1);
+            if let Some(older) = self.pending.remove(index - 1) {
+                self.pending_bytes -= older.bytes;
+                self.pending[index - 1].queued = older.queued;
+            }
             self.pen_contact_pending -= 1;
             self.pen_contact_decimated = self.pen_contact_decimated.saturating_add(1);
         }
@@ -452,22 +818,29 @@ impl InputLaneOutbox {
     /// The next message to send.
     #[must_use]
     pub fn front(&self) -> Option<&Value> {
-        self.pending.front().map(|(message, _, _)| message)
+        self.pending.front().map(|record| &record.message)
     }
 
     /// Removes the message just sent.
     pub fn pop_front(&mut self) -> Option<Value> {
-        let (message, class, _) = self.pending.pop_front()?;
-        if class == InputRecordClass::PenContactMotion {
+        let record = self.pending.pop_front()?;
+        self.pending_bytes -= record.bytes;
+        if record.class == InputRecordClass::PenContactMotion {
             self.pen_contact_pending -= 1;
         }
-        Some(message)
+        Some(record.message)
     }
 
     /// Messages waiting.
     #[must_use]
     pub fn len(&self) -> usize {
         self.pending.len()
+    }
+
+    /// Bytes retained as session text frames, including their framing.
+    #[must_use]
+    pub const fn bytes(&self) -> usize {
+        self.pending_bytes
     }
 
     /// Whether nothing is waiting.
@@ -503,6 +876,27 @@ impl InputLaneOutbox {
     }
 }
 
+fn plan_motion_merge(
+    older: &Value,
+    newer: &Value,
+    class: InputRecordClass,
+) -> Result<Option<MotionMerge>, InputRejection> {
+    match class {
+        InputRecordClass::AbsoluteMotion | InputRecordClass::RegionMotion => {
+            Ok(Some(MotionMerge::Replace))
+        }
+        InputRecordClass::RelativeMotion => sum_relative(older, newer)
+            .map(|message| record_bytes(&message).map(|size| MotionMerge::Relative(message, size)))
+            .transpose(),
+        InputRecordClass::PenHoverMotion if same_pen_stroke(older, newer) => {
+            Ok(Some(MotionMerge::Replace))
+        }
+        InputRecordClass::PenHoverMotion
+        | InputRecordClass::PenContactMotion
+        | InputRecordClass::Edge => Ok(None),
+    }
+}
+
 /// Whether two pen samples belong to the same unchanged stroke state: same
 /// message type, tool, buttons, contact, proximity and region.
 fn same_pen_stroke(older: &Value, newer: &Value) -> bool {
@@ -521,8 +915,8 @@ fn same_pen_stroke(older: &Value, newer: &Value) -> bool {
 /// `older` and `newer` as one relative delta, or `None` when either cannot
 /// be merged (malformed, or marked not coalescable by the sender).
 fn sum_relative(older: &Value, newer: &Value) -> Option<Value> {
-    let older: MouseMoveRelativeMsg = serde_json::from_value(older.clone()).ok()?;
-    let newer: MouseMoveRelativeMsg = serde_json::from_value(newer.clone()).ok()?;
+    let older = MouseMoveRelativeMsg::deserialize(older).ok()?;
+    let newer = MouseMoveRelativeMsg::deserialize(newer).ok()?;
     if !older.coalescable || !newer.coalescable {
         return None;
     }
@@ -537,6 +931,10 @@ fn sum_relative(older: &Value, newer: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PenTool;
+    use crate::region_state::RegionPenSample;
+    use arcen_media::{LogicalPoint, RegionGeneration, RegionId};
+    use arcen_protocol::lanes::SessionRecord;
     use serde_json::json;
 
     fn drain(outbox: &mut InputLaneOutbox) -> Vec<Value> {
@@ -553,6 +951,40 @@ mod tests {
 
     fn key(code: u32, pressed: bool) -> Value {
         json!({"type": "key_event", "scan_code": code, "pressed": pressed})
+    }
+
+    fn region_enter_record(sequence: u64) -> Value {
+        RegionInputWireMessage::encode(
+            RegionInputEvent::PointerEnter {
+                generation: RegionGeneration::new(1).unwrap(),
+                position: RegionLogicalPosition {
+                    region_id: RegionId::new(1).unwrap(),
+                    point: LogicalPoint::new(120, 240),
+                },
+                sequence,
+            },
+            1,
+            false,
+        )
+        .to_json_value()
+        .unwrap()
+    }
+
+    fn region_motion_record(sequence: u64) -> Value {
+        RegionInputWireMessage::encode(
+            RegionInputEvent::PointerMotion {
+                generation: RegionGeneration::new(1).unwrap(),
+                position: RegionLogicalPosition {
+                    region_id: RegionId::new(1).unwrap(),
+                    point: LogicalPoint::new(120, 240),
+                },
+                sequence,
+            },
+            1,
+            false,
+        )
+        .to_json_value()
+        .unwrap()
     }
 
     /// The reset as every Pier reads it: a `key_reset_modifiers` that
@@ -611,6 +1043,343 @@ mod tests {
         assert_eq!(sent.len(), 200);
         assert_eq!(outbox.backlog_resets(), 0);
         assert_eq!(sent[1], key(0, false));
+    }
+
+    #[test]
+    fn checked_admission_preserves_edges_and_rejects_full_without_claiming_delivery() {
+        let mut outbox = InputLaneOutbox::default();
+        let now = Instant::now();
+        for index in 0..INPUT_BACKLOG_CAP {
+            assert_eq!(
+                outbox.try_push_at(key(u32::try_from(index).unwrap(), true), now),
+                Ok(InputAdmission::Queued)
+            );
+        }
+        let before = outbox.bytes();
+        assert!(matches!(
+            outbox.try_push_at(key(900, false), now),
+            Err(InputRejection::Capacity { records, .. }) if records == INPUT_BACKLOG_CAP + 1
+        ));
+        assert_eq!(outbox.len(), INPUT_BACKLOG_CAP);
+        assert_eq!(outbox.bytes(), before);
+        assert_eq!(outbox.backlog_resets(), 0);
+        assert_eq!(outbox.pop_front(), Some(key(0, true)));
+        assert_eq!(
+            outbox.try_push_at(key(900, false), now),
+            Ok(InputAdmission::Queued)
+        );
+        let sent = drain(&mut outbox);
+        assert_eq!(sent.first(), Some(&key(1, true)));
+        assert_eq!(sent.last(), Some(&key(900, false)));
+    }
+
+    #[test]
+    fn checked_admission_charges_bytes_and_releases_capacity_on_dequeue() {
+        let mut outbox = InputLaneOutbox::default();
+        let now = Instant::now();
+        let payload = json!({"type": "text_commit", "text": "x".repeat(12 * 1024)});
+        let size = record_bytes(&payload).unwrap();
+        while outbox.bytes() + size <= INPUT_BACKLOG_MAX_BYTES {
+            assert_eq!(
+                outbox.try_push_at(payload.clone(), now),
+                Ok(InputAdmission::Queued)
+            );
+        }
+        let before = (outbox.len(), outbox.bytes());
+        assert!(before.0 < INPUT_BACKLOG_CAP);
+        assert!(matches!(
+            outbox.try_push_at(payload.clone(), now),
+            Err(InputRejection::Capacity { bytes, .. }) if bytes > INPUT_BACKLOG_MAX_BYTES
+        ));
+        assert_eq!((outbox.len(), outbox.bytes()), before);
+        outbox.pop_front();
+        assert_eq!(outbox.bytes(), before.1 - size);
+        assert_eq!(outbox.try_push_at(payload, now), Ok(InputAdmission::Queued));
+    }
+
+    #[test]
+    fn a_full_byte_budget_can_coalesce_motion_then_admit_an_edge() {
+        let mut outbox = InputLaneOutbox::default();
+        let now = Instant::now();
+        let text_overhead = record_bytes(&json!({"type": "text_commit", "text": ""})).unwrap();
+        let text = json!({
+            "type": "text_commit", "text": "x".repeat(INPUT_RECORD_MAX_BYTES - text_overhead)
+        });
+        for _ in 0..7 {
+            outbox.try_push_at(text.clone(), now).unwrap();
+        }
+        let room = INPUT_BACKLOG_MAX_BYTES - outbox.bytes();
+        let motion_overhead = record_bytes(&json!({"type": "mouse_move", "x": ""})).unwrap();
+        let large_motion = json!({"type": "mouse_move", "x": "x".repeat(room - motion_overhead)});
+        assert_eq!(record_bytes(&large_motion), Ok(room));
+        outbox.try_push_at(large_motion, now).unwrap();
+        assert_eq!(outbox.bytes(), INPUT_BACKLOG_MAX_BYTES);
+        assert!(matches!(
+            outbox.try_push_at(key(1, true), now),
+            Err(InputRejection::Capacity { .. })
+        ));
+        assert_eq!(
+            outbox.try_push_at(json!({"type": "mouse_move", "x": 1}), now),
+            Ok(InputAdmission::Coalesced)
+        );
+        assert!(outbox.bytes() < INPUT_BACKLOG_MAX_BYTES);
+        assert_eq!(
+            outbox.try_push_at(key(1, true), now),
+            Ok(InputAdmission::Queued)
+        );
+        let sent = drain(&mut outbox);
+        assert_eq!(sent.len(), 9);
+        assert_eq!(sent[7]["x"], 1);
+        assert_eq!(sent[8], key(1, true));
+    }
+
+    #[test]
+    fn oversize_is_refused_even_when_the_outbox_is_empty() {
+        let mut outbox = InputLaneOutbox::default();
+        let message = json!({"type": "text_commit", "text": "x".repeat(INPUT_RECORD_MAX_BYTES)});
+        assert!(matches!(
+            outbox.try_push(message),
+            Err(InputRejection::Oversize { bytes, max })
+                if bytes > max && max == INPUT_RECORD_MAX_BYTES
+        ));
+        assert_eq!((outbox.len(), outbox.bytes()), (0, 0));
+    }
+
+    #[test]
+    fn escaped_json_is_charged_as_the_exact_wire_record_and_stops_at_the_frame_bound() {
+        let mut outbox = InputLaneOutbox::default();
+        let message = json!({"type": "text_commit", "text": "\"\\\u{0001}".repeat(200)});
+        let expected = SessionRecord::Text(message.to_string()).encode().len();
+        assert_eq!(outbox.try_push(message), Ok(InputAdmission::Queued));
+        assert_eq!(outbox.bytes(), expected);
+        let oversized = json!({"type": "text_commit", "text": "\"".repeat(INPUT_RECORD_MAX_BYTES)});
+        assert_eq!(
+            outbox.try_push(oversized),
+            Err(InputRejection::Oversize {
+                bytes: INPUT_RECORD_MAX_BYTES + 1,
+                max: INPUT_RECORD_MAX_BYTES,
+            })
+        );
+        assert_eq!(outbox.bytes(), expected);
+    }
+
+    #[test]
+    fn malformed_and_oversize_region_input_leave_focus_and_pending_edges_untouched() {
+        let mut outbox = InputLaneOutbox::default();
+        let now = Instant::now();
+        assert_eq!(
+            outbox.try_push_at(key(7, true), now),
+            Ok(InputAdmission::Queued)
+        );
+        let before = outbox.bytes();
+        let mut malformed = region_enter_record(1);
+        malformed["logical_x"] = json!("invalid");
+        assert_eq!(
+            outbox.try_push_at(malformed, now),
+            Err(InputRejection::Malformed)
+        );
+        let mut oversized = region_enter_record(2);
+        oversized["extra"] = json!("x".repeat(INPUT_RECORD_MAX_BYTES));
+        assert!(matches!(
+            outbox.try_push_at(oversized, now),
+            Err(InputRejection::Oversize { .. })
+        ));
+        assert_eq!(outbox.bytes(), before);
+        assert_eq!(outbox.front(), Some(&key(7, true)));
+        outbox.reset_at(now);
+        assert_eq!(drain(&mut outbox).len(), 1);
+    }
+
+    #[test]
+    fn relative_coalescing_charges_the_replacement_and_pop_releases_exact_bytes() {
+        let mut outbox = InputLaneOutbox::default();
+        let mut older = relative(3, -1, 1);
+        older["ignored"] = json!("x".repeat(300));
+        outbox.try_push(older).unwrap();
+        let first_charge = outbox.bytes();
+        assert_eq!(
+            outbox.try_push(relative(4, 2, 2)),
+            Ok(InputAdmission::Coalesced)
+        );
+        let merged = outbox.front().unwrap();
+        let expected = SessionRecord::Text(merged.to_string()).encode().len();
+        assert!(expected < first_charge);
+        assert_eq!(outbox.bytes(), expected);
+        outbox.pop_front();
+        assert_eq!(outbox.bytes(), 0);
+    }
+
+    #[test]
+    fn replacing_motion_keeps_its_original_age_and_exact_charge() {
+        let mut outbox = InputLaneOutbox::default();
+        let start = Instant::now();
+        assert_eq!(
+            outbox.try_push_at(json!({"type": "mouse_move", "x": "x".repeat(100)}), start),
+            Ok(InputAdmission::Queued)
+        );
+        let old_charge = outbox.bytes();
+        let newer = json!({"type": "mouse_move", "x": 1});
+        assert_eq!(
+            outbox.try_push_at(newer, start + Duration::from_secs(1)),
+            Ok(InputAdmission::Coalesced)
+        );
+        assert!(outbox.bytes() < old_charge);
+        assert_eq!(
+            outbox.bytes(),
+            record_bytes(outbox.front().unwrap()).unwrap()
+        );
+        assert!(matches!(
+            outbox.try_push_at(
+                key(5, true),
+                start + INPUT_BACKLOG_MAX_AGE + Duration::from_millis(1)
+            ),
+            Err(InputRejection::Stale { .. })
+        ));
+        assert_eq!(outbox.backlog_resets(), 0);
+        assert_eq!(outbox.len(), 1);
+    }
+
+    #[test]
+    fn checked_expiry_refuses_new_input_without_discarding_an_accepted_edge() {
+        let mut outbox = InputLaneOutbox::default();
+        let start = Instant::now();
+        assert_eq!(
+            outbox.try_push_at(key(30, true), start),
+            Ok(InputAdmission::Queued)
+        );
+        let overdue = start + INPUT_BACKLOG_MAX_AGE + Duration::from_nanos(1);
+        assert!(matches!(
+            outbox.try_push_at(
+                key(31, false),
+                overdue
+            ),
+            Err(InputRejection::Stale { age }) if age > INPUT_BACKLOG_MAX_AGE
+        ));
+        assert_eq!(
+            outbox.oldest_age_at(overdue),
+            Some(INPUT_BACKLOG_MAX_AGE + Duration::from_nanos(1))
+        );
+        assert_eq!(outbox.front(), Some(&key(30, true)));
+        assert_eq!(outbox.backlog_resets(), 0);
+        // Only an explicit failure/teardown may now replace the obligation
+        // with a release; the rejected key release was never accepted.
+        outbox.reset_at(overdue);
+        let sent = drain(&mut outbox);
+        assert_eq!(sent.len(), 1);
+        assert!(is_release_all(&sent[0]));
+        assert_eq!(outbox.bytes(), 0);
+    }
+
+    #[test]
+    fn checked_relative_overflow_is_not_mislabeled_as_coalesced() {
+        let mut outbox = InputLaneOutbox::default();
+        let now = Instant::now();
+        outbox.try_push_at(relative(i32::MAX, 1, 1), now).unwrap();
+        assert_eq!(
+            outbox.try_push_at(relative(1, 2, 2), now),
+            Ok(InputAdmission::Queued)
+        );
+        assert_eq!(
+            drain(&mut outbox),
+            vec![relative(i32::MAX, 1, 1), relative(1, 2, 2)]
+        );
+    }
+
+    #[test]
+    fn explicit_reset_on_lane_replacement_forgets_stale_input() {
+        let mut outbox = InputLaneOutbox::default();
+        let now = Instant::now();
+        outbox.try_push_at(key(30, true), now).unwrap();
+        outbox.reset_at(now + Duration::from_millis(1));
+        assert_eq!(outbox.backlog_discarded(), 1);
+        assert_eq!(drain(&mut outbox).len(), 1);
+        assert_eq!((outbox.len(), outbox.bytes()), (0, 0));
+    }
+
+    #[test]
+    fn rejected_region_enter_does_not_change_reset_focus() {
+        let mut outbox = InputLaneOutbox::default();
+        let now = Instant::now();
+        for index in 0..INPUT_BACKLOG_CAP {
+            outbox
+                .try_push_at(key(u32::try_from(index).unwrap(), true), now)
+                .unwrap();
+        }
+        assert!(matches!(
+            outbox.try_push_at(region_enter_record(1), now),
+            Err(InputRejection::Capacity { .. })
+        ));
+        outbox.reset_at(now);
+        assert_eq!(drain(&mut outbox).len(), 1);
+    }
+
+    #[test]
+    fn accepted_region_focus_is_reentered_after_lane_reset_in_order() {
+        let mut outbox = InputLaneOutbox::default();
+        let now = Instant::now();
+        assert_eq!(
+            outbox.try_push_at(region_enter_record(1), now),
+            Ok(InputAdmission::Queued)
+        );
+        outbox.reset_at(now);
+        let sent = drain(&mut outbox);
+        assert_eq!(sent.len(), 2);
+        assert!(is_release_all(&sent[0]));
+        assert_eq!(sent[1]["type"], REGION_POINTER_ENTER);
+        assert_eq!(sent[1]["sequence"], 1);
+    }
+
+    #[test]
+    fn a_validated_record_reuses_its_charge_unless_focus_rewrites_it() {
+        let mut outbox = InputLaneOutbox::default();
+        let now = Instant::now();
+        let position = json!({"type": "mouse_move", "x": 1});
+        let charge = checked_input_frame_bytes(&position).unwrap();
+        let checked = CheckedInputMessage::new(Arc::new(position)).unwrap();
+        assert_eq!(checked.bytes(), charge);
+        outbox.try_push_checked_at(checked, now).unwrap();
+        assert_eq!(outbox.bytes(), charge);
+        drain(&mut outbox);
+
+        outbox.try_push_at(region_enter_record(1), now).unwrap();
+        drain(&mut outbox);
+        outbox.reset_at(now);
+        drain(&mut outbox);
+        let motion = region_motion_record(2);
+        let original_charge = checked_input_frame_bytes(&motion).unwrap();
+        outbox
+            .try_push_checked_at(CheckedInputMessage::new(Arc::new(motion)).unwrap(), now)
+            .unwrap();
+        let rewritten = outbox.front().unwrap();
+        assert_eq!(rewritten["type"], REGION_POINTER_ENTER);
+        assert_eq!(
+            outbox.bytes(),
+            checked_input_frame_bytes(rewritten).unwrap()
+        );
+        assert_ne!(outbox.bytes(), original_charge);
+    }
+
+    #[test]
+    fn decimated_contact_retains_the_older_samples_age() {
+        let mut outbox = InputLaneOutbox::default();
+        let start = Instant::now();
+        for x in 0..=CAP {
+            outbox
+                .try_push_at(
+                    pen(x, true, true),
+                    start + Duration::from_millis(u64::try_from(x).unwrap()),
+                )
+                .unwrap();
+        }
+        assert_eq!(outbox.pen_contact_decimated(), 1);
+        assert!(matches!(
+            outbox.try_push_at(
+                key(4, true),
+                start + INPUT_BACKLOG_MAX_AGE + Duration::from_nanos(1)
+            ),
+            Err(InputRejection::Stale { .. })
+        ));
+        assert_eq!(outbox.backlog_resets(), 0);
     }
 
     #[test]
@@ -708,20 +1477,30 @@ mod tests {
     }
 
     fn pen(x: i64, touching: bool, coalescable: bool) -> Value {
-        json!({
-            "type": "region_pen_event",
-            "region_generation": 3,
-            "region_id": 1,
-            "logical_x": x,
-            "logical_y": 0,
-            "pressure": 0.5,
-            "tool": "tip",
-            "in_proximity": true,
-            "touching": touching,
-            "buttons": 0,
-            "sequence": x,
-            "coalescable": coalescable,
-        })
+        RegionInputWireMessage::encode(
+            RegionInputEvent::Pen {
+                generation: RegionGeneration::new(3).unwrap(),
+                sample: RegionPenSample {
+                    position: RegionLogicalPosition {
+                        region_id: RegionId::new(1).unwrap(),
+                        point: LogicalPoint::new(x, 0),
+                    },
+                    pressure: 0.5,
+                    tilt_x_degrees: 0.0,
+                    tilt_y_degrees: 0.0,
+                    rotation_degrees: 0.0,
+                    tool: PenTool::Tip,
+                    in_proximity: true,
+                    touching,
+                    buttons: 0,
+                },
+                sequence: u64::try_from(x).unwrap() + 1,
+            },
+            0,
+            coalescable,
+        )
+        .to_json_value()
+        .unwrap()
     }
 
     #[test]

@@ -22,6 +22,7 @@ mod gestures;
 pub mod hid_digitizer;
 pub mod hid_reports;
 pub mod host_pointer;
+pub mod host_scroll;
 pub mod joined_input;
 pub mod keyboard;
 mod lane_outbox;
@@ -44,8 +45,9 @@ pub mod touchpad;
 pub mod virtual_device;
 
 pub use lane_outbox::{
-    INPUT_BACKLOG_CAP, INPUT_BACKLOG_MAX_AGE, InputLaneOutbox, InputRecordClass,
-    PEN_CONTACT_BACKLOG_CAP,
+    CheckedInputMessage, INPUT_BACKLOG_CAP, INPUT_BACKLOG_MAX_AGE, INPUT_BACKLOG_MAX_BYTES,
+    INPUT_RECORD_MAX_BYTES, InputAdmission, InputLaneOutbox, InputRecordClass, InputRejection,
+    PEN_CONTACT_BACKLOG_CAP, checked_input_frame_bytes,
 };
 pub use negotiation::{
     CursorModeNegotiationReason, ResolvedCursorMode, ResolvedTabletMode,
@@ -430,15 +432,18 @@ pub enum ScrollUnit {
     /// Wheel notches.
     #[default]
     Line,
-    /// Points of continuous travel, from a trackpad or precise wheel.
-    Point,
+    /// High-resolution wheel units (120 per notch).
+    Wheel,
+    /// Continuous content travel in logical pixels.
+    Pixel,
 }
 
 impl From<arcen_protocol::messages::ScrollUnitMsg> for ScrollUnit {
     fn from(value: arcen_protocol::messages::ScrollUnitMsg) -> Self {
         match value {
             arcen_protocol::messages::ScrollUnitMsg::Line => Self::Line,
-            arcen_protocol::messages::ScrollUnitMsg::Point => Self::Point,
+            arcen_protocol::messages::ScrollUnitMsg::Wheel => Self::Wheel,
+            arcen_protocol::messages::ScrollUnitMsg::Pixel => Self::Pixel,
         }
     }
 }
@@ -447,7 +452,8 @@ impl From<ScrollUnit> for arcen_protocol::messages::ScrollUnitMsg {
     fn from(value: ScrollUnit) -> Self {
         match value {
             ScrollUnit::Line => Self::Line,
-            ScrollUnit::Point => Self::Point,
+            ScrollUnit::Wheel => Self::Wheel,
+            ScrollUnit::Pixel => Self::Pixel,
         }
     }
 }

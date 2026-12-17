@@ -139,6 +139,86 @@ pub fn negotiate_transport<'a>(
     None
 }
 
+/// The reason a Pier gives a Deck whose hello does not offer the transport
+/// its connection runs on.
+pub const TRANSPORT_REFUSAL_REASON: &str = "no common transport capability";
+
+/// Why a Pier cannot confirm the transport of a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransportRefusal {
+    /// The connection's own capability is not one Arcen serves. This is the
+    /// Pier's fault, not the Deck's, and nothing is negotiated.
+    ActiveUnsupported,
+    /// The hello offered no transport capability.
+    NoOffer,
+    /// The hello offered transports, none of them the connection's.
+    NotOffered,
+}
+
+impl TransportRefusal {
+    /// A stable, bounded name for logs; never what the peer sent.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::ActiveUnsupported => "active_unsupported",
+            Self::NoOffer => "no_offer",
+            Self::NotOffered => "not_offered",
+        }
+    }
+}
+
+impl std::fmt::Display for TransportRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::ActiveUnsupported => "the connection's transport is not one Arcen serves",
+            Self::NoOffer => "the client_hello offered no transport capability",
+            Self::NotOffered => "the client_hello did not offer the connection's transport",
+        })
+    }
+}
+
+impl std::error::Error for TransportRefusal {}
+
+/// Confirms that `active`, the capability the connection actually carries,
+/// is one Arcen serves, and returns it as the canonical value.
+///
+/// # Errors
+///
+/// [`TransportRefusal::ActiveUnsupported`] for any other identifier.
+pub fn validate_active_transport(active: &str) -> Result<&'static str, TransportRefusal> {
+    if is_known_transport_capability(active) {
+        Ok(CAPABILITY_TRANSPORT_QUIC)
+    } else {
+        Err(TransportRefusal::ActiveUnsupported)
+    }
+}
+
+/// The one decision every Pier takes on a `client_hello`: the hello must
+/// offer the transport its connection really runs on.
+///
+/// `active` comes from the socket, never from the hello. The result is the
+/// value a server hello may state as `negotiated_transport`; it is never a
+/// transport the connection is not. An empty, unknown (including the retired
+/// `transport:wss-v1`) or mismatched offer is refused and the caller ends the
+/// attachment through its authenticated departure path.
+///
+/// # Errors
+///
+/// A [`TransportRefusal`] naming which of the three inputs failed.
+pub fn select_active_transport(
+    offered: &[String],
+    active: &str,
+) -> Result<&'static str, TransportRefusal> {
+    let active = validate_active_transport(active)?;
+    if offered.is_empty() {
+        return Err(TransportRefusal::NoOffer);
+    }
+    let sanitized = sanitize_transport_capabilities(offered);
+    negotiate_transport(&sanitized, &[active])
+        .map(|_| active)
+        .ok_or(TransportRefusal::NotOffered)
+}
+
 #[cfg(test)]
 mod negotiate_tests {
     use super::*;
@@ -174,5 +254,83 @@ mod negotiate_tests {
     fn sanitize_transport_capabilities_rejects_oversize_ids() {
         let offered = vec!["x".repeat(MAX_TRANSPORT_CAPABILITY_ID_BYTES + 1)];
         assert!(sanitize_transport_capabilities(&offered).is_empty());
+    }
+
+    fn offer(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| (*id).to_string()).collect()
+    }
+
+    #[test]
+    fn the_active_transport_is_selected_only_from_a_hello_that_offers_it() {
+        let quic = CAPABILITY_TRANSPORT_QUIC;
+        assert_eq!(select_active_transport(&offer(&[quic]), quic), Ok(quic));
+        // Among others, repeated, and after an oversize id.
+        let oversize = "x".repeat(MAX_TRANSPORT_CAPABILITY_ID_BYTES + 1);
+        assert_eq!(
+            select_active_transport(
+                &offer(&[
+                    "transport:wss-v1",
+                    &oversize,
+                    quic,
+                    quic,
+                    "transport:unknown"
+                ]),
+                quic,
+            ),
+            Ok(quic)
+        );
+        assert_eq!(
+            select_active_transport(&[], quic),
+            Err(TransportRefusal::NoOffer)
+        );
+        for unknown in [
+            &["transport:wss-v1"][..],
+            &["transport:unknown"],
+            &[""],
+            &["Transport:QUIC-V1"],
+            &["transport:quic-v1 "],
+        ] {
+            assert_eq!(
+                select_active_transport(&offer(unknown), quic),
+                Err(TransportRefusal::NotOffered),
+                "{unknown:?}"
+            );
+        }
+        assert_eq!(
+            select_active_transport(&offer(&[&oversize]), quic),
+            Err(TransportRefusal::NotOffered)
+        );
+    }
+
+    #[test]
+    fn a_connection_that_is_not_quic_never_negotiates_quic() {
+        // Whatever the hello offers, the result describes the socket, and a
+        // socket Arcen does not serve is refused before the offer is read.
+        for active in ["transport:wss-v1", "", "transport:unknown"] {
+            for ids in [&[CAPABILITY_TRANSPORT_QUIC][..], &[], &[active]] {
+                assert_eq!(
+                    select_active_transport(&offer(ids), active),
+                    Err(TransportRefusal::ActiveUnsupported)
+                );
+            }
+            assert_eq!(
+                validate_active_transport(active),
+                Err(TransportRefusal::ActiveUnsupported)
+            );
+        }
+        assert_eq!(
+            validate_active_transport(CAPABILITY_TRANSPORT_QUIC),
+            Ok(CAPABILITY_TRANSPORT_QUIC)
+        );
+        for refusal in [
+            TransportRefusal::ActiveUnsupported,
+            TransportRefusal::NoOffer,
+            TransportRefusal::NotOffered,
+        ] {
+            assert!(refusal
+                .token()
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'_'));
+        }
     }
 }

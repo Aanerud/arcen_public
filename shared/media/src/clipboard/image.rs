@@ -317,6 +317,36 @@ fn decode_dib_rgba(
     let image_bytes = stride
         .checked_mul(height_px)
         .ok_or(ClipboardImageError::ArithmeticOverflow)?;
+    // Windows-synthesised V4/V5 bitmaps repeat the three masks after the
+    // header, but clipboard buffers also carry allocation slack, so length
+    // alone cannot tell the two apart. Skip the block only when it equals the
+    // declared masks, the pixels fit before any declared trailing profile, and
+    // the 12 bytes only a shifted image would own, after the unshifted end,
+    // are non-zero (its last pixels; slack is zero, and bytes past both
+    // images are no evidence). Otherwise keep the unshifted read.
+    if compression == BI_BITFIELDS && header_bytes != BITMAPINFOHEADER_BYTES {
+        let mut limit = dib.len();
+        if header_bytes >= 124 && read_u32(dib, 56)? == PROFILE_EMBEDDED {
+            let data = usize::try_from(read_u32(dib, 112)?).unwrap_or(usize::MAX);
+            if read_u32(dib, 116)? != 0 && data >= header_len {
+                limit = limit.min(data);
+            }
+        }
+        let unshifted_end = pixels_offset.saturating_add(image_bytes);
+        let repeated = pixels_offset.checked_add(12).filter(|&end| {
+            dib.get(pixels_offset..end).is_some_and(|block| {
+                block[0..4] == masks.0.to_le_bytes()
+                    && block[4..8] == masks.1.to_le_bytes()
+                    && block[8..12] == masks.2.to_le_bytes()
+            }) && end.checked_add(image_bytes).is_some_and(|e| e <= limit)
+                && dib
+                    .get(unshifted_end..limit.min(unshifted_end.saturating_add(12)))
+                    .is_some_and(|tail| tail.iter().any(|&byte| byte != 0))
+        });
+        if let Some(end) = repeated {
+            pixels_offset = end;
+        }
+    }
     let pixels_end = pixels_offset
         .checked_add(image_bytes)
         .ok_or(ClipboardImageError::ArithmeticOverflow)?;
@@ -909,6 +939,208 @@ mod tests {
         decode_png_rgba(png, ImageLimits::default())
             .expect("PNG decodes")
             .1
+    }
+
+    #[test]
+    fn a_windows_synthesised_dibv5_with_masks_after_the_header_keeps_its_pixels() {
+        // Layout captured from Paint on Windows: a 124-byte V5 header, then
+        // the three BI_BITFIELDS masks again, then bottom-up BGRA pixels.
+        let (width, height) = (4_u32, 2_u32);
+        let mut dib = vec![0_u8; 124];
+        write_u32(&mut dib, 0, 124);
+        write_u32(&mut dib, 4, width);
+        write_u32(&mut dib, 8, height);
+        write_u16(&mut dib, 12, 1);
+        write_u16(&mut dib, 14, 32);
+        write_u32(&mut dib, 16, BI_BITFIELDS);
+        write_u32(&mut dib, 20, width * height * 4);
+        write_u32(&mut dib, 40, RED_MASK);
+        write_u32(&mut dib, 44, GREEN_MASK);
+        write_u32(&mut dib, 48, BLUE_MASK);
+        write_u32(&mut dib, 56, LCS_SRGB);
+        write_u32(&mut dib, 108, 4);
+        for mask in [RED_MASK, GREEN_MASK, BLUE_MASK] {
+            dib.extend_from_slice(&mask.to_le_bytes());
+        }
+        let mut expected = Vec::new();
+        for row in (0..height).rev() {
+            for column in 0..width {
+                let (red, green, blue) = (10 + column, 20 + row, 30 + column + row);
+                dib.extend_from_slice(&[blue as u8, green as u8, red as u8, 255]);
+            }
+        }
+        for row in 0..height {
+            for column in 0..width {
+                expected.extend_from_slice(&[
+                    (10 + column) as u8,
+                    (20 + row) as u8,
+                    (30 + column + row) as u8,
+                    255,
+                ]);
+            }
+        }
+        let png = dib_to_png(&dib, ImageLimits::default()).expect("converts");
+        assert_eq!(decoded(&png), expected);
+    }
+
+    fn bitfields_v5(width: u32, bgra: &[u8], repeat_masks: bool) -> Vec<u8> {
+        let mut dib = vec![0_u8; 124];
+        write_u32(&mut dib, 0, 124);
+        write_u32(&mut dib, 4, width);
+        write_u32(&mut dib, 8, 1);
+        write_u16(&mut dib, 12, 1);
+        write_u16(&mut dib, 14, 32);
+        write_u32(&mut dib, 16, BI_BITFIELDS);
+        write_u32(&mut dib, 40, RED_MASK);
+        write_u32(&mut dib, 44, GREEN_MASK);
+        write_u32(&mut dib, 48, BLUE_MASK);
+        write_u32(&mut dib, 56, LCS_SRGB);
+        if repeat_masks {
+            for mask in [RED_MASK, GREEN_MASK, BLUE_MASK] {
+                dib.extend_from_slice(&mask.to_le_bytes());
+            }
+        }
+        dib.extend_from_slice(bgra);
+        dib
+    }
+
+    #[test]
+    fn pixels_equal_to_the_masks_are_not_mistaken_for_repeated_masks() {
+        // Pure red, green, blue pixels whose bytes are exactly the three masks.
+        let bgra = [0, 0, 0xFF, 0, 0, 0xFF, 0, 0, 0xFF, 0, 0, 0, 1, 2, 3, 0xFF];
+        let dib = bitfields_v5(4, &bgra, false);
+        let png = dib_to_png(&dib, ImageLimits::default()).expect("converts");
+        assert_eq!(
+            decoded(&png),
+            [
+                0xFF, 0, 0, 0xFF, 0, 0xFF, 0, 0xFF, 0, 0, 0xFF, 0xFF, 3, 2, 1, 0xFF
+            ]
+        );
+    }
+
+    #[test]
+    fn repeated_masks_are_skipped_only_when_the_length_says_so() {
+        let bgra = [9, 8, 7, 0xFF, 6, 5, 4, 0xFF];
+        let png =
+            dib_to_png(&bitfields_v5(2, &bgra, true), ImageLimits::default()).expect("converts");
+        assert_eq!(decoded(&png), [7, 8, 9, 0xFF, 4, 5, 6, 0xFF]);
+    }
+
+    #[test]
+    fn padded_clipboard_buffers_keep_their_first_pixels() {
+        let bgra = [9, 8, 7, 0xFF, 6, 5, 4, 0xFF];
+        let expected = [7, 8, 9, 0xFF, 4, 5, 6, 0xFF];
+        for padding in [4_usize, 12, 16] {
+            let mut plain = bitfields_v5(2, &bgra, false);
+            plain.extend(std::iter::repeat_n(0, padding));
+            let mut repeated = bitfields_v5(2, &bgra, true);
+            repeated.extend(std::iter::repeat_n(0, padding));
+            for dib in [plain, repeated] {
+                let png = dib_to_png(&dib, ImageLimits::default()).expect("converts");
+                assert_eq!(decoded(&png), expected, "padding {padding}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_padded_64_by_48_windows_synthesised_dibv5_keeps_every_pixel() {
+        let (width, height) = (64_u32, 48_u32);
+        let mut dib = bitfields_v5(width, &[], true);
+        write_u32(&mut dib, 8, height);
+        let mut expected = Vec::new();
+        for row in (0..height).rev() {
+            for column in 0..width {
+                dib.extend_from_slice(&[(row * 3) as u8, column as u8, (column + row) as u8, 255]);
+            }
+        }
+        for row in 0..height {
+            for column in 0..width {
+                expected.extend_from_slice(&[
+                    (column + row) as u8,
+                    column as u8,
+                    (row * 3) as u8,
+                    255,
+                ]);
+            }
+        }
+        for padding in [0_usize, 4, 16] {
+            let mut padded = dib.clone();
+            padded.extend(std::iter::repeat_n(0, padding));
+            let png = dib_to_png(&padded, ImageLimits::default()).expect("converts");
+            assert_eq!(decoded(&png), expected, "padding {padding}");
+        }
+    }
+
+    #[test]
+    fn mask_coloured_pixels_with_trailing_padding_are_not_skipped() {
+        let bgra = [0, 0, 0xFF, 0, 0, 0xFF, 0, 0, 0xFF, 0, 0, 0, 1, 2, 3, 0xFF];
+        let mut dib = bitfields_v5(4, &bgra, false);
+        dib.extend_from_slice(&[0; 4]);
+        let png = dib_to_png(&dib, ImageLimits::default()).expect("converts");
+        assert_eq!(
+            decoded(&png),
+            [
+                0xFF, 0, 0, 0xFF, 0, 0xFF, 0, 0xFF, 0, 0, 0xFF, 0xFF, 3, 2, 1, 0xFF
+            ]
+        );
+    }
+
+    const MASK_COLOURED: [u8; 16] = [0, 0, 0xFF, 0, 0, 0xFF, 0, 0, 0xFF, 0, 0, 0, 1, 2, 3, 0xFF];
+    const MASK_COLOURED_RGBA: [u8; 16] = [
+        0xFF, 0, 0, 0xFF, 0, 0xFF, 0, 0xFF, 0, 0, 0xFF, 0xFF, 3, 2, 1, 0xFF,
+    ];
+
+    #[test]
+    fn mask_coloured_pixels_with_slack_decode_unshifted() {
+        for padding in [4_usize, 12, 16] {
+            let mut dib = bitfields_v5(4, &MASK_COLOURED, false);
+            dib.extend(std::iter::repeat_n(0, padding));
+            let png = dib_to_png(&dib, ImageLimits::default()).expect("converts");
+            assert_eq!(decoded(&png), MASK_COLOURED_RGBA, "padding {padding}");
+        }
+    }
+
+    #[test]
+    fn a_byte_outside_both_candidate_images_never_shifts_the_pixels() {
+        let mut dib = bitfields_v5(4, &MASK_COLOURED, false);
+        dib.extend(std::iter::repeat_n(0, 16));
+        let before = decoded(&dib_to_png(&dib, ImageLimits::default()).expect("converts"));
+        *dib.last_mut().expect("padded") = 1;
+        let after = decoded(&dib_to_png(&dib, ImageLimits::default()).expect("converts"));
+        assert_eq!(before, MASK_COLOURED_RGBA);
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn a_declared_embedded_profile_is_not_taken_for_pixels() {
+        let mut dib = bitfields_v5(4, &MASK_COLOURED, false);
+        write_u32(&mut dib, 56, PROFILE_EMBEDDED);
+        let profile_at = u32::try_from(dib.len()).expect("small");
+        write_u32(&mut dib, 112, profile_at);
+        write_u32(&mut dib, 116, 16);
+        dib.extend_from_slice(&[0x11; 16]);
+        let png = dib_to_png(&dib, ImageLimits::default()).expect("converts");
+        assert_eq!(decoded(&png), MASK_COLOURED_RGBA);
+    }
+
+    #[test]
+    fn a_captured_windows_synthesised_dibv5_decodes_every_pixel() {
+        let dib = include_bytes!("testdata/windows-synthesised-dibv5-64x48.bin");
+        assert_eq!(dib.len(), 124 + 12 + 64 * 48 * 4);
+        let mut expected = Vec::new();
+        for row in dib[136..].chunks_exact(64 * 4).rev() {
+            for pixel in row.chunks_exact(4) {
+                expected.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
+            }
+        }
+        let png = dib_to_png(dib, ImageLimits::default()).expect("converts");
+        assert_eq!(decoded(&png), expected);
+        for padding in [4_usize, 16] {
+            let mut padded = dib.to_vec();
+            padded.extend(std::iter::repeat_n(0, padding));
+            let png = dib_to_png(&padded, ImageLimits::default()).expect("converts");
+            assert_eq!(decoded(&png), expected, "padding {padding}");
+        }
     }
 
     #[test]

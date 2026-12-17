@@ -680,6 +680,16 @@ common configuration key `privacy.desk`):
   the session; on an agent crash the restored monitors show it unlocked
   until the broker's lock.
 
+*Amended 2026-12-14 (ED-0010): proof before exposure.* The Windows broker
+applies `privacy.desk` before changing the console. Neither detaching monitors
+after an unlock nor proving the keyboard hook establishes protection through
+sign-in and against all local input. With `required`, the current route must
+therefore refuse fresh sign-ins before the transition. With best effort the
+agent still attempts each protection, but a later dark screen does not erase
+the earlier gap. An unproved component is reported in the same way as a failed
+one. The following recovery rules apply to current observations, not to an
+interval that has already passed.
+
 *Amended 2026-11-24 (0.21.3): desk privacy is the Deck
 user's choice, kept as far as the host can, and fail-closed only where the
 administrator requires it.* A Windows Pier on a GeForce that needs DisplayPort
@@ -2149,6 +2159,25 @@ back, not on what the Pier believes it set:
      leaves (§8, `LayoutDeparture::LeaveDecks`); its layout before the Deck
      is recorded, not restored. That is the one place a host with another
      product behaves differently from one without.
+   - **Linux (joined GNOME Wayland console)** changes none of the user's
+     displays, so there is nothing to restore, only evidence to give. The
+     launcher reads the compositor's own account of them
+     (`org.gnome.Mutter.DisplayConfig.GetCurrentState`, read-only, asked as
+     the account through its bus) before it touches the session, and again
+     after the Deck has left and the session is handed back, into the same
+     shared `DisplayTruth` and `restore_differences`
+     (`arcen_outputs::display_truth`, `console_wayland::read_displays`). Each
+     reading is trusted only while logind still describes the session that
+     was joined and one process, the compositor that was proved, owns
+     Mutter's names before and after the question; otherwise it is a named
+     failure and proves nothing. A difference is logged as
+     `display_restore_incomplete` (a monitor plugged in, or the user's own
+     settings: Arcen changed none); a session logind ended meanwhile (its
+     user signed out, or the host is shutting down) is its own outcome, not
+     a failed restore. Logical scale and flipped transforms are compared;
+     Mutter reports no EDID, link depth or HDR switch in this reading,
+     so none of those is compared. `arcen-pier diagnose
+     displays` reads the same way when a Wayland desktop is in front.
    - **macOS** changes no physical display's mode. It reads CoreGraphics
      before a virtual display exists and after it is gone, puts a physical
      display's place (and so the main display) back when macOS did not, and

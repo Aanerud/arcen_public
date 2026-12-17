@@ -20,7 +20,13 @@
 //! A departure on shutdown waits for nothing that would outlast that: a
 //! display journal left behind is replayed when the Pier next starts, and
 //! the session is already ending.
+//!
+//! A Pier whose process gets only a stop request, which it cannot tell from
+//! a shutdown or a sign-out, records its streaming attachments' ends once
+//! through [`StreamingAttachments`], and claims no operating-system cause.
 
+use std::collections::BTreeMap;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 const SHUTDOWN_GRANT_SECS: u64 = 10;
@@ -187,9 +193,366 @@ impl SessionTally {
     }
 }
 
+/// How long the records of a stop may be made durable for, `now`, given
+/// that the Pier was asked to stop at `stopping_since`: what is left of the
+/// shutdown budget's record reserve. A stop that cannot be told from a
+/// shutdown observes the shutdown budget, the tighter of the two.
+#[must_use]
+pub fn stop_record_bound(stopping_since: Instant, now: Instant) -> Duration {
+    DrainDeadline::new(stopping_since, StopCause::HostShutdown, STOP_RECORD_RESERVE)
+        .bound(now, STOP_RECORD_RESERVE)
+}
+
+struct StreamingState<R> {
+    next: u64,
+    stopping: bool,
+    entries: BTreeMap<u64, R>,
+}
+
+/// The attachments a Pier's process is streaming, each with what its end
+/// record needs, so that a stop and the stream's own ending write one
+/// record between them.
+///
+/// Whoever removes an entry writes its record, and removal is decided under
+/// one lock that is held for nothing else (no write, no flush, no wait):
+///
+/// - the stream ends first: [`StreamingSlot::claim_end`] removes it and the
+///   stream writes the record;
+/// - a stop comes first: [`Self::begin_stop`] removes it, hands it to the
+///   stop to write, and the stream's [`StreamingSlot::claim_end`] answers
+///   `false`;
+/// - a stream that begins after the stop began is never registered
+///   ([`Self::register`] answers `None`), so its end is its own to write.
+///
+/// An attachment is therefore never written twice and never left unwritten
+/// by the choice between the two.
+#[derive(Debug)]
+pub struct StreamingAttachments<R> {
+    state: Mutex<StreamingState<R>>,
+}
+
+impl<R> std::fmt::Debug for StreamingState<R> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("StreamingState")
+            .field("stopping", &self.stopping)
+            .field("streaming", &self.entries.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<R> Default for StreamingAttachments<R> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<R> StreamingAttachments<R> {
+    /// No attachment is streaming and no stop has begun.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            state: Mutex::new(StreamingState {
+                next: 0,
+                stopping: false,
+                entries: BTreeMap::new(),
+            }),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, StreamingState<R>> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// An attachment began streaming, with what its end record needs.
+    /// `None` once a stop has begun: nothing is registered then, and the
+    /// attachment writes its own end.
+    pub fn register(&self, record: R) -> Option<StreamingSlot<'_, R>> {
+        self.register_with(record, || {})
+    }
+
+    /// [`Self::register`], writing the attachment's start record in the same
+    /// step: `queue_start` runs only when the attachment is registered, and
+    /// before a stop can take it, so a stop's end record always follows the
+    /// start. It runs under the registry's lock and so must only queue the
+    /// record (never wait, flush or do I/O).
+    pub fn register_with(
+        &self,
+        record: R,
+        queue_start: impl FnOnce(),
+    ) -> Option<StreamingSlot<'_, R>> {
+        let mut state = self.state();
+        if state.stopping {
+            return None;
+        }
+        state.next += 1;
+        let id = state.next;
+        state.entries.insert(id, record);
+        queue_start();
+        Some(StreamingSlot { owner: self, id })
+    }
+
+    /// A stop begins: nothing is registered from now on, and every
+    /// streaming attachment is handed over to be written by the stop. Later
+    /// calls hand over nothing.
+    #[must_use]
+    pub fn begin_stop(&self) -> Vec<R> {
+        let mut state = self.state();
+        state.stopping = true;
+        std::mem::take(&mut state.entries).into_values().collect()
+    }
+
+    /// Whether a stop has begun.
+    #[must_use]
+    pub fn is_stopping(&self) -> bool {
+        self.state().stopping
+    }
+
+    fn take(&self, id: u64) -> Option<R> {
+        self.state().entries.remove(&id)
+    }
+}
+
+/// A streaming attachment's place in [`StreamingAttachments`]; dropping it
+/// leaves without a record (an attachment that went away unstreamed).
+#[derive(Debug)]
+pub struct StreamingSlot<'a, R> {
+    owner: &'a StreamingAttachments<R>,
+    id: u64,
+}
+
+impl<R> StreamingSlot<'_, R> {
+    /// The stream ended: `true` when its end record is still unwritten and
+    /// so the stream's to write, `false` when a stop took it and writes it.
+    #[must_use]
+    pub fn claim_end(self) -> bool {
+        self.owner.take(self.id).is_some()
+    }
+
+    /// [`Self::claim_end`], queuing the stream's end record in the same step:
+    /// `queue_end` runs only when the claim succeeds, and before a stop can
+    /// begin, so the record is queued before the stop's flush. It runs under
+    /// the registry's lock and so must only queue the record (never wait,
+    /// flush or do I/O).
+    pub fn claim_end_with(self, queue_end: impl FnOnce()) -> bool {
+        let mut state = self.owner.state();
+        let claimed = state.entries.remove(&self.id).is_some();
+        if claimed {
+            queue_end();
+        }
+        claimed
+    }
+}
+
+impl<R> Drop for StreamingSlot<'_, R> {
+    fn drop(&mut self) {
+        self.owner.take(self.id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_takes_each_streaming_attachment_once_and_the_stream_then_writes_nothing() {
+        let attachments = StreamingAttachments::new();
+        let first = attachments.register("first").expect("not stopping");
+        let second = attachments.register("second").expect("not stopping");
+        assert_eq!(attachments.begin_stop(), ["first", "second"]);
+        assert!(attachments.begin_stop().is_empty());
+        assert!(!first.claim_end());
+        assert!(!second.claim_end());
+    }
+
+    #[test]
+    fn a_stream_that_ended_first_writes_its_own_record_and_the_stop_none() {
+        let attachments = StreamingAttachments::new();
+        let streaming = attachments.register(1_u8).expect("not stopping");
+        assert!(streaming.claim_end());
+        assert!(attachments.begin_stop().is_empty());
+    }
+
+    #[test]
+    fn nothing_is_registered_once_a_stop_began() {
+        let attachments = StreamingAttachments::new();
+        assert!(!attachments.is_stopping());
+        assert!(attachments.begin_stop().is_empty());
+        assert!(attachments.is_stopping());
+        // A stream that begins now is unregistered: its end is its own.
+        assert!(attachments.register(1_u8).is_none());
+        assert!(attachments.begin_stop().is_empty());
+    }
+
+    #[test]
+    fn an_attachment_that_leaves_unstreamed_is_forgotten() {
+        let attachments = StreamingAttachments::new();
+        drop(attachments.register(1_u8).expect("not stopping"));
+        assert!(attachments.begin_stop().is_empty());
+    }
+
+    #[test]
+    fn a_registered_attachment_is_taken_by_exactly_one_of_the_stop_and_its_stream() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+        for _ in 0..200 {
+            let attachments = Arc::new(StreamingAttachments::<u32>::new());
+            let streams = 8_u32;
+            let barrier = Arc::new(Barrier::new(streams as usize + 1));
+            let written_by_streams = Arc::new(AtomicUsize::new(0));
+            let unregistered = Arc::new(AtomicUsize::new(0));
+            let workers: Vec<_> = (0..streams)
+                .map(|id| {
+                    let attachments = Arc::clone(&attachments);
+                    let barrier = Arc::clone(&barrier);
+                    let written = Arc::clone(&written_by_streams);
+                    let unregistered = Arc::clone(&unregistered);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        // Begins streaming, then ends, while the stop runs:
+                        // `false` when the stop took it and writes it. A
+                        // stream that began after the stop writes its own.
+                        let streamed_end_is_ours = attachments.register(id).map_or_else(
+                            || {
+                                unregistered.fetch_add(1, Ordering::SeqCst);
+                                true
+                            },
+                            StreamingSlot::claim_end,
+                        );
+                        if streamed_end_is_ours {
+                            written.fetch_add(1, Ordering::SeqCst);
+                        }
+                    })
+                })
+                .collect();
+            barrier.wait();
+            let taken_by_stop = attachments.begin_stop();
+            for worker in workers {
+                worker.join().expect("a stream ends");
+            }
+            let mut seen = taken_by_stop.clone();
+            seen.sort_unstable();
+            seen.dedup();
+            assert_eq!(seen.len(), taken_by_stop.len(), "a record taken twice");
+            // Every attachment is written by its stream or by the stop,
+            // never both and never neither.
+            assert_eq!(
+                written_by_streams.load(Ordering::SeqCst) + taken_by_stop.len(),
+                streams as usize
+            );
+            assert!(unregistered.load(Ordering::SeqCst) <= streams as usize);
+        }
+    }
+
+    #[test]
+    fn a_stream_never_starts_after_the_stop_began() {
+        let attachments = StreamingAttachments::new();
+        let queued = Mutex::new(Vec::new());
+        let slot = attachments.register_with(1_u8, || queued.lock().expect("lock").push("start"));
+        assert!(slot.is_some());
+        assert_eq!(attachments.begin_stop(), [1]);
+        // A start after the stop is refused and writes nothing.
+        let late = attachments.register_with(2_u8, || queued.lock().expect("lock").push("late"));
+        assert!(late.is_none());
+        assert_eq!(*queued.lock().expect("lock"), ["start"]);
+    }
+
+    #[test]
+    fn an_end_is_queued_by_the_claim_only_and_a_taken_one_queues_nothing() {
+        let attachments = StreamingAttachments::new();
+        let queued = Mutex::new(Vec::new());
+        let ended = attachments.register(1_u8).expect("not stopping");
+        assert!(ended.claim_end_with(|| queued.lock().expect("lock").push("end")));
+        assert_eq!(*queued.lock().expect("lock"), ["end"]);
+        let taken = attachments.register(2_u8).expect("not stopping");
+        assert_eq!(attachments.begin_stop(), [2]);
+        assert!(!taken.claim_end_with(|| queued.lock().expect("lock").push("duplicate")));
+        assert_eq!(*queued.lock().expect("lock"), ["end"]);
+    }
+
+    #[test]
+    fn every_started_attachment_queues_one_end_after_its_start_before_the_stop_flushes() {
+        use std::sync::{Arc, Barrier};
+        for _ in 0..200 {
+            let attachments = Arc::new(StreamingAttachments::<u32>::new());
+            let log = Arc::new(Mutex::new(Vec::<String>::new()));
+            let streams = 6_u32;
+            let barrier = Arc::new(Barrier::new(streams as usize + 1));
+            let workers: Vec<_> = (0..streams)
+                .map(|id| {
+                    let attachments = Arc::clone(&attachments);
+                    let log = Arc::clone(&log);
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        let queue =
+                            |what: &str| log.lock().expect("lock").push(format!("{what}{id}"));
+                        // A stream registers (and starts) and then ends, as a
+                        // stream does; one refused by the stop never starts.
+                        if let Some(slot) = attachments.register_with(id, || queue("start")) {
+                            slot.claim_end_with(|| queue("end"));
+                        }
+                    })
+                })
+                .collect();
+            barrier.wait();
+            // The stop: take, queue the taken ends, then flush (a marker).
+            for id in attachments.begin_stop() {
+                log.lock().expect("lock").push(format!("end{id}"));
+            }
+            log.lock().expect("lock").push("flush".to_owned());
+            for worker in workers {
+                worker.join().expect("a stream ends");
+            }
+            let log = log.lock().expect("lock").clone();
+            let flush = log
+                .iter()
+                .position(|entry| entry == "flush")
+                .expect("flushed");
+            for id in 0..streams {
+                let position = |what: String| log.iter().position(|entry| *entry == what);
+                let starts = log
+                    .iter()
+                    .filter(|entry| **entry == format!("start{id}"))
+                    .count();
+                let ends = log
+                    .iter()
+                    .filter(|entry| **entry == format!("end{id}"))
+                    .count();
+                assert_eq!(
+                    starts, ends,
+                    "a start has exactly one end, a refused stream neither: {log:?}"
+                );
+                assert!(ends <= 1, "{log:?}");
+                if ends == 1 {
+                    let start = position(format!("start{id}")).expect("started");
+                    let end = position(format!("end{id}")).expect("ended");
+                    assert!(start < end, "an end before its start: {log:?}");
+                    // Queued by the stream under the registry's step, or by
+                    // the stop after it took the record: either way before
+                    // the stop's flush.
+                    assert!(end < flush, "an end after the flush: {log:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_stop_record_is_made_durable_for_what_the_reserve_has_left() {
+        let start = Instant::now();
+        assert_eq!(stop_record_bound(start, start), STOP_RECORD_RESERVE);
+        let half_second = Duration::from_millis(500);
+        assert_eq!(
+            stop_record_bound(start, start + half_second),
+            STOP_RECORD_RESERVE.saturating_sub(half_second)
+        );
+        assert_eq!(
+            stop_record_bound(start, start + Duration::from_secs(60)),
+            Duration::ZERO
+        );
+    }
 
     #[test]
     fn the_departure_and_the_stop_record_fit_the_grant() {
@@ -264,5 +627,44 @@ mod tests {
             })
         );
         assert_eq!(tally.end(), None);
+    }
+
+    #[test]
+    fn a_late_host_stop_after_a_network_loss_keeps_one_end_and_a_bounded_record() {
+        let started = Instant::now();
+        let mut tally = SessionTally::default();
+        tally.observe_attachment(7, 1);
+        tally.close_attachment(7, 1);
+        let streaming = StreamingAttachments::new();
+        let returned = streaming.register("returning Deck").expect("still serving");
+        tally.observe_attachment(3, 2);
+
+        let deadline =
+            DrainDeadline::new(started, StopCause::HostShutdown, Duration::from_secs(30));
+        let late = started + Duration::from_secs(7);
+        assert_eq!(
+            deadline.bound(late, Duration::from_secs(5)),
+            Duration::from_secs(1)
+        );
+        assert_eq!(streaming.begin_stop(), ["returning Deck"]);
+        assert!(!returned.claim_end(), "the stop owns the end record now");
+        assert_eq!(
+            tally.end(),
+            Some(SessionTotals {
+                frames_sent: 10,
+                frames_dropped: 3
+            })
+        );
+        assert_eq!(
+            tally.end(),
+            None,
+            "a late transport end cannot record twice"
+        );
+        assert!(streaming.begin_stop().is_empty());
+        assert_eq!(
+            deadline.bound(started + Duration::from_secs(9), Duration::from_secs(5)),
+            Duration::ZERO
+        );
+        assert_eq!(stop_record_bound(started, late), Duration::ZERO);
     }
 }

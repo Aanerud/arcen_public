@@ -421,6 +421,22 @@ pub struct HostConfig {
 }
 
 impl HostConfig {
+    /// The desk privacy this configuration enforces. Pinned deskside is the
+    /// administrator's requirement that the desk is private for every
+    /// session, so it is `required` whatever `privacy.desk` says (`"off"` is
+    /// refused at load) and whatever the Deck asks; the broker, the agent and
+    /// a resume all plan from this one policy.
+    pub(crate) fn effective_desk_privacy(
+        &self,
+    ) -> arcen_session::console_session::desk_privacy::DeskPrivacyPolicy {
+        use arcen_session::console_session::desk_privacy::{DeskPrivacyPolicy, DeskPrivacySetting};
+        if self.deskside.enabled {
+            DeskPrivacyPolicy::resolve(Some(DeskPrivacySetting::Required))
+        } else {
+            self.desk_privacy
+        }
+    }
+
     pub(crate) fn qp_map_policy_for_served(
         &self,
         served: &arcen_protocol::messages::ServedStreamPipeline,
@@ -3630,10 +3646,11 @@ where
     for warning in &args.config.usb_passthrough.warnings {
         tracing::warn!(target: crate::logging::SESSION, "{warning}");
     }
-    if args.config.desk_privacy.enabled() {
-        tracing::info!(target: crate::logging::SESSION, "{}", args.config.desk_privacy.startup_line());
+    let desk_privacy = args.config.effective_desk_privacy();
+    if desk_privacy.enabled() {
+        tracing::info!(target: crate::logging::SESSION, "{}", desk_privacy.startup_line());
     } else {
-        tracing::error!(target: crate::logging::SESSION, "{}", args.config.desk_privacy.startup_line());
+        tracing::error!(target: crate::logging::SESSION, "{}", desk_privacy.startup_line());
     }
     diagnostics::spawn_startup_debug_diagnostics(quic_bind);
     topology_debug.request("startup");

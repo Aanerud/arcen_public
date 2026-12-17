@@ -268,3 +268,28 @@ between streams of the same Pier:
 | Linux | When the access unit is read from the capture-encode helper (`arcen-capenc`), one helper per monitor |
 | Windows | When the access unit is read from the capture-encode helper, one helper per monitor |
 | macOS | When VideoToolbox returns the access unit, before it is framed and sent |
+
+## One picture rectangle and the depth verdict
+
+Where the picture lands and what reaches the glass are decided once, in
+shared code, and both Decks present and test against the same answers.
+
+- **Picture.** `arcen_deck_core::present::fit::PictureRect` snaps both edges
+  of the picture to physical pixels (`pixel_fit` for a Win32 client area,
+  `aspect_fit` for the macOS layer). The Windows Deck's `VideoFit` is that
+  rectangle: the DirectComposition X and Y scales come from it separately
+  (width and height over the source's), and the cursor, the overlay, the
+  pointer and the input's rectangle use the same one, with `source_point` as
+  the inverse. Rounding only the offset leaves the far edge on a fractional
+  pixel (1920×1080 in 1000×1000 reached 781.5, not 781). Independent flip
+  needs the picture exactly 1:1 at the origin.
+- **Depth.** `arcen_deck_core::present::depth::effective_output_depth` turns
+  the presenter, the output's bits per colour and the path to the glass into
+  a verdict: eight-bit contract, proven ten-bit, reduced to eight bits, or
+  unproven. A fact the platform does not report is never read as proof:
+  the Mac proves its presenter only, so a working ten-bit layer is
+  *unverified*; the Windows Deck adds the output's bits per colour,
+  advanced colour and DWM's composition path. The wording is the shared
+  `screens::statistics::output_depth_row`, shown in Stream Statistics; a
+  known reduction also keeps a note in the Windows status line (never over
+  the video).

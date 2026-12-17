@@ -20,7 +20,7 @@
 use arcen_input::keyboard::KeyboardSwitchChord;
 
 use super::about::{AboutAction, render_about};
-use super::keyboard_help::render_keyboard_shortcuts;
+use super::keyboard_help::render_keyboard_shortcuts_with_notices;
 use super::wording::DeckPlatform;
 
 /// One of the Help windows.
@@ -84,13 +84,35 @@ impl HelpWindows {
         platform: DeckPlatform,
         switch: KeyboardSwitchChord,
     ) {
+        self.show_with_input_notices(ctx, version, build, platform, switch, &[]);
+    }
+
+    /// [`Self::show`], with the session host's input notes (shared
+    /// `keyboard_help::input_route_notices`) in Keyboard Shortcuts: empty
+    /// outside a session, and then nothing changes.
+    pub fn show_with_input_notices(
+        &mut self,
+        ctx: &egui::Context,
+        version: &str,
+        build: &str,
+        platform: DeckPlatform,
+        switch: KeyboardSwitchChord,
+        notices: &[String],
+    ) {
         if self.is_open(HelpWindow::About)
             && render_about(ctx, version, build) == AboutAction::Close
         {
             self.open.retain(|open| *open != HelpWindow::About);
         }
         let mut shortcuts = self.is_open(HelpWindow::KeyboardShortcuts);
-        render_keyboard_shortcuts(ctx, platform, true, switch, &mut shortcuts);
+        render_keyboard_shortcuts_with_notices(
+            ctx,
+            platform,
+            true,
+            switch,
+            notices,
+            &mut shortcuts,
+        );
         if !shortcuts {
             self.open
                 .retain(|open| *open != HelpWindow::KeyboardShortcuts);
@@ -197,6 +219,46 @@ mod tests {
         let _ = pass(&ctx, &mut help, vec![click(false)], true);
         assert!(!help.is_open(HelpWindow::About));
         assert!(!help.modal());
+    }
+
+    #[test]
+    fn esc_closes_keyboard_shortcuts_with_host_notes_and_the_notes_do_not_outlive_it() {
+        let ctx = egui::Context::default();
+        let mut help = HelpWindows::default();
+        let notes = vec!["The remote computer accepts committed text.".to_owned()];
+        let shown = |help: &mut HelpWindows, notes: &[String], events| {
+            let input = egui::RawInput {
+                screen_rect: Some(SCREEN),
+                focused: true,
+                events,
+                ..egui::RawInput::default()
+            };
+            let output = ctx.run_ui(input, |ui| {
+                let _ = help.take_dismiss_key(ui.ctx());
+                help.show_with_input_notices(
+                    ui.ctx(),
+                    "0.20.6",
+                    "0.20.6",
+                    DeckPlatform::Pc,
+                    KeyboardSwitchChord::DEFAULT,
+                    notes,
+                );
+            });
+            output.shapes.iter().any(|clipped| {
+                matches!(&clipped.shape, egui::Shape::Text(text)
+                    if text.galley.text().contains("committed text"))
+            })
+        };
+        help.open(HelpWindow::KeyboardShortcuts);
+        let _ = shown(&mut help, &notes, Vec::new());
+        assert!(shown(&mut help, &notes, Vec::new()));
+        assert!(help.modal());
+        let _ = shown(&mut help, &notes, key(egui::Key::Escape));
+        assert!(!help.modal(), "Esc closes it as without notes");
+        // Reopened with the session gone: nothing of the old host shows.
+        help.open(HelpWindow::KeyboardShortcuts);
+        let _ = shown(&mut help, &[], Vec::new());
+        assert!(!shown(&mut help, &[], Vec::new()));
     }
 
     #[test]

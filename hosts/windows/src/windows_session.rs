@@ -178,6 +178,7 @@ fn default_qp_map() -> String {
 
 impl AgentConfig {
     pub fn from_host(config: &HostConfig) -> Self {
+        let desk_privacy = config.effective_desk_privacy();
         let (global_output_index, adapter_name, adapter_output_index) =
             match &config.output_selector {
                 crate::display::OutputSelector::GlobalIndex(index) => (Some(*index), None, None),
@@ -216,8 +217,8 @@ impl AgentConfig {
             qos_targets: config.qos_targets,
             debug_diagnostics: config.debug_diagnostics,
             deskside: config.deskside.clone(),
-            desk_privacy_off: !config.desk_privacy.enabled(),
-            desk_privacy_required: config.desk_privacy.required(),
+            desk_privacy_off: !desk_privacy.enabled(),
+            desk_privacy_required: desk_privacy.required(),
             iddcx: config.iddcx.clone(),
             multi_monitor: config.multi_monitor.clone(),
             usb_passthrough: config.usb_passthrough.policy,
@@ -5487,5 +5488,35 @@ mod tests {
         let mut off = base();
         off.desk_privacy_off = true;
         assert_eq!(mode(off), DeskPrivacyMode::Off);
+    }
+
+    /// Pinned deskside crosses to the agent as the administrator's
+    /// requirement, whatever `privacy.desk` holds.
+    #[test]
+    fn pinned_deskside_reaches_the_agent_as_required_desk_privacy() {
+        use arcen_session::console_session::desk_privacy::{DeskPrivacyPolicy, DeskPrivacySetting};
+        let mut cfg = crate::parse_args_from(
+            [
+                "--no-config",
+                "--tls-cert",
+                "host.crt",
+                "--tls-key",
+                "host.key",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        )
+        .expect("args")
+        .config;
+        cfg.deskside.enabled = true;
+        for setting in [
+            None,
+            Some(DeskPrivacySetting::Off),
+            Some(DeskPrivacySetting::Required),
+        ] {
+            cfg.desk_privacy = DeskPrivacyPolicy::resolve(setting);
+            let agent = AgentConfig::from_host(&cfg);
+            assert!(agent.desk_privacy_required && !agent.desk_privacy_off);
+        }
     }
 }

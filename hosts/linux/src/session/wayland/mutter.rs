@@ -725,6 +725,11 @@ impl MutterSessions {
             .remote_desktop
             .call::<_, _, ()>("Start", &())
             .await?;
+        // Every session set, replacements included, gets its keyboard before
+        // its first key (see `prime_keyboard`).
+        if let Err(error) = sessions.prime_keyboard().await {
+            tracing::warn!(target: target::INPUT, %error, "the session keyboard was not created ahead of the first key; that key may be lost");
+        }
 
         for (connector, path, proxy, mut added, target) in pending {
             let message = tokio::time::timeout(STREAM_TIMEOUT, added.next())
@@ -1656,5 +1661,137 @@ mod absolute_target_tests {
             (2880.0, 1800.0)
         );
         assert_eq!(InputGeometry::default().layout, LayoutMode::Physical);
+    }
+}
+
+#[cfg(test)]
+mod keyboard_priming_tests {
+    use super::{MutterSessions, KEY_RESERVED};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use zbus::zvariant::{ObjectPath, OwnedValue};
+
+    type Calls = Arc<Mutex<Vec<String>>>;
+
+    struct FakeRemoteDesktop(Calls);
+    struct FakeRemoteSession(Calls);
+    struct FakeScreenCast;
+    struct FakeCastSession;
+
+    #[zbus::interface(name = "org.gnome.Mutter.RemoteDesktop")]
+    impl FakeRemoteDesktop {
+        #[zbus(property)]
+        fn supported_device_types(&self) -> u32 {
+            7
+        }
+
+        fn create_session(&self) -> ObjectPath<'static> {
+            self.0.lock().unwrap().push("create".into());
+            ObjectPath::from_static_str_unchecked("/org/gnome/Mutter/RemoteDesktop/Session/u1")
+        }
+    }
+
+    #[zbus::interface(name = "org.gnome.Mutter.RemoteDesktop.Session")]
+    impl FakeRemoteSession {
+        #[zbus(property)]
+        fn session_id(&self) -> String {
+            "fake".into()
+        }
+
+        fn start(&self) {
+            self.0.lock().unwrap().push("start".into());
+        }
+
+        fn notify_keyboard_keycode(&self, keycode: u32, state: bool) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("key {keycode} {state}"));
+        }
+    }
+
+    #[zbus::interface(name = "org.gnome.Mutter.ScreenCast")]
+    impl FakeScreenCast {
+        fn create_session(&self, _properties: HashMap<String, OwnedValue>) -> ObjectPath<'static> {
+            ObjectPath::from_static_str_unchecked("/org/gnome/Mutter/ScreenCast/Session/u1")
+        }
+    }
+
+    #[zbus::interface(name = "org.gnome.Mutter.ScreenCast.Session")]
+    impl FakeCastSession {}
+
+    #[tokio::test]
+    async fn a_started_session_has_its_keyboard_created_before_any_key() {
+        let base = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
+            || std::path::PathBuf::from("target"),
+            std::path::PathBuf::from,
+        );
+        let dir = base.join(format!("mutter-prime-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let address = format!("unix:path={}", dir.join("bus").display());
+        let Ok(mut daemon) = std::process::Command::new("/usr/bin/dbus-daemon")
+            .arg("--session")
+            .arg(format!("--address={address}"))
+            .args(["--nofork", "--nopidfile"])
+            .spawn()
+        else {
+            eprintln!("no dbus-daemon on this host; skipped");
+            return;
+        };
+        for _ in 0..100 {
+            if dir.join("bus").exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let calls = Calls::default();
+        let connection = zbus::connection::Builder::address(address.as_str())
+            .unwrap()
+            .name("org.gnome.Mutter.RemoteDesktop")
+            .unwrap()
+            .name("org.gnome.Mutter.ScreenCast")
+            .unwrap()
+            .serve_at(
+                "/org/gnome/Mutter/RemoteDesktop",
+                FakeRemoteDesktop(calls.clone()),
+            )
+            .unwrap()
+            .serve_at(
+                "/org/gnome/Mutter/RemoteDesktop/Session/u1",
+                FakeRemoteSession(calls.clone()),
+            )
+            .unwrap()
+            .serve_at("/org/gnome/Mutter/ScreenCast", FakeScreenCast)
+            .unwrap()
+            .serve_at("/org/gnome/Mutter/ScreenCast/Session/u1", FakeCastSession)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+
+        // A replacement set is started while the previous one still runs.
+        for _ in 0..2 {
+            let sessions = MutterSessions::start_virtual(&connection, 0, 1)
+                .await
+                .unwrap();
+            drop(sessions);
+        }
+
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        let prime = format!("key {KEY_RESERVED} true");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                "create",
+                "start",
+                prime.as_str(),
+                "create",
+                "start",
+                prime.as_str()
+            ]
+        );
     }
 }

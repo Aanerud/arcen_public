@@ -30,6 +30,9 @@ pub const LEGACY_LABELS: [&str; 3] = [
     "com.arcen.pier",
     "pier.arcen.tech.timezone-helper",
 ];
+/// The notification that starts a session's agent on demand: the agent's
+/// `LaunchEvents` match it, and the service posts it ([`wake_agents`]).
+pub const AGENT_WAKE_NOTIFICATION: &str = "pier.arcen.tech.agent.wake";
 /// The installed network service executable.
 pub const PIER_PROGRAM: &str = "/Applications/Arcen Pier.app/Contents/MacOS/arcen-pier-macos";
 /// The installed desktop agent executable. A background helper, so it is not
@@ -182,6 +185,21 @@ pub fn agent_plist(program: &Path) -> String {
     <true/>
     <key>ThrottleInterval</key>
     <integer>10</integer>
+    <!-- launchd holds a new session's RunAtLoad and KeepAlive agents while
+         its domain is in on-demand-only mode, about a minute after login
+         (#965); an event still starts one, so the service posts this the
+         moment a Deck waits for the session's agent. -->
+    <key>LaunchEvents</key>
+    <dict>
+        <key>com.apple.notifyd.matching</key>
+        <dict>
+            <key>{AGENT_WAKE_NOTIFICATION}</key>
+            <dict>
+                <key>Notification</key>
+                <string>{AGENT_WAKE_NOTIFICATION}</string>
+            </dict>
+        </dict>
+    </dict>
     <!-- Latency matters here: this process captures and encodes. -->
     <key>ProcessType</key>
     <string>Interactive</string>
@@ -244,6 +262,19 @@ pub fn redirect_stderr_to_user_log() {
     }
 }
 
+/// Asks launchd to start every session's agent that is not running, now
+/// (`AGENT_WAKE_NOTIFICATION`). A running agent is not disturbed.
+pub fn wake_agents() {
+    let Ok(name) = std::ffi::CString::new(AGENT_WAKE_NOTIFICATION) else {
+        return;
+    };
+    // SAFETY: `name` is a valid NUL-terminated string for the call, which
+    // copies it.
+    unsafe {
+        libc_notify_post(name.as_ptr());
+    }
+}
+
 /// Returns whether this process can install a system service.
 #[must_use]
 pub fn is_root() -> bool {
@@ -259,6 +290,8 @@ unsafe extern "C" {
     fn libc_getuid() -> u32;
     #[link_name = "dup2"]
     fn libc_dup2(from: i32, to: i32) -> i32;
+    #[link_name = "notify_post"]
+    fn libc_notify_post(name: *const std::ffi::c_char) -> u32;
 }
 
 /// Installs and starts the daemon.
@@ -505,6 +538,10 @@ mod tests {
             "one path for every user's agent is owned by whoever wrote it first"
         );
         assert!(!plist.contains("<key>UserName</key>"));
+        // #965: the service can start it while launchd holds RunAtLoad.
+        assert!(plist.contains(&format!(
+            "<key>Notification</key>\n                <string>{AGENT_WAKE_NOTIFICATION}</string>"
+        )));
     }
 
     #[test]

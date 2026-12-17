@@ -29,6 +29,10 @@ use arcen_deck_core::connect_plan::{
 use arcen_deck_core::connection_draft::ConnectionDraft;
 use arcen_deck_core::display::{SessionFullscreen, SessionFullscreenStep};
 use arcen_deck_core::display_fit::DisplayFitTracker;
+use arcen_deck_core::input::PasteDelivery;
+use arcen_deck_core::paste_keys::{
+    Confirmation, PasteContext, PasteKeys, PasteRequest, StopReason,
+};
 use arcen_deck_core::reconnect::{
     ConnectionIdentity, MonotonicClock, ReconnectController, SystemClock, SystemJitter,
     fresh_holder_nonce,
@@ -55,9 +59,12 @@ use arcen_deck_core::screens::connecting::{
     ConnectingAction, DisplaysUnsupportedAction, TopologyConflictAction, render_connecting,
     render_displays_unsupported, render_topology_conflict,
 };
+use arcen_deck_core::screens::connection_test::ConnectionTest;
 use arcen_deck_core::screens::devices_menu::DeviceReads;
 use arcen_deck_core::screens::help_windows::{HelpWindow, HelpWindows};
-use arcen_deck_core::screens::home::{HomeEffect, HomeViewState, apply_home_action, render_home};
+use arcen_deck_core::screens::home::{
+    HomeAction, HomeEffect, HomeViewState, apply_home_action, render_home,
+};
 use arcen_deck_core::screens::keyboard_help::{
     KeyboardToast, keyboard_status_line, keyboard_switch_toast, render_keyboard_toast,
 };
@@ -221,9 +228,19 @@ pub(super) struct Launcher {
     /// Pins the user trusted for this run of the Deck (never saved).
     accepted_pins: TrustedPinStore,
     remembered_pins: TrustedPinStore,
+    /// The Home screen's connection test, running or finished
+    /// (shared `screens::connection_test`).
+    connection_test: Option<ConnectionTest>,
+    /// The session's Paste as Keystrokes (shared `paste_keys`): an explicit
+    /// action, never automatic.
+    paste_keys: PasteKeys,
+    /// The Colour check panel (shared checklist, shared panel).
+    colour_check: super::colour_check::ColourCheck,
     /// What Export or Import last did, under Home's list until dismissed.
     home_notice: Option<arcen_deck_core::screens::home::HomeNotice>,
     show_stream_stats: bool,
+    /// Lossless-tile debug view (Session ▸ Lossless Tile View).
+    show_lossless_tiles: bool,
     /// Stream Statistics' text, rebuilt at the Mac's rate: text that
     /// changed every pass presented the overlay with every video frame.
     stream_stats_text: PacedValue<Vec<String>>,
@@ -320,6 +337,9 @@ pub(super) struct Launcher {
     /// The display the window is on (`\\.\DISPLAYn`'s `n`), as the shell
     /// last noted it.
     window_display: Option<u32>,
+    /// What Windows states about that display's depth, for the verdict on
+    /// what reaches the glass.
+    window_output: super::output_depth::OutputWatch,
     /// The window moved to another display since the follower last looked
     /// (`drive_display_follow`).
     window_display_moved: bool,
@@ -380,6 +400,7 @@ impl Launcher {
             status = notice;
         }
         let monitors = super::displays::settings_monitors();
+        let paste_settings = settings.paste;
         let remembered_pins = repository
             .trusted_pins_file()
             .map(|path| arcen_deck_core::trusted_pins::load(&path))
@@ -420,8 +441,21 @@ impl Launcher {
             deferred_auth: None,
             accepted_pins: TrustedPinStore::default(),
             remembered_pins,
+            connection_test: None,
+            colour_check: super::colour_check::ColourCheck::default(),
+            paste_keys: {
+                let mut paste = PasteKeys::default();
+                paste.set_clipboard_owner(DeckPlatform::Pc.this_machines());
+                paste.configure(paste_settings);
+                paste
+            },
             home_notice: None,
-            show_stream_stats: false,
+            // Lab runs (developer builds only) open with the views on, so a
+            // proof needs no input on the PC running it: the Mac's switches.
+            show_stream_stats: cfg!(feature = "dev-tools")
+                && std::env::var_os("ARCEN_SHOW_STREAM_STATS").is_some_and(|value| value == "1"),
+            show_lossless_tiles: cfg!(feature = "dev-tools")
+                && std::env::var_os("ARCEN_SHOW_LOSSLESS_TILES").is_some_and(|value| value == "1"),
             stream_stats_text: PacedValue::new(STATS_PANEL_REFRESH),
             show_negotiated_truth: false,
             show_tablet_monitor: false,
@@ -465,6 +499,7 @@ impl Launcher {
             requested_topology: None,
             display_fit: DisplayFitTracker::new(),
             window_display: None,
+            window_output: super::output_depth::OutputWatch::default(),
             window_display_moved: false,
             display_follow_polled: None,
             session_fullscreen: SessionFullscreen::default(),
@@ -492,7 +527,7 @@ impl Launcher {
         quit_after: Option<std::time::Duration>,
         ctx: &egui::Context,
     ) {
-        self.show_stream_stats = stream_stats;
+        self.show_stream_stats |= stream_stats;
         self.quit_after = quit_after;
         self.unattended_started = quit_after.map(|_| std::time::Instant::now());
         let mut draft = draft;
@@ -680,7 +715,8 @@ impl Launcher {
         {
             self.stats_reported_at = Some(now);
             let elapsed = now.duration_since(since).as_secs();
-            for line in connection.stream_stats_lines(self.displays_origin.session_note()) {
+            let output = self.window_output.current(self.window_display, now);
+            for line in connection.stream_stats_lines(self.displays_origin.session_note(), output) {
                 eprintln!("[stats +{elapsed}s] {line}");
             }
         }
@@ -708,6 +744,9 @@ impl Launcher {
             MenuCommand::About => self.help.open(HelpWindow::About),
             MenuCommand::Disconnect => self.disconnect("Disconnected"),
             MenuCommand::ToggleStreamStats => self.show_stream_stats = !self.show_stream_stats,
+            MenuCommand::ToggleLosslessTiles => {
+                self.show_lossless_tiles = !self.show_lossless_tiles;
+            }
             MenuCommand::ReleaseModifiers => self.window_input(WindowInput::release_modifiers),
             MenuCommand::KeyboardPhysical => self.choose_keyboard_mode(KeyboardMode::Physical),
             MenuCommand::KeyboardCharacters => self.choose_keyboard_mode(KeyboardMode::Characters),
@@ -730,6 +769,12 @@ impl Launcher {
             MenuCommand::ToggleNegotiatedTruth => {
                 self.show_negotiated_truth = !self.show_negotiated_truth;
             }
+            MenuCommand::ToggleColourCheck => {
+                self.colour_check.open = !self.colour_check.open;
+                self.colour_check.notice = None;
+            }
+            MenuCommand::PasteAsKeystrokes => self.request_paste_as_keystrokes(),
+            MenuCommand::StopTyping => self.stop_paste_by_user(),
             // Applied on the next pass, which has the window's context.
             MenuCommand::SetDevice { id, on } => self.device_choices.push((id, on)),
             // The rest follow with input and the shared controller.
@@ -745,9 +790,11 @@ impl Launcher {
         let _ = self.help.take_dismiss_key(ui.ctx());
         self.bar_regions = OverlayPointerRegions::default();
         self.drive_connection(ui.ctx());
+        self.drive_paste_keys(ui.ctx());
         self.drive_devices(ui.ctx());
         self.answer_account_switch(ui.ctx());
         let mut show_connection_bar = false;
+        let mut dismiss_modal = false;
         let configured = self.connection_tablet_mode();
         if let Some(connection) = self.connection.as_mut() {
             connection.sync_pen_mode(configured);
@@ -776,9 +823,7 @@ impl Launcher {
                     LocalInput::Preedit(text) => self.preedit = text,
                     // Esc or Enter in any session window, which the input
                     // keeps from the host until it is let go.
-                    LocalInput::DismissModal => {
-                        let _ = self.help.close_front();
-                    }
+                    LocalInput::DismissModal => dismiss_modal = true,
                 }
             }
             self.clipboard
@@ -787,6 +832,9 @@ impl Launcher {
         }
         if show_connection_bar {
             self.keyboard_owner_changed();
+        }
+        if dismiss_modal {
+            self.dismiss_front_modal();
         }
         self.watch_keyboard_switch(&ui.ctx().clone());
         self.drive_quit_hold(&ui.ctx().clone());
@@ -868,15 +916,162 @@ impl Launcher {
                     }
                 }
             });
-        self.help.show(
+        // The session host's input routes, in Keyboard Shortcuts (none
+        // outside a session).
+        let input_notices = self
+            .connection
+            .as_ref()
+            .map_or(&[][..], Connection::input_notices);
+        self.help.show_with_input_notices(
             ui.ctx(),
             crate::VERSION,
             crate::VERSION,
             DeckPlatform::Pc,
             self.settings.keyboard_switch,
+            input_notices,
         );
+        if self.colour_check.open {
+            self.show_colour_check(ui.ctx());
+        }
         self.leave_recovery();
         self.publish_local_ui();
+    }
+
+    /// The Colour check's panel and its actions. Every fix changes this Deck
+    /// (a preset, then a reconnect) or opens a page; none touches a host
+    /// setting, and this Deck offers no measurement (see
+    /// [`super::colour_check`]).
+    fn show_colour_check(&mut self, ctx: &egui::Context) {
+        use arcen_deck_core::screens::colour_check::{
+            ColourCheckAction, ColourCheckView, for_platform, now_stamps, render_colour_check,
+            report_text, save_report,
+        };
+        let now = std::time::Instant::now();
+        let output = self.window_output.current(self.window_display, now);
+        let hdr_display = self.services.any_display_is_hdr();
+        let (input, facts) = super::colour_check::gather(
+            self.connection.as_ref(),
+            &self.surface.tree,
+            &output,
+            hdr_display,
+            self.colour_check.last_close.as_deref(),
+        );
+        let report = for_platform(DeckPlatform::Pc, &input);
+        let rows = facts.rows();
+        let mut pattern = self.colour_check.pattern;
+        let action = render_colour_check(
+            ctx,
+            &mut ColourCheckView {
+                open: true,
+                pattern: &mut pattern,
+                notice: self.colour_check.notice.as_deref(),
+                platform: DeckPlatform::Pc,
+                deck_rows: &rows,
+            },
+            &report,
+        );
+        self.colour_check.pattern = pattern;
+        let header = || arcen_media::colour_check::ReportHeader {
+            deck: arcen_deck_core::runtime::diagnose::deck_label(&*self.services),
+            generated_utc: now_stamps().0,
+        };
+        match action {
+            None => {}
+            Some(ColourCheckAction::Close) => self.colour_check.open = false,
+            Some(ColourCheckAction::Copy) => {
+                ctx.copy_text(report_text(&report, &header(), &rows));
+                self.colour_check.notice = Some("Report copied to the clipboard.".to_owned());
+            }
+            Some(ColourCheckAction::Save) => {
+                let (generated, compact) = now_stamps();
+                let text = report_text(
+                    &report,
+                    &arcen_media::colour_check::ReportHeader {
+                        generated_utc: generated,
+                        ..header()
+                    },
+                    &rows,
+                );
+                self.colour_check.notice =
+                    Some(match crate::platform::folders::colour_checks_dir() {
+                        Some(dir) => match save_report(&dir, &text, &compact) {
+                            Ok(path) => format!("Saved {}", path.display()),
+                            Err(error) => format!("Could not save the report: {error}"),
+                        },
+                        None => "Could not save the report: Windows names no Documents folder."
+                            .to_owned(),
+                    });
+            }
+            Some(ColourCheckAction::Apply(fix)) => self.apply_colour_fix(fix, ctx),
+        }
+    }
+
+    /// Applies one Colour check fix. A PC's checklist offers only a preset
+    /// change (which reconnects) and a documentation page: no measurement,
+    /// and no Retina or fullscreen fix, which come from the Mac's section.
+    fn apply_colour_fix(&mut self, fix: arcen_media::colour_check::ColourFix, ctx: &egui::Context) {
+        use arcen_deck_core::settings::StreamingPreset;
+        use arcen_media::colour_check::ColourFix;
+        tracing::info!(
+            target: arcen_deck_core::log_target::UI,
+            fix = %fix.label(),
+            "colour check fix applied",
+        );
+        match fix {
+            ColourFix::SwitchPreset(preset) => {
+                let preset = match preset {
+                    arcen_media::video::StreamingPreset::Auto => StreamingPreset::Auto,
+                    arcen_media::video::StreamingPreset::Speed => StreamingPreset::Speed,
+                    arcen_media::video::StreamingPreset::Grading => StreamingPreset::Grading,
+                    arcen_media::video::StreamingPreset::Hdr => StreamingPreset::Hdr,
+                };
+                if preset == StreamingPreset::Hdr && !self.services.any_display_is_hdr() {
+                    self.colour_check.notice = Some(
+                        arcen_deck_core::screens::settings::no_hdr_screen(DeckPlatform::Pc)
+                            .to_owned(),
+                    );
+                    return;
+                }
+                preset.apply_to(
+                    &mut self.settings.performance_mode,
+                    &mut self.settings.color_fidelity,
+                );
+                self.settings_changed();
+                self.reconnect_for_colour_fix(&format!("{} selected", preset.title()), ctx);
+            }
+            ColourFix::ReadDoc(link) => ctx.open_url(egui::OpenUrl::new_tab(link.url())),
+            // Not offered to a PC: its checklist has no section for them.
+            ColourFix::EnterFullscreen
+            | ColourFix::StreamAtRetinaResolution
+            | ColourFix::Measure
+            | ColourFix::SavePattern => {
+                self.colour_check.notice = Some("This Deck does not offer that action.".to_owned());
+            }
+        }
+    }
+
+    /// Reconnects the current session so a new Deck setting reaches the
+    /// host: a fresh sign-in onto the same remote desktop.
+    fn reconnect_for_colour_fix(&mut self, what: &str, ctx: &egui::Context) {
+        use arcen_deck_core::screens::colour_check::{
+            next_connection_notice, reconnected_notice, reconnecting_status,
+        };
+        let draft = self
+            .connection
+            .is_some()
+            .then(|| self.active_connection.clone())
+            .flatten();
+        match draft {
+            Some(draft) => {
+                // Step aside for sign-in; the new session brings it back.
+                self.colour_check.notice = Some(reconnected_notice(what));
+                self.colour_check.open = false;
+                self.colour_check.reopen_on_session = true;
+                self.disconnect(&reconnecting_status(what));
+                self.start_connection(draft, None, ctx);
+            }
+            None => self.colour_check.notice = Some(next_connection_notice(what)),
+        }
     }
 
     /// The Mac's `leave_recovery`: the password kept for a recovery choice
@@ -898,6 +1093,26 @@ impl Launcher {
         }
     }
 
+    /// Whether a window of the Deck's own holds the keyboard and pointer of
+    /// every session window: Help, the Colour check, a paste's confirmation.
+    fn local_modal_open(&self) -> bool {
+        self.help.modal() || self.colour_check.open || self.paste_keys.awaiting_confirmation()
+    }
+
+    /// Esc or Enter in any session window closes the local window in front:
+    /// Help first, then a paste's confirmation (declined), then the Colour
+    /// check.
+    fn dismiss_front_modal(&mut self) {
+        if self.help.close_front().is_some() {
+            return;
+        }
+        if self.paste_keys.awaiting_confirmation() {
+            self.stop_paste_by_user();
+        } else if self.colour_check.open {
+            self.colour_check.open = false;
+        }
+    }
+
     /// Where the Deck's own UI takes the session windows' input, after this
     /// pass drew it: the fullscreen connection bar (the root window only),
     /// and an open Help window (modal, windowed or fullscreen, in every
@@ -907,8 +1122,10 @@ impl Launcher {
         if self.connection.is_none() {
             return;
         }
+        // A Help window, the Colour check and a paste's confirmation each
+        // hold the keyboard and pointer of every session window while open.
         let regions = OverlayPointerRegions {
-            modal: self.help.modal(),
+            modal: self.local_modal_open(),
             ..self.bar_regions
         };
         if let Some(connection) = self.connection.as_mut() {
@@ -916,8 +1133,148 @@ impl Launcher {
         }
     }
 
+    /// Paste as Keystrokes from the menu or its chord: an explicit action
+    /// that types the clipboard's plain text into the host. The clipboard is
+    /// read only when the host's policy lets its text be typed; a long paste
+    /// or an unproven keyboard layout asks first (shared `PasteKeys`). What
+    /// is typed is never logged or shown, only counts.
+    fn request_paste_as_keystrokes(&mut self) {
+        let now = std::time::Instant::now();
+        let Some(context) = self.paste_context() else {
+            "Paste as Keystrokes types into a connected session.".clone_into(&mut self.status);
+            return;
+        };
+        if !(context.in_session
+            && context.focused
+            && context.keyboard_with_host
+            && !context.local_ui_open)
+        {
+            "Paste as Keystrokes needs the session window in front, with the keyboard on the host."
+                .clone_into(&mut self.status);
+            return;
+        }
+        let Some(connection) = self.connection.as_ref() else {
+            return;
+        };
+        let host = connection.host_text_truth();
+        let layout_unchecked = connection.host_layout_unchecked();
+        let allowed = context.policy_allows;
+        let text = allowed
+            .then(|| self.services.open_clipboard())
+            .flatten()
+            .and_then(|mut clipboard| clipboard.read_text());
+        let request = self.paste_keys.request(
+            text.as_deref().map(String::as_str),
+            host,
+            allowed,
+            layout_unchecked,
+            now,
+        );
+        // Typing starts, or a confirmation takes the keyboard: either way the
+        // release of the shortcut's keys will not reach the host, so what it
+        // holds is released now. The paste belongs to this connection only.
+        if matches!(request, PasteRequest::Started | PasteRequest::AskFirst) {
+            self.paste_keys.bind(self.generation);
+            self.release_keys_for_paste();
+        }
+    }
+
+    /// What a paste may keep going on right now; `None` without a session.
+    fn paste_context(&self) -> Option<PasteContext> {
+        let connection = self.connection.as_ref()?;
+        Some(PasteContext {
+            session: self.generation,
+            in_session: matches!(self.screen, Screen::InSession),
+            policy_allows: arcen_deck_core::runtime::clipboard_session::policy_allows_typed_paste(
+                self.host_clipboard,
+            ),
+            local_ui_open: self.help.modal() || self.colour_check.open,
+            focused: connection.any_window_focused(),
+            keyboard_with_host: connection.keyboard_with_host(),
+        })
+    }
+
+    /// Whatever the host holds is released, in every session window.
+    fn release_keys_for_paste(&self) {
+        if let Some(connection) = &self.connection {
+            connection.each_window_input(WindowInput::release_keys_for_paste);
+        }
+    }
+
+    /// Esc, the keyboard switch, Stop Typing, or Cancel on the confirmation:
+    /// the paste ends, and nothing it kept from the host stays held there.
+    fn stop_paste_by_user(&mut self) {
+        let was_capturing = self.paste_keys.captures_keyboard();
+        self.paste_keys
+            .stop(StopReason::User, std::time::Instant::now());
+        if was_capturing {
+            self.release_keys_for_paste();
+        }
+    }
+
+    /// Types what is due of a paste, at the shared pace, draws its state,
+    /// and keeps every session window's keyboard in step with it. Before
+    /// anything is sent the paste is checked against where it began (this
+    /// connection, the session in front, the host's policy, a session window
+    /// with the focus, the keyboard on the host, no local window of the
+    /// Deck's own open): any change ends it, and a unit the session does not
+    /// take stops it. Typing waits while a modifier key is held.
+    fn drive_paste_keys(&mut self, ctx: &egui::Context) {
+        let now = std::time::Instant::now();
+        let Some(context) = self.paste_context() else {
+            self.paste_keys.stop(StopReason::SessionEnded, now);
+            return;
+        };
+        if self.paste_keys.guard(&context, now).is_some() {
+            self.release_keys_for_paste();
+        }
+        let cancel = self
+            .connection
+            .as_ref()
+            .and_then(Connection::take_paste_cancel);
+        if cancel.is_some() && self.paste_keys.captures_keyboard() {
+            self.stop_paste_by_user();
+        }
+        let Some(connection) = self.connection.as_ref() else {
+            return;
+        };
+        for result in connection.take_text_results() {
+            let _ = self.paste_keys.absorb_result(&result, now);
+        }
+        let poll = self.paste_keys.poll(now, crate::input::modifiers_held());
+        let mut rejected = false;
+        for unit in poll.units {
+            match connection.paste_unit(unit) {
+                PasteDelivery::Commit(sequence) => self.paste_keys.sent_commit(sequence),
+                PasteDelivery::Tapped => {}
+                PasteDelivery::Rejected => {
+                    rejected = true;
+                    break;
+                }
+            }
+        }
+        if rejected {
+            self.paste_keys.send_failed(now);
+            self.release_keys_for_paste();
+        }
+        if let Some(after) = poll.wake_after {
+            ctx.request_repaint_after(after);
+        }
+        match self.paste_keys.show(ctx) {
+            Confirmation::Confirmed => self.release_keys_for_paste(),
+            Confirmation::Declined | Confirmation::None => {}
+        }
+        // Typing owns the keys; a confirmation owns them as a local modal
+        // window does (`publish_local_ui`), which also takes the pointer.
+        let typing = self.paste_keys.typing();
+        if let Some(connection) = &self.connection {
+            connection.each_window_input(|input| input.set_paste_capture(typing));
+        }
+    }
+
     /// Settings changed: what takes effect at once does, and they are saved.
     fn settings_changed(&mut self) {
+        self.paste_keys.configure(self.settings.paste);
         // Logs › Log level takes effect at once, as on the Mac.
         arcen_deck_core::logging::set_level(self.settings.log_level.profile());
         let policy = self.keyboard_capture();
@@ -930,10 +1287,23 @@ impl Launcher {
     /// The status line the menu bar and the connection bar show: who has
     /// the keyboard, and whether the host turned the clipboard off.
     pub(super) fn session_status_line(&self) -> String {
-        arcen_deck_core::screens::keyboard_help::session_status_line(
+        let status = arcen_deck_core::screens::keyboard_help::session_status_line(
             self.keyboard_status_line(),
             self.host_clipboard_notice(),
-        )
+        );
+        // A wide picture known to be reduced to eight bits keeps its note in
+        // the status line (the menu bar, never over the video).
+        let depth = self.connection.as_ref().and_then(|connection| {
+            let output = self
+                .window_output
+                .current(self.window_display, std::time::Instant::now());
+            connection.depth_reduction_note(output)
+        });
+        match depth {
+            Some(note) if status.is_empty() => note.to_owned(),
+            Some(note) => format!("{status}. {note}"),
+            None => status,
+        }
     }
 
     /// The host's clipboard notice for the clipboard value this session
@@ -1020,7 +1390,37 @@ impl Launcher {
         }
     }
 
+    /// Starts the shared connection test of `host` (which may carry
+    /// `:port`) on `port`, or on the Pier default when `port` is empty: it
+    /// runs off the UI thread and repaints when done. It expects the
+    /// identity this Deck remembers for that address and sends no user name
+    /// or password.
+    fn start_connection_test(&mut self, host: &str, port: &str, ctx: &egui::Context) {
+        use arcen_deck_core::runtime::diagnose::{self, DiagnoseRequest};
+        let services = std::sync::Arc::clone(&self.services);
+        let pins = self.remembered_pins.clone();
+        self.connection_test = Some(ConnectionTest::start(
+            host,
+            port,
+            diagnose::deck_label(&*services),
+            |target, slot| {
+                let repaint = ctx.clone();
+                diagnose::spawn(
+                    DiagnoseRequest::with_remembered_pin(target, &pins),
+                    services,
+                    move |outcome| {
+                        slot.finish(outcome);
+                        repaint.request_repaint();
+                    },
+                );
+            },
+        ));
+    }
+
     fn home(&mut self, ui: &mut egui::Ui) {
+        if let Some(test) = &mut self.connection_test {
+            test.poll();
+        }
         if self.profile_sharing.is_open() {
             let outcome = self.profile_sharing.show(
                 ui.ctx(),
@@ -1066,18 +1466,27 @@ impl Launcher {
             sign_in: &mut self.sign_in,
             overlay_open: self.help.modal(),
             remember_username: &mut self.remember_username,
-            connection_test: None,
+            connection_test: self.connection_test.as_ref(),
             notice: &mut self.home_notice,
         };
         let Some(action) = render_home(ui, &mut state) else {
             return;
         };
+        // The report stays up only for its own buttons and a test started
+        // again; any other Home action puts it away, as on the Mac.
+        let keeps_test = matches!(
+            action,
+            HomeAction::TestConnection { .. } | HomeAction::ConnectionTest(_)
+        );
         let outcome = apply_home_action(
             &mut state,
             action,
             &self.repository,
             self.settings.security_mode,
         );
+        if !keeps_test {
+            self.connection_test = None;
+        }
         if let Some(store) = outcome.store {
             self.reconcile(store);
         }
@@ -1085,7 +1494,16 @@ impl Launcher {
             self.status = status;
         }
         match outcome.effect {
-            HomeEffect::None | HomeEffect::ConnectionTest(_) => {}
+            HomeEffect::None => {}
+            HomeEffect::ConnectionTest(panel) => {
+                if let Some(target) =
+                    ConnectionTest::apply(&mut self.connection_test, panel, |text| {
+                        ui.ctx().copy_text(text);
+                    })
+                {
+                    self.start_connection_test(&target, "", ui.ctx());
+                }
+            }
             HomeEffect::ExportProfile(index) => {
                 let outcome = self.profile_sharing.export(
                     index,
@@ -1111,9 +1529,8 @@ impl Launcher {
                 );
                 self.apply_profile_outcome(outcome);
             }
-            HomeEffect::TestConnection { .. } => {
-                "Connection test is not in this build of the Windows Deck yet."
-                    .clone_into(&mut self.status);
+            HomeEffect::TestConnection { host, port } => {
+                self.start_connection_test(&host, &port, ui.ctx());
             }
             HomeEffect::Connect(draft) => {
                 if let Some(id) = &draft.saved_connection_id {
@@ -1323,6 +1740,10 @@ impl Launcher {
             SessionNews::Streaming { login_window } => {
                 self.account_switch.reset();
                 self.deferred_auth = None;
+                // A fix that reconnected brings the Colour check back.
+                if std::mem::take(&mut self.colour_check.reopen_on_session) {
+                    self.colour_check.open = true;
+                }
                 // The lost picture goes. Presenters share one owner per
                 // pipeline, so its teardown may hide a frame the resumed
                 // session already showed: that frame is shown again.
@@ -1579,6 +2000,8 @@ impl Launcher {
         self.preedit = None;
         self.quit_hold = None;
         self.status = format!("Connection error: {}", end.message);
+        // Outside a session the Colour check says why this one ended.
+        self.colour_check.last_close = Some(end.message.clone());
         // Whether a desktop was up decides the words (shared
         // `SignInFailure::from_end`).
         let stage = if matches!(
@@ -1592,7 +2015,9 @@ impl Launcher {
         let lost = self.connection.take();
         let resuming = matches!(self.screen, Screen::Reconnecting(_, true));
         if self.follow_login_window(end) {
-            self.hold(lost);
+            if self.login_window_handover.is_some() {
+                self.hold(lost);
+            }
             ctx.request_repaint();
             return;
         }
@@ -1847,7 +2272,15 @@ impl Launcher {
                     devices_line.as_deref(),
                 )
             }
-            Screen::SigningIn => render_signing_in(ui, self.held_frame()),
+            Screen::SigningIn => {
+                let title = self
+                    .login_window_handover
+                    .as_ref()
+                    .map_or("Signing in…", |handover| {
+                        arcen_deck_core::reconnect_flow::handover_status(&handover.schedule)
+                    });
+                render_signing_in(ui, self.held_frame(), title)
+            }
             _ => HeldFrameAction::None,
         };
         if action == HeldFrameAction::Disconnect {
@@ -2115,15 +2548,23 @@ impl Launcher {
             None
         };
         if due.is_none() {
+            let gave_up = arcen_deck_core::reconnect_flow::handover_gave_up(&handover.schedule)
+                .filter(|_| followable);
             self.login_window_handover = None;
-            return false;
+            let Some(reason) = gave_up else {
+                return false;
+            };
+            reason.clone_into(&mut self.status);
+            self.return_home(SignInFailure::SessionEnded, Some(reason.to_owned()));
+            return true;
         }
         tracing::info!(
             attempt = handover.schedule.attempts_made() + 1,
             reason = %end.message,
             "sign-in screen closed; reconnecting to the desktop that replaces it",
         );
-        "Signing in…".clone_into(&mut self.status);
+        arcen_deck_core::reconnect_flow::handover_status(&handover.schedule)
+            .clone_into(&mut self.status);
         self.screen = Screen::SigningIn;
         true
     }
@@ -2545,8 +2986,7 @@ impl Launcher {
             &title,
             self.bar_pinned,
             devices.as_ref(),
-            // As the menu bar: the Windows Deck has no Colour check yet.
-            |command| command != MenuCommand::ToggleColourCheck,
+            |command| command != MenuCommand::ToggleHealth,
         );
         if let Some(command) = pass.command {
             self.bar_commands.push(command);
@@ -2618,13 +3058,16 @@ impl Launcher {
         let Some(connection) = &self.connection else {
             return;
         };
+        if self.show_lossless_tiles {
+            Self::paint_lossless_tiles(ui, &self.surface.tree, connection);
+        }
         if self.show_stream_stats {
             let displays_note = self.displays_origin.session_note();
+            let now = std::time::Instant::now();
+            let output = self.window_output.current(self.window_display, now);
             let lines = self
                 .stream_stats_text
-                .get_or_refresh(std::time::Instant::now(), || {
-                    connection.stream_stats_lines(displays_note)
-                });
+                .get_or_refresh(now, || connection.stream_stats_lines(displays_note, output));
             paint_stream_stats(ui, rect, lines);
         }
         self.record_support_snapshot(connection);
@@ -2666,6 +3109,35 @@ impl Launcher {
         }
     }
 
+    /// Lossless-tile debug view over the picture: green = verified source
+    /// codes, amber = refined but not yet verified, untinted = live (lossy
+    /// video). The picture is the rectangle the video and the pointer use.
+    fn paint_lossless_tiles(
+        ui: &egui::Ui,
+        tree: &crate::present::composition::SharedTree,
+        connection: &Connection,
+    ) {
+        let Some((fit, _)) = tree.lock().ok().and_then(|tree| tree.shown_fit()) else {
+            return;
+        };
+        let ppp = ui.ctx().pixels_per_point();
+        let picture = egui::Rect::from_min_size(
+            egui::pos2(fit.rect.left, fit.rect.top) / ppp,
+            egui::vec2(fit.rect.width, fit.rect.height) / ppp,
+        );
+        let map = connection
+            .media()
+            .shared()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .refine_hub
+            .as_ref()
+            .and_then(|hub| hub.block_map(arcen_media::refine::PRIMARY_MONITOR));
+        if let Some((grid, blocks)) = map {
+            arcen_deck_core::screens::statistics::paint_lossless_tiles(ui, picture, &grid, &blocks);
+        }
+    }
+
     /// What Stream Statistics and Negotiated Truth show now, kept for a
     /// support bundle made after the session (built at most every two
     /// seconds; `support_bundle::snapshot`).
@@ -2697,8 +3169,11 @@ impl Launcher {
             };
             arcen_deck_core::support_bundle::snapshot::SessionSnapshot {
                 captured_unix_seconds: 0,
-                stream_statistics: connection
-                    .stream_stats_lines(self.displays_origin.session_note()),
+                stream_statistics: connection.stream_stats_lines(
+                    self.displays_origin.session_note(),
+                    self.window_output
+                        .current(self.window_display, std::time::Instant::now()),
+                ),
                 negotiated_truth: truth.unwrap_or_default(),
                 health: Vec::new(),
                 decoder_refusal,
@@ -2792,6 +3267,8 @@ impl Launcher {
     }
 
     fn disconnect_quietly(&mut self) {
+        self.paste_keys
+            .stop(StopReason::SessionEnded, std::time::Instant::now());
         self.quit_hold = None;
         self.usb_session = None;
         self.end_devices();
@@ -2936,8 +3413,11 @@ impl Launcher {
                         });
                 }
                 SettingsAction::RefreshDevices => self.native_tablet.refresh_devices(),
-                SettingsAction::OpenColourCheck | SettingsAction::AllowSystemShortcutPermission => {
+                SettingsAction::OpenColourCheck => {
+                    self.colour_check.open = true;
+                    self.colour_check.notice = None;
                 }
+                SettingsAction::AllowSystemShortcutPermission => {}
                 SettingsAction::SupportBundle(action) => {
                     let ctx = ui.ctx().clone();
                     let wake_ctx = ctx.clone();

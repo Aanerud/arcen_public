@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::messages::{PenToolMsg, ScrollPhaseMsg, ScrollUnitMsg};
+use crate::messages::{PenToolMsg, ScrollPhaseMsg, ScrollUnitMsg, MAX_MOUSE_BUTTON};
 
 pub const REGION_POINTER_MOTION: &str = "region_pointer_motion";
 pub const REGION_POINTER_BUTTON: &str = "region_pointer_button";
@@ -136,6 +136,9 @@ impl RegionPointerButtonMsg {
         if self.button == 0 {
             return Err(RegionInputValidationError::ZeroButton);
         }
+        if self.button > MAX_MOUSE_BUTTON {
+            return Err(RegionInputValidationError::UnsupportedButton(self.button));
+        }
         self.metadata.validate()
     }
 }
@@ -149,8 +152,9 @@ pub struct RegionPointerScrollMsg {
     pub position: RegionInputPositionMsg,
     pub delta_x: i64,
     pub delta_y: i64,
-    /// What `delta_x`/`delta_y` measure. Absent means the legacy detent fixed
-    /// point: 120 units per wheel notch.
+    /// What `delta_x`/`delta_y` measure: `line` is 120 units per notch,
+    /// `wheel` is one unit per 120th-notch, and `pixel` is 120 units per
+    /// logical content pixel. The signed axes follow `MouseScrollMsg`.
     #[serde(default, skip_serializing_if = "is_line_scroll_unit")]
     pub unit: ScrollUnitMsg,
     /// Where a continuous scroll is in its gesture. Absent for a plain wheel.
@@ -265,6 +269,7 @@ pub enum RegionInputValidationError {
     ZeroRegionId,
     ZeroSequence,
     ZeroButton,
+    UnsupportedButton(u8),
     PenFieldOutOfRange(&'static str),
 }
 
@@ -275,6 +280,12 @@ impl std::fmt::Display for RegionInputValidationError {
             Self::ZeroRegionId => formatter.write_str("region id must be nonzero"),
             Self::ZeroSequence => formatter.write_str("region input sequence must be nonzero"),
             Self::ZeroButton => formatter.write_str("pointer button must be nonzero"),
+            Self::UnsupportedButton(button) => {
+                write!(
+                    formatter,
+                    "pointer button {button} is not one of the five mouse buttons"
+                )
+            }
             Self::PenFieldOutOfRange(field) => {
                 write!(formatter, "region pen {field} is outside its allowed range")
             }

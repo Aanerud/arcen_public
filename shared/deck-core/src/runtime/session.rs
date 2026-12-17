@@ -86,12 +86,12 @@ use arcen_protocol::messages::{
     AUTH_REQUEST, AUTH_RESULT, AudioBitrateTierMsg, AuthRequest, AuthResponse, AuthResult,
     CLIPBOARD_DATA, CLIPBOARD_PROTOCOL_VERSION, ClientHelloMsg, ClientMonitor,
     ClientNetworkSnapshotMsg, ClientVideoCapabilitiesMsg, ClipboardDataMsg, ClipboardPolicyMsg,
-    CursorMode, HEALTH_PONG, HealthPingMsg, HealthPongMsg, InitialVideoRequestMsg,
-    InputCapabilitiesMsg, InputCapabilityAvailability, MICROPHONE_STREAM_RESULT,
-    MICROPHONE_STREAM_STOP, MicrophoneStreamConfigMsg, MicrophoneStreamReason,
-    MicrophoneStreamResultMsg, MicrophoneStreamStopMsg, NetworkInterfaceKind, NetworkScopeMsg,
-    QualitySettings, REGION_INPUT_PROTOCOL_VERSION, ResumeErrorCode, SERVER_HELLO, ServerHelloMsg,
-    TabletModeCapabilitiesMsg, TabletModeMsg, VideoSelectionIntent, msg_type,
+    CursorMode, HEALTH_PONG, HealthPingMsg, HealthPongMsg, INPUT_PROTOCOL_VERSION,
+    InitialVideoRequestMsg, InputCapabilitiesMsg, InputCapabilityAvailability,
+    MICROPHONE_STREAM_RESULT, MICROPHONE_STREAM_STOP, MicrophoneStreamConfigMsg,
+    MicrophoneStreamReason, MicrophoneStreamResultMsg, MicrophoneStreamStopMsg,
+    NetworkInterfaceKind, NetworkScopeMsg, QualitySettings, ResumeErrorCode, SERVER_HELLO,
+    ServerHelloMsg, TabletModeCapabilitiesMsg, TabletModeMsg, VideoSelectionIntent, msg_type,
     supports_region_input_v1,
 };
 use arcen_protocol::served_layout::{LayoutRequest, served_layout};
@@ -130,6 +130,12 @@ impl DirectSessionSocket {
             Self::Quic(socket) => Some(arcen_transport::quic::FeedbackSnapshot::from_connection(
                 socket.lanes().connection(),
             )),
+        }
+    }
+
+    fn record_local_stall(&self) {
+        match self {
+            Self::Quic(socket) => socket.record_local_stall(),
         }
     }
 
@@ -314,6 +320,7 @@ type CaptureCancelSlot = Arc<Mutex<CaptureCancelState>>;
 
 struct SessionCancellation {
     closed: Arc<AtomicBool>,
+    bulk_disabled: AtomicBool,
     close_signal: watch::Sender<bool>,
     capture: CaptureCancelSlot,
     microphone_lifecycle: Arc<AtomicBool>,
@@ -327,6 +334,7 @@ impl SessionCancellation {
         (
             Arc::new(Self {
                 closed: Arc::clone(&closed),
+                bulk_disabled: AtomicBool::new(false),
                 close_signal,
                 capture: Arc::new(Mutex::new(CaptureCancelState {
                     session_closed: closed,
@@ -1243,27 +1251,283 @@ where
     }
 }
 
-/// Queues one clipboard, HID or USB message for the bulk lane worker.
-async fn send_bulk(
+/// Queues one HID or USB record without suspending session control. The
+/// attachment has one finite overflow stage; its oldest record keeps its
+/// place ahead of subsequent records when the lane worker drains.
+const BULK_PENDING_LIMIT: usize = crate::runtime::lanes::BULK_CHANNEL;
+const BULK_TERMINAL_LIMIT: usize =
+    BULK_PENDING_LIMIT + arcen_usb_bridge::MAX_HID_FORWARD_DEVICES as usize;
+
+#[derive(Default)]
+struct BulkPending {
+    messages: VecDeque<Message>,
+    terminal_overflow: bool,
+}
+
+impl std::ops::Deref for BulkPending {
+    type Target = VecDeque<Message>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.messages
+    }
+}
+
+impl std::ops::DerefMut for BulkPending {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.messages
+    }
+}
+
+fn queue_usb_terminal(pending: &mut BulkPending, message: Message) {
+    if pending.len() >= BULK_TERMINAL_LIMIT {
+        pending.terminal_overflow = true;
+        tracing::warn!(
+            target: crate::log_target::USB,
+            queued = pending.len(),
+            "USB terminal backlog exhausted; optional bulk lane must stop"
+        );
+        return;
+    }
+    pending.push_back(message);
+}
+
+fn drain_bulk_once(
     bulk: &mpsc::Sender<Message>,
+    pending: &mut VecDeque<Message>,
+) -> Result<(), ConnectSmokeError> {
+    if let Some(message) = pending.pop_front() {
+        match bulk.try_send(message) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(message)) => pending.push_front(message),
+            Err(mpsc::error::TrySendError::Closed(_)) => return Err(ConnectSmokeError::Timeout),
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct UsbShutdownJobs {
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+    deferred: Vec<Box<dyn crate::runtime::usb::UsbTabletResponder>>,
+    saturated: bool,
+}
+
+impl UsbShutdownJobs {
+    fn schedule(&mut self, responder: Box<dyn crate::runtime::usb::UsbTabletResponder>) {
+        self.tasks.retain(|task| !task.is_finished());
+        if self.tasks.len() >= usize::from(arcen_usb_bridge::MAX_HID_FORWARD_DEVICES) {
+            self.deferred.push(responder);
+            self.saturated = true;
+            return;
+        }
+        self.tasks.push(tokio::spawn(async move {
+            responder.shutdown().await;
+        }));
+    }
+
+    async fn finish(self, deadline: tokio::time::Instant) {
+        let mut tasks = self.tasks;
+        for responder in self.deferred {
+            tasks.push(tokio::spawn(async move {
+                responder.shutdown().await;
+            }));
+        }
+        for mut task in tasks {
+            match tokio::time::timeout_at(deadline, &mut task).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::warn!(
+                    target: crate::log_target::USB,
+                    %error,
+                    "USB responder cleanup task failed"
+                ),
+                Err(_) => {
+                    task.abort();
+                    tracing::warn!(
+                        target: crate::log_target::USB,
+                        "USB responder cleanup exceeded the session deadline; task cancelled"
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn disable_optional_bulk(
+    workers: &crate::runtime::lanes::DeckLaneWorkers,
+    disabled: &mut bool,
+    pending: &mut BulkPending,
+    clipboard: &ClipboardSession,
+    captures: &mut crate::runtime::usb::UsbCaptures,
+    capture: &mut Option<PendingUsbCapture>,
+    devices: &mut crate::runtime::usb::UsbDevices,
+    shutdown: &mut UsbShutdownJobs,
+    cancellation: &SessionCancellation,
+    peer_events: &PeerEventSender,
+) -> Result<(), ConnectSmokeError> {
+    if *disabled {
+        return Ok(());
+    }
+    if devices.hello_device().is_some() {
+        return Err(ConnectSmokeError::TransportUnavailable(
+            "the mandatory Hard USB tablet cannot continue without its bulk lane".to_owned(),
+        ));
+    }
+    *disabled = true;
+    cancellation.bulk_disabled.store(true, Ordering::Release);
+    workers.disable_bulk();
+    pending.clear();
+    pending.terminal_overflow = false;
+    clipboard.clear();
+    captures.clear();
+    *capture = None;
+    for responder in devices.take_all() {
+        shutdown.schedule(responder);
+    }
+    peer_events.send_latest(SessionEvent::ConnectionStatusHint(Some(
+        "Clipboard and USB are off for this session: their bulk stream is unavailable".to_owned(),
+    )));
+    Ok(())
+}
+
+fn stop_optional_usb(
+    handle: u16,
+    reason: &str,
+    devices: &mut crate::runtime::usb::UsbDevices,
+    pending: &mut BulkPending,
+    jobs: &mut UsbShutdownJobs,
+) -> Result<(), ConnectSmokeError> {
+    if handle == arcen_protocol::messages::HELLO_USB_DEVICE {
+        return Err(ConnectSmokeError::TransportUnavailable(format!(
+            "physical Hard USB device stopped: {reason}"
+        )));
+    }
+    if let Some((record, responder)) = devices.detach(handle, reason) {
+        tracing::warn!(
+            target: crate::log_target::USB,
+            handle,
+            %reason,
+            "optional USB device stopped; the session continues"
+        );
+        jobs.schedule(responder);
+        if let Some(message) = record.as_ref().and_then(usb_record) {
+            queue_usb_terminal(pending, message);
+        }
+    }
+    Ok(())
+}
+
+fn send_usb_completion(
+    bulk: &mpsc::Sender<Message>,
+    pending: &mut BulkPending,
+    completion: Vec<u8>,
+    handle: Option<u16>,
+    devices: &mut crate::runtime::usb::UsbDevices,
+    jobs: &mut UsbShutdownJobs,
+    cancellation: &SessionCancellation,
+) -> Result<(), ConnectSmokeError> {
+    if let Err(error) = drain_bulk_once(bulk, pending) {
+        if matches!(error, ConnectSmokeError::Timeout) {
+            if let Some(handle) = handle {
+                stop_optional_usb(handle, "bulk lane unavailable", devices, pending, jobs)?;
+            } else {
+                queue_usb_terminal(pending, Message::Binary(completion));
+            }
+            return Ok(());
+        }
+        return Err(error);
+    }
+    if pending.len() >= BULK_PENDING_LIMIT {
+        if let Some(handle) = handle {
+            stop_optional_usb(handle, "bulk lane saturated", devices, pending, jobs)?;
+        } else {
+            queue_usb_terminal(pending, Message::Binary(completion));
+        }
+        return Ok(());
+    }
+    let disconnected_reply = handle.is_none().then(|| completion.clone());
+    match send_bulk(bulk, pending, Message::Binary(completion), cancellation) {
+        Err(ConnectSmokeError::Timeout) => {
+            if let Some(handle) = handle {
+                stop_optional_usb(handle, "bulk lane unavailable", devices, pending, jobs)?;
+            } else if let Some(frame) = disconnected_reply {
+                queue_usb_terminal(pending, Message::Binary(frame));
+            }
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+fn send_bulk(
+    bulk: &mpsc::Sender<Message>,
+    pending: &mut VecDeque<Message>,
     message: Message,
     cancellation: &SessionCancellation,
-    close_receiver: &mut watch::Receiver<bool>,
 ) -> Result<(), ConnectSmokeError> {
     if cancellation.is_closed() {
         return Err(ConnectSmokeError::SessionClosed);
     }
-    tokio::select! {
-        biased;
-        () = cancellation.cancelled(close_receiver) => Err(ConnectSmokeError::SessionClosed),
-        result = timeout(OUTBOUND_WRITE_TIMEOUT, bulk.send(message)) => {
-            result
-                .map_err(|_| ConnectSmokeError::Timeout)?
-                .map_err(|_| ConnectSmokeError::TransportUnavailable(
-                    "the bulk lane is unavailable".to_owned(),
-                ))
+    drain_bulk_once(bulk, pending)?;
+    let message = if pending.is_empty() {
+        match bulk.try_send(message) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::error::TrySendError::Full(message)) => message,
+            Err(mpsc::error::TrySendError::Closed(_)) => return Err(ConnectSmokeError::Timeout),
         }
+    } else {
+        message
+    };
+    if pending.len() >= BULK_PENDING_LIMIT {
+        return Err(ConnectSmokeError::Timeout);
     }
+    pending.push_back(message);
+    Ok(())
+}
+
+fn send_general_bulk(
+    message: Message,
+    workers: &crate::runtime::lanes::DeckLaneWorkers,
+    pending: &mut BulkPending,
+    disabled: &mut bool,
+    clipboard: &ClipboardSession,
+    captures: &mut crate::runtime::usb::UsbCaptures,
+    capture: &mut Option<PendingUsbCapture>,
+    devices: &mut crate::runtime::usb::UsbDevices,
+    shutdown: &mut UsbShutdownJobs,
+    cancellation: &SessionCancellation,
+    peer_events: &PeerEventSender,
+) -> Result<(), ConnectSmokeError> {
+    if *disabled {
+        tracing::warn!(
+            target: crate::log_target::TRANSPORT,
+            "bulk command refused after its lane was disabled"
+        );
+        return Ok(());
+    }
+    match send_bulk(&workers.bulk_out, pending, message, cancellation) {
+        Ok(()) => Ok(()),
+        Err(ConnectSmokeError::Timeout) => disable_optional_bulk(
+            workers,
+            disabled,
+            pending,
+            clipboard,
+            captures,
+            capture,
+            devices,
+            shutdown,
+            cancellation,
+            peer_events,
+        ),
+        Err(error) => Err(error),
+    }
+}
+
+fn discard_disabled_bulk(bulk: &mut mpsc::Receiver<Message>) -> usize {
+    let mut discarded = 0;
+    while bulk.try_recv().is_ok() {
+        discarded += 1;
+    }
+    discarded
 }
 
 /// The next host message for the session loop: from the control lane, or
@@ -1271,6 +1535,7 @@ async fn send_bulk(
 async fn next_session_message(
     ws: &mut DirectSessionSocket,
     bulk: &mut mpsc::Receiver<Message>,
+    allow_bulk: bool,
 ) -> (
     arcen_protocol::lanes::LaneRole,
     Option<Result<Message, WebSocketError>>,
@@ -1278,7 +1543,7 @@ async fn next_session_message(
     tokio::select! {
         biased;
         message = ws.next() => (arcen_protocol::lanes::LaneRole::Control, message),
-        Some(message) = bulk.recv() => (arcen_protocol::lanes::LaneRole::BulkAux, Some(Ok(message))),
+        Some(message) = bulk.recv(), if allow_bulk => (arcen_protocol::lanes::LaneRole::BulkAux, Some(Ok(message))),
     }
 }
 
@@ -1292,6 +1557,28 @@ fn lane_terminal_error(terminal: Option<arcen_transport::quic::LaneTerminal>) ->
         }
         _ => ConnectSmokeError::UnexpectedEof,
     }
+}
+
+fn session_lane_end(
+    terminal: Option<arcen_transport::quic::LaneTerminal>,
+    input: &crate::runtime::lanes::InputAttachment,
+) -> Result<SessionEnd, ConnectSmokeError> {
+    let connection_lost = matches!(
+        terminal.as_ref(),
+        Some(
+            arcen_transport::quic::LaneTerminal::ConnectionLost(_)
+                | arcen_transport::quic::LaneTerminal::Ended(
+                    arcen_transport::lanes::LaneEndReason::ConnectionEnded(_)
+                )
+        )
+    );
+    let error = lane_terminal_error(terminal);
+    if !connection_lost && let Some(notice) = input.failure_notice() {
+        let mut end = classify_disconnect(&error);
+        end.message = notice.to_owned();
+        return Ok(end);
+    }
+    Err(error)
 }
 
 async fn send_setup_message<S>(
@@ -1365,7 +1652,7 @@ pub struct SessionCommandSender {
     sender: mpsc::UnboundedSender<SessionCommand>,
     /// Input messages bypass the session loop and go straight to the
     /// input/cursor lane's worker (ADR 0014).
-    input: Option<mpsc::UnboundedSender<Value>>,
+    input: Option<Arc<crate::runtime::lanes::InputAttachment>>,
     cancellation: Arc<SessionCancellation>,
 }
 
@@ -1377,6 +1664,22 @@ impl SessionCommandSender {
         if matches!(command, SessionCommand::Close) {
             self.cancellation.close();
         }
+        if self.cancellation.bulk_disabled.load(Ordering::Acquire)
+            && match &command {
+                SessionCommand::Json(value) => {
+                    arcen_protocol::lanes::lane_for_message_type(
+                        msg_type(value).unwrap_or_default(),
+                    ) == arcen_protocol::lanes::LaneRole::BulkAux
+                }
+                SessionCommand::Binary(bytes) => {
+                    arcen_protocol::lanes::lane_for_binary_message(bytes)
+                        == Some(arcen_protocol::lanes::LaneRole::BulkAux)
+                }
+                _ => false,
+            }
+        {
+            return Err(mpsc::error::SendError(command));
+        }
         if let (Some(input), SessionCommand::Json(value)) = (self.input.as_ref(), &command)
             && arcen_protocol::lanes::lane_for_message_type(msg_type(value).unwrap_or_default())
                 == arcen_protocol::lanes::LaneRole::InputCursor
@@ -1384,9 +1687,12 @@ impl SessionCommandSender {
             let SessionCommand::Json(value) = command else {
                 unreachable!("matched a JSON command above")
             };
+            if self.cancellation.is_closed() {
+                return Err(mpsc::error::SendError(SessionCommand::Json(value)));
+            }
             return input
-                .send(value)
-                .map_err(|error| mpsc::error::SendError(SessionCommand::Json(error.0)));
+                .offer(value)
+                .map_err(|value| mpsc::error::SendError(SessionCommand::Json(value)));
         }
         self.sender.send(command)
     }
@@ -1785,6 +2091,8 @@ pub enum ConnectSmokeError {
     SessionClosed,
     #[error("{0}")]
     TransportUnavailable(String),
+    #[error("{0}")]
+    InputProtocolMismatch(#[from] arcen_protocol::messages::InputProtocolMismatch),
 }
 
 /// How [`ConnectSmokeError::AuthDeclined`] reads, in a session end's
@@ -1958,7 +2266,7 @@ fn spawn_session_with_auth(
     let (event_tx, peer_events, events) = super::session_events::session_events();
     let event_sender = event_tx.clone();
     let (command_tx, commands) = mpsc::unbounded_channel();
-    let (input_tx, input_rx) = mpsc::unbounded_channel();
+    let input = Arc::new(crate::runtime::lanes::InputAttachment::default());
     let (cancellation, close_receiver) = SessionCancellation::new();
     let (media_tx, media) = incoming_media_inbox();
     // Exact still image: refinement records are processed only for a
@@ -1969,7 +2277,10 @@ fn spawn_session_with_auth(
     let clipboard = ClipboardSession::new();
     let task_clipboard = clipboard.clone();
     let task_cancellation = Arc::clone(&cancellation);
+    let task_input = Arc::clone(&input);
+    let task_input_lifetime = InputSessionLifetime(Arc::clone(&input));
     tokio::spawn(async move {
+        let _input_lifetime = task_input_lifetime;
         run_session(
             options,
             auth,
@@ -1978,7 +2289,7 @@ fn spawn_session_with_auth(
             peer_events,
             media_tx,
             commands,
-            input_rx,
+            task_input,
             task_clipboard,
             task_cancellation,
             close_receiver,
@@ -1991,10 +2302,18 @@ fn spawn_session_with_auth(
         media,
         commands: SessionCommandSender {
             sender: command_tx,
-            input: Some(input_tx),
+            input: Some(input),
             cancellation,
         },
         clipboard,
+    }
+}
+
+struct InputSessionLifetime(Arc<crate::runtime::lanes::InputAttachment>);
+
+impl Drop for InputSessionLifetime {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
@@ -2026,7 +2345,7 @@ async fn run_session(
     peer_events: PeerEventSender,
     media: IncomingMediaSender,
     commands: mpsc::UnboundedReceiver<SessionCommand>,
-    input: mpsc::UnboundedReceiver<Value>,
+    input: Arc<crate::runtime::lanes::InputAttachment>,
     clipboard: ClipboardSession,
     cancellation: Arc<SessionCancellation>,
     close_receiver: watch::Receiver<bool>,
@@ -2211,7 +2530,7 @@ async fn run_session_correlated(
     peer_events: PeerEventSender,
     media: IncomingMediaSender,
     mut commands: mpsc::UnboundedReceiver<SessionCommand>,
-    input: mpsc::UnboundedReceiver<Value>,
+    input: Arc<crate::runtime::lanes::InputAttachment>,
     clipboard: ClipboardSession,
     cancellation: Arc<SessionCancellation>,
     mut close_receiver: watch::Receiver<bool>,
@@ -2426,6 +2745,7 @@ async fn run_session_correlated(
             // did not negotiate is refused at the inbox.
             media.set_video_routes(VideoRouteAdmission::from_server_hello(&server_hello));
             validate_server_transport(&options, &server_hello)?;
+            validate_server_input_protocol(&server_hello)?;
             validate_server_region_input(&options, &server_hello)?;
             // What this connection captures follows from the Pier's hello
             // (ADR 0030 §6): a ticked tablet only where the Pier offers the
@@ -2480,7 +2800,18 @@ async fn run_session_correlated(
                                 &responder.device(),
                             ) =>
                         {
-                            responder.shutdown().await;
+                            if tokio::time::timeout_at(
+                                cancellation.cleanup_deadline(),
+                                responder.shutdown(),
+                            )
+                            .await
+                            .is_err()
+                            {
+                                tracing::warn!(
+                                    target: crate::log_target::USB,
+                                    "unmatched native tablet release exceeded cleanup budget"
+                                );
+                            }
                         }
                         Ok(responder) => usb_devices.insert_hello(responder),
                         Err(error) => {
@@ -2501,7 +2832,16 @@ async fn run_session_correlated(
                     // Each device is attached on its own after the hello,
                     // so connecting never waits for a capture.
                     for tick in plan.devices {
-                        usb_attach_queue.push(tick, "ticked for this host".to_owned());
+                        if !usb_attach_queue.push(tick.clone(), "ticked for this host".to_owned()) {
+                            let _ = tx.send(SessionEvent::UsbDevice(
+                                crate::session_devices::UsbDeviceNews::NotSent {
+                                    tick,
+                                    why: crate::session_devices::NotSent::Failed(
+                                        "USB capture queue is full".to_owned(),
+                                    ),
+                                },
+                            ));
+                        }
                     }
                 } else if let Some(
                     tick @ crate::hid_devices::ForwardTick::Device {
@@ -2529,7 +2869,7 @@ async fn run_session_correlated(
                             usb_devices.insert_hello(responder);
                             let _ = tx.send(SessionEvent::UsbDevice(
                                 crate::session_devices::UsbDeviceNews::Asked {
-                                    tick,
+                                    tick: tick.clone(),
                                     handle: arcen_protocol::messages::HELLO_USB_DEVICE,
                                 },
                             ));
@@ -2609,6 +2949,7 @@ async fn run_session_correlated(
     clipboard_expiry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut keepalive = tokio::time::interval(KEEPALIVE_INTERVAL);
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    keepalive.tick().await;
     let mut client_qos = tokio::time::interval(CLIENT_QOS_INTERVAL);
     client_qos.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     client_qos.tick().await;
@@ -2663,7 +3004,7 @@ async fn run_session_correlated(
     #[cfg(not(feature = "experimental-raw-hid"))]
     let mut hid_rx = DisabledHidEventReceiver;
     #[cfg(feature = "experimental-raw-hid")]
-    let _hid_session = should_start_experimental_raw_hid_capture(
+    let mut hid_session = should_start_experimental_raw_hid_capture(
         options.services.experimental_raw_hid_opt_in(),
         host_experimental_raw_hid,
     )
@@ -2683,12 +3024,70 @@ async fn run_session_correlated(
         media.clone(),
         tx.clone(),
         peer_events.clone(),
-        input,
+        Arc::clone(&input),
     );
     let mut microphone_lane = crate::runtime::lanes::MicrophoneLane::default();
     let mut bulk_disabled = false;
+    let mut bulk_pending = BulkPending::default();
+    let mut usb_shutdown_jobs = UsbShutdownJobs::default();
     let outcome = async {
       loop {
+        if cancellation.is_closed() {
+            return Ok(SessionEnd::manual());
+        }
+        if !bulk_disabled
+            && (workers.bulk_out.is_closed()
+                || bulk_pending.terminal_overflow
+                || usb_shutdown_jobs.saturated)
+        {
+            disable_optional_bulk(
+                &workers,
+                &mut bulk_disabled,
+                &mut bulk_pending,
+                &clipboard,
+                &mut usb_attach_queue,
+                &mut usb_capture,
+                &mut usb_devices,
+                &mut usb_shutdown_jobs,
+                &cancellation,
+                &peer_events,
+            )?;
+        }
+        if bulk_disabled {
+            let discarded = discard_disabled_bulk(&mut workers.bulk_in);
+            if discarded > 0 {
+                tracing::warn!(
+                    target: crate::log_target::USB,
+                    discarded,
+                    "stale inbound bulk commands discarded after lane withdrawal"
+                );
+            }
+        }
+        #[cfg(feature = "experimental-raw-hid")]
+        if bulk_disabled {
+            drop(hid_session.take());
+            hid_rx.close();
+        }
+        if !bulk_disabled {
+            if let Err(error) = drain_bulk_once(&workers.bulk_out, &mut bulk_pending) {
+                if matches!(error, ConnectSmokeError::Timeout) {
+                    disable_optional_bulk(
+                        &workers,
+                        &mut bulk_disabled,
+                        &mut bulk_pending,
+                        &clipboard,
+                        &mut usb_attach_queue,
+                        &mut usb_capture,
+                        &mut usb_devices,
+                        &mut usb_shutdown_jobs,
+                        &cancellation,
+                        &peer_events,
+                    )?;
+                } else {
+                    return Err(error);
+                }
+            }
+        }
         if !bulk_disabled {
             start_next_usb_capture(&options.services, &mut usb_attach_queue, &mut usb_capture);
         }
@@ -2700,7 +3099,21 @@ async fn run_session_correlated(
             clipboard_reassembler = None;
         }
         tokio::select! {
-            biased;
+            () = cancellation.cancelled(&mut close_receiver) => {
+                return Ok(SessionEnd::manual());
+            }
+            permit = workers.bulk_out.reserve(), if !bulk_pending.is_empty() => {
+                if cancellation.is_closed() {
+                    return Ok(SessionEnd::manual());
+                }
+                let Ok(permit) = permit else {
+                    disable_optional_bulk(&workers, &mut bulk_disabled, &mut bulk_pending, &clipboard, &mut usb_attach_queue, &mut usb_capture, &mut usb_devices, &mut usb_shutdown_jobs, &cancellation, &peer_events)?;
+                    continue;
+                };
+                if let Some(message) = bulk_pending.pop_front() {
+                    permit.send(message);
+                }
+            }
             command = commands.recv() => {
                 let Some(command) = command else {
                     cancellation.close();
@@ -2728,7 +3141,7 @@ async fn run_session_correlated(
                         if crate::runtime::lanes::message_lane(&message)
                             == Some(arcen_protocol::lanes::LaneRole::BulkAux)
                         {
-                            send_bulk(&workers.bulk_out, message, &cancellation, &mut close_receiver).await?;
+                            send_general_bulk(message, &workers, &mut bulk_pending, &mut bulk_disabled, &clipboard, &mut usb_attach_queue, &mut usb_capture, &mut usb_devices, &mut usb_shutdown_jobs, &cancellation, &peer_events)?;
                         } else {
                             send_bounded(&mut ws, message, &cancellation, &mut close_receiver).await?;
                         }
@@ -2738,14 +3151,23 @@ async fn run_session_correlated(
                         if crate::runtime::lanes::message_lane(&message)
                             == Some(arcen_protocol::lanes::LaneRole::BulkAux)
                         {
-                            send_bulk(&workers.bulk_out, message, &cancellation, &mut close_receiver).await?;
+                            send_general_bulk(message, &workers, &mut bulk_pending, &mut bulk_disabled, &clipboard, &mut usb_attach_queue, &mut usb_capture, &mut usb_devices, &mut usb_shutdown_jobs, &cancellation, &peer_events)?;
                         } else {
                             send_bounded(&mut ws, message, &cancellation, &mut close_receiver).await?;
                         }
                     }
                     SessionCommand::UsbDevice(command) => match command {
-                        UsbDeviceCommand::Use { tick, reason } if usb_devices.per_device() => {
-                            usb_attach_queue.push(tick, reason);
+                        UsbDeviceCommand::Use { tick, reason } if usb_devices.per_device() && !bulk_disabled => {
+                            if !usb_attach_queue.push(tick.clone(), reason) {
+                                let _ = tx.send(SessionEvent::UsbDevice(
+                                    crate::session_devices::UsbDeviceNews::NotSent {
+                                        tick,
+                                        why: crate::session_devices::NotSent::Failed(
+                                            "USB capture queue is full".to_owned(),
+                                        ),
+                                    },
+                                ));
+                            }
                         }
                         UsbDeviceCommand::GiveBack {
                             vendor_id,
@@ -2759,6 +3181,7 @@ async fn run_session_correlated(
                             // (two identical devices without a serial
                             // number are one tick).
                             let _ = usb_attach_queue.give_back(vendor_id, product_id, serial.as_deref());
+                            let mut detach_records = Vec::new();
                             for (record, responder) in
                                 usb_devices.give_back(vendor_id, product_id, serial.as_deref(), &reason)
                             {
@@ -2769,11 +3192,28 @@ async fn run_session_correlated(
                                     %reason,
                                     "giving a forwarded device back to this computer",
                                 );
-                                if let Some(record) = record.as_ref().and_then(usb_record) {
-                                    send_bulk(&workers.bulk_out, record, &cancellation, &mut close_receiver).await?;
-                                }
-                                responder.shutdown().await;
+                                detach_records.extend(record.as_ref().and_then(usb_record));
+                                usb_shutdown_jobs.schedule(responder);
                             }
+                            for message in detach_records {
+                                if let Err(error) = send_bulk(&workers.bulk_out, &mut bulk_pending, message.clone(), &cancellation) {
+                                    if matches!(error, ConnectSmokeError::Timeout) {
+                                        queue_usb_terminal(&mut bulk_pending, message);
+                                    } else {
+                                        return Err(error);
+                                    }
+                                }
+                            }
+                        }
+                        UsbDeviceCommand::Use { tick, .. } if bulk_disabled => {
+                            let _ = tx.send(SessionEvent::UsbDevice(
+                                crate::session_devices::UsbDeviceNews::NotSent {
+                                    tick,
+                                    why: crate::session_devices::NotSent::Failed(
+                                        "bulk stream unavailable".to_owned(),
+                                    ),
+                                },
+                            ));
                         }
                         UsbDeviceCommand::Use { tick, .. } => {
                             tracing::info!(
@@ -2805,10 +3245,8 @@ async fn run_session_correlated(
                     }
                 }
             }
-            () = cancellation.cancelled(&mut close_receiver) => {
-                return Ok(SessionEnd::manual());
-            }
             () = wait_for_session_deadline(resume_deadline) => {
+                ws.record_local_stall();
                 return Err(ConnectSmokeError::Timeout);
             }
             () = tokio::time::sleep_until(last_received + STALL_TIMEOUT) => {
@@ -2818,6 +3256,7 @@ async fn run_session_correlated(
                     last_received = media_activity;
                     continue;
                 }
+                ws.record_local_stall();
                 return Err(ConnectSmokeError::Timeout);
             }
             _ = keepalive.tick() => {
@@ -2935,16 +3374,19 @@ async fn run_session_correlated(
                     runtime.log_stats(false, "running");
                 }
             }
-            completion = usb_devices.next_completion() => {
+            completion = usb_devices.next_completion_with_handle() => {
                 match completion {
-                    Ok(completion) => {
-                        send_bulk(
+                    Ok((handle, completion)) => {
+                        send_usb_completion(
                             &workers.bulk_out,
-                            Message::Binary(completion),
+                            &mut bulk_pending,
+                            completion,
+                            Some(handle),
+                            &mut usb_devices,
+                            &mut usb_shutdown_jobs,
                             &cancellation,
-                            &mut close_receiver,
                         )
-                        .await?;
+                        ?;
                     }
                     Err(failure) if failure.handle == arcen_protocol::messages::HELLO_USB_DEVICE => {
                         return Err(ConnectSmokeError::TransportUnavailable(format!(
@@ -2963,10 +3405,16 @@ async fn run_session_correlated(
                                 reason = %failure.reason,
                                 "a forwarded device's capture ended; the session goes on",
                             );
-                            if let Some(record) = record.as_ref().and_then(usb_record) {
-                                send_bulk(&workers.bulk_out, record, &cancellation, &mut close_receiver).await?;
+                            usb_shutdown_jobs.schedule(responder);
+                            if let Some(message) = record.as_ref().and_then(usb_record) {
+                                if let Err(error) = send_bulk(&workers.bulk_out, &mut bulk_pending, message.clone(), &cancellation) {
+                                    if matches!(error, ConnectSmokeError::Timeout) {
+                                        queue_usb_terminal(&mut bulk_pending, message);
+                                    } else {
+                                        return Err(error);
+                                    }
+                                }
                             }
-                            responder.shutdown().await;
                         }
                     }
                 }
@@ -2975,9 +3423,10 @@ async fn run_session_correlated(
                 let attach = usb_attach_queue.finished();
                 match captured {
                     // Given back while it was being captured: never attached.
-                    Ok(responder) if !attach => responder.shutdown().await,
+                    Ok(responder) if !attach => usb_shutdown_jobs.schedule(responder),
                     Ok(responder) => match usb_devices.attach(responder, &reason) {
                         Ok(record) => {
+                            usb_devices.start_optional_worker(record.device);
                             tracing::info!(
                                 target: crate::log_target::USB,
                                 handle = record.device,
@@ -2990,15 +3439,41 @@ async fn run_session_correlated(
                             // handle, as the engine does.
                             let _ = tx.send(SessionEvent::UsbDevice(
                                 crate::session_devices::UsbDeviceNews::Asked {
-                                    tick,
+                                    tick: tick.clone(),
                                     handle: record.device,
                                 },
                             ));
                             if let Some(message) = usb_record(&record) {
-                                send_bulk(&workers.bulk_out, message, &cancellation, &mut close_receiver).await?;
+                                if let Err(error) = send_bulk(&workers.bulk_out, &mut bulk_pending, message, &cancellation) {
+                                    if matches!(error, ConnectSmokeError::Timeout) {
+                                        if let Some((_, responder)) = usb_devices.detach(record.device, "bulk lane saturated") {
+                                            usb_shutdown_jobs.schedule(responder);
+                                        }
+                                        let _ = tx.send(SessionEvent::UsbDevice(
+                                            crate::session_devices::UsbDeviceNews::NotSent {
+                                                tick,
+                                                why: crate::session_devices::NotSent::Failed(
+                                                    "bulk lane saturated".to_owned(),
+                                                ),
+                                            },
+                                        ));
+                                    } else {
+                                        return Err(error);
+                                    }
+                                }
                             }
                         }
-                        Err(responder) => responder.shutdown().await,
+                        Err(responder) => {
+                            usb_shutdown_jobs.schedule(responder);
+                            let _ = tx.send(SessionEvent::UsbDevice(
+                                crate::session_devices::UsbDeviceNews::NotSent {
+                                    tick,
+                                    why: crate::session_devices::NotSent::Failed(
+                                        "USB device limit reached".to_owned(),
+                                    ),
+                                },
+                            ));
+                        },
                     },
                     Err(error) => {
                         tracing::warn!(
@@ -3026,20 +3501,18 @@ async fn run_session_correlated(
                     Some(arcen_transport::quic::LaneTerminal::Disabled(
                         arcen_protocol::lanes::LaneRole::BulkAux,
                     )) => {
-                        // Clipboard and Hard USB are off for the rest of the
-                        // session; the session itself goes on.
-                        bulk_disabled = true;
-                        // Scrub the active and pending clipboard items now.
-                        clipboard.clear();
-                        usb_attach_queue.clear();
-                        usb_capture = None;
-                        for responder in usb_devices.take_all() {
-                            responder.shutdown().await;
-                        }
-                        peer_events.send_latest(SessionEvent::ConnectionStatusHint(Some(
-                            "Clipboard and USB are off for this session: their stream is unavailable"
-                                .to_owned(),
-                        )));
+                        disable_optional_bulk(
+                            &workers,
+                            &mut bulk_disabled,
+                            &mut bulk_pending,
+                            &clipboard,
+                            &mut usb_attach_queue,
+                            &mut usb_capture,
+                            &mut usb_devices,
+                            &mut usb_shutdown_jobs,
+                            &cancellation,
+                            &peer_events,
+                        )?;
                     }
                     Some(arcen_transport::quic::LaneTerminal::Disabled(
                         role @ (arcen_protocol::lanes::LaneRole::AudioOutput
@@ -3054,10 +3527,16 @@ async fn run_session_correlated(
                             "media lane disabled for this session"
                         );
                     }
-                    other => return Err(lane_terminal_error(other)),
+                    other => {
+                        let end = session_lane_end(other, &input);
+                        if let Ok(end) = &end {
+                            peer_events.send_latest(SessionEvent::ConnectionStatusHint(Some(end.message.clone())));
+                        }
+                        return end;
+                    },
                 }
             }
-            (source_lane, message) = next_session_message(&mut ws, &mut workers.bulk_in) => {
+            (source_lane, message) = next_session_message(&mut ws, &mut workers.bulk_in, !bulk_disabled) => {
                 last_received = tokio::time::Instant::now();
                 let Some(message) = message else {
                     return Err(ConnectSmokeError::UnexpectedEof);
@@ -3162,7 +3641,7 @@ async fn run_session_correlated(
                                             reason = ?result.reason,
                                             "host stopped Hard USB for this session"
                                         );
-                                        responder.shutdown().await;
+                                        usb_shutdown_jobs.schedule(responder);
                                     }
                                 }
                             }
@@ -3184,7 +3663,7 @@ async fn run_session_correlated(
                                     "host answered for a forwarded device",
                                 );
                                 if let Some(responder) = usb_devices.on_result(&result) {
-                                    responder.shutdown().await;
+                                    usb_shutdown_jobs.schedule(responder);
                                 }
                             }
                             forward_host_message(&peer_events, value, text_len)?;
@@ -3343,6 +3822,17 @@ async fn run_session_correlated(
                                         )));
                                     }
                                     Err(failure) => {
+                                        if let Some(completion) =
+                                            crate::runtime::usb::disconnected_completion(
+                                                header.generation,
+                                                header.urb_id,
+                                            )
+                                        {
+                                            queue_usb_terminal(
+                                                &mut bulk_pending,
+                                                Message::Binary(completion),
+                                            );
+                                        }
                                         if let Some((record, responder)) =
                                             usb_devices.detach(failure.handle, &failure.reason)
                                         {
@@ -3352,25 +3842,26 @@ async fn run_session_correlated(
                                                 reason = %failure.reason,
                                                 "a forwarded device failed; it alone stops",
                                             );
-                                            if let Some(record) = record.as_ref().and_then(usb_record) {
-                                                send_bulk(&workers.bulk_out, record, &cancellation, &mut close_receiver).await?;
+                                            usb_shutdown_jobs.schedule(responder);
+                                            if let Some(message) = record.as_ref().and_then(usb_record) {
+                                                queue_usb_terminal(&mut bulk_pending, message);
                                             }
-                                            responder.shutdown().await;
                                         }
-                                        crate::runtime::usb::disconnected_completion(
-                                            header.generation,
-                                            header.urb_id,
-                                        )
+                                        None
                                     }
                                 };
                                 if let Some(completion) = reply {
-                                    send_bulk(
+                                    let handle = usb_devices.handle_for_generation(header.generation);
+                                    send_usb_completion(
                                         &workers.bulk_out,
-                                        Message::Binary(completion),
+                                        &mut bulk_pending,
+                                        completion,
+                                        handle,
+                                        &mut usb_devices,
+                                        &mut usb_shutdown_jobs,
                                         &cancellation,
-                                        &mut close_receiver,
                                     )
-                                    .await?;
+                                    ?;
                                 }
                                 continue;
                             }
@@ -3415,22 +3906,26 @@ async fn run_session_correlated(
                                         if let Some((record, responder)) =
                                             usb_devices.detach(failure.handle, &failure.reason)
                                         {
-                                            if let Some(record) = record.as_ref().and_then(usb_record) {
-                                                send_bulk(&workers.bulk_out, record, &cancellation, &mut close_receiver).await?;
+                                            usb_shutdown_jobs.schedule(responder);
+                                            if let Some(message) = record.as_ref().and_then(usb_record) {
+                                                queue_usb_terminal(&mut bulk_pending, message);
                                             }
-                                            responder.shutdown().await;
                                         }
                                         None
                                     }
                                 };
                                 if let Some(completion) = completion {
-                                    send_bulk(
+                                    let handle = usb_devices.handle_for_generation(generation);
+                                    send_usb_completion(
                                         &workers.bulk_out,
-                                        Message::Binary(completion),
+                                        &mut bulk_pending,
+                                        completion,
+                                        handle,
+                                        &mut usb_devices,
+                                        &mut usb_shutdown_jobs,
                                         &cancellation,
-                                        &mut close_receiver,
                                     )
-                                    .await?;
+                                    ?;
                                 }
                             }
                             continue;
@@ -3458,24 +3953,17 @@ async fn run_session_correlated(
                 }
             }
             () = clipboard.outbound_notified() => {}
-            () = clipboard_send_turn(
-                clipboard_policy.is_some()
-                    && clipboard.has_outbound_work()
-                    && workers.bulk_out.capacity() > 0
-            ) => {
-                // One wire message per turn from the shared outbox: a newer
-                // copy preempts one in progress, never a chunk of an older one.
-                let step = clipboard
-                    .step_outbound()
-                    .map_err(|_| ConnectSmokeError::Clipboard("frame encoding"))?;
-                if let arcen_media::clipboard::relay::Step::Ready { message, .. } = step {
-                    send_bulk(
-                        &workers.bulk_out,
-                        clipboard_wire_message(message)?,
-                        &cancellation,
-                        &mut close_receiver,
-                    )
-                    .await?;
+            result = clipboard_send_turn(&clipboard, &workers.bulk_out, &cancellation),
+                if clipboard_policy.is_some() && clipboard.has_outbound_work() && bulk_pending.is_empty() => {
+                if cancellation.is_closed() {
+                    return Ok(SessionEnd::manual());
+                }
+                if let Err(error) = result {
+                    if workers.bulk_out.is_closed() {
+                        disable_optional_bulk(&workers, &mut bulk_disabled, &mut bulk_pending, &clipboard, &mut usb_attach_queue, &mut usb_capture, &mut usb_devices, &mut usb_shutdown_jobs, &cancellation, &peer_events)?;
+                    } else {
+                        return Err(error);
+                    }
                 }
             }
             _ = canvas_tick.tick(), if canvas_requested => {
@@ -3486,7 +3974,7 @@ async fn run_session_correlated(
                     let _ = reassembler.expire(Instant::now());
                 }
             }
-            Some(hid_event) = hid_rx.recv() => {
+            Some(hid_event) = hid_rx.recv(), if !bulk_disabled => {
                 #[cfg(not(feature = "experimental-raw-hid"))]
                 {
                     // `DisabledHidEventReceiver::recv` never resolves, so
@@ -3501,6 +3989,13 @@ async fn run_session_correlated(
                 use arcen_protocol::{
                     encode_hid_device_added, encode_hid_device_removed, encode_hid_report,
                     HidDeviceAddedHeader,
+                };
+                let affected_device = match &hid_event {
+                    HidEvent::DeviceAdded { device_id, .. }
+                    | HidEvent::DeviceRemoved { device_id }
+                    | HidEvent::Report { device_id, .. } => Some(*device_id),
+                    HidEvent::Error { device_id, .. } => *device_id,
+                    HidEvent::PermissionGranted => None,
                 };
                 let frame = match hid_event {
                     HidEvent::DeviceAdded { device_id, vendor_id, product_id, descriptor } => {
@@ -3534,9 +4029,10 @@ async fn run_session_correlated(
                         encode_hid_device_removed(device_id).to_vec()
                     }
                     HidEvent::Report { device_id, data } => {
-                        if let Some((_, _, reports, _)) = hid_devices.get_mut(&device_id) {
-                            *reports = reports.saturating_add(1);
-                        }
+                        let Some((_, _, reports, _)) = hid_devices.get_mut(&device_id) else {
+                            continue;
+                        };
+                        *reports = reports.saturating_add(1);
                         encode_hid_report(device_id, &data)
                     }
                     HidEvent::Error { device_id, reason_class } => {
@@ -3565,10 +4061,35 @@ async fn run_session_correlated(
                 };
                 if let Err(error) = send_bulk(
                     &workers.bulk_out,
+                    &mut bulk_pending,
                     Message::Binary(frame),
                     &cancellation,
-                    &mut close_receiver,
-                ).await {
+                ) {
+                    if matches!(error, ConnectSmokeError::Timeout)
+                        && let Some(device_id) = affected_device
+                    {
+                        if let Some((vendor_id, product_id, reports, errors)) =
+                            hid_devices.remove(&device_id)
+                        {
+                            emit_hid_end(
+                                &session_log_id,
+                                event_identity(&options),
+                                device_id,
+                                vendor_id,
+                                product_id,
+                                reports,
+                                errors,
+                            );
+                            queue_usb_terminal(
+                                &mut bulk_pending,
+                                Message::Binary(encode_hid_device_removed(device_id).to_vec()),
+                            );
+                        }
+                        peer_events.send_latest(SessionEvent::ConnectionStatusHint(Some(
+                            "An optional HID device stopped: its bulk stream is full".to_owned(),
+                        )));
+                        continue;
+                    }
                     emit_hid_error(
                         &session_log_id,
                         event_identity(&options),
@@ -3857,6 +4378,19 @@ async fn run_session_correlated(
     }
     .await;
     drop(workers);
+    let keep = devices_wait_after(&outcome, cancellation.closed.load(Ordering::Acquire));
+    let close_deadline = cancellation.close_deadline();
+    let microphone_stop_reason = microphone_teardown_reason(&outcome);
+    cancellation.close();
+    stop_microphone_capture(
+        &mut microphone,
+        &mut microphone_start,
+        Some(close_deadline),
+        microphone_stop_reason,
+    )
+    .await;
+    let _ = tx.send(SessionEvent::MicrophoneActive(false));
+    close_bounded(&mut ws, close_deadline).await;
 
     #[cfg(feature = "experimental-raw-hid")]
     for (device_id, (vendor_id, product_id, reports, errors)) in hid_devices.drain() {
@@ -3873,26 +4407,15 @@ async fn run_session_correlated(
     // A lost connection keeps the devices that can wait for the next one
     // (the shell gives them back when it stops retrying); a disconnect gives
     // every one back.
-    let keep = devices_wait_after(&outcome, cancellation.closed.load(Ordering::Acquire));
     for responder in usb_devices.take_all() {
         if keep {
-            crate::runtime::usb::hold_or_release(responder, usb_hold_epoch).await;
+            crate::runtime::usb::hold_or_release_bounded(responder, usb_hold_epoch, close_deadline)
+                .await;
         } else {
-            responder.shutdown().await;
+            usb_shutdown_jobs.schedule(responder);
         }
     }
-    let microphone_stop_reason = microphone_teardown_reason(&outcome);
-    cancellation.close();
-    let close_deadline = cancellation.close_deadline();
-    stop_microphone_capture(
-        &mut microphone,
-        &mut microphone_start,
-        Some(close_deadline),
-        microphone_stop_reason,
-    )
-    .await;
-    let _ = tx.send(SessionEvent::MicrophoneActive(false));
-    close_bounded(&mut ws, close_deadline).await;
+    usb_shutdown_jobs.finish(close_deadline).await;
     match outcome {
         Err(ConnectSmokeError::SessionClosed) => Ok(SessionEnd::manual()),
         other => other,
@@ -5005,6 +5528,7 @@ where
         SERVER_HELLO => {
             let server_hello: ServerHelloMsg = serde_json::from_value(hello)?;
             validate_server_transport(options, &server_hello)?;
+            validate_server_input_protocol(&server_hello)?;
             validate_server_region_input(options, &server_hello)?;
             if fsm.state_id() == "authenticating" {
                 let _ = fsm.send(ClientEvent::AuthOk);
@@ -5230,6 +5754,8 @@ fn client_hello_with_usb_device(
         .services
         .probe_network(&options.host, options.port)
         .snapshot;
+    let input_capabilities =
+        deck_input_capabilities(tablet_input_enabled, options.services.captures_typed_pen());
     let hello = ClientHelloMsg {
         audio_output: Some(
             arcen_media::audio::AudioPolicy {
@@ -5260,12 +5786,10 @@ fn client_hello_with_usb_device(
         clipboard_text_s2c: options.clipboard_enabled,
         clipboard_image_c2s: options.clipboard_enabled,
         clipboard_image_s2c: options.clipboard_enabled,
-        input_capabilities: macos_input_capabilities(
-            tablet_input_enabled,
-            options.services.captures_typed_pen(),
-        ),
+        supports_pen: input_capabilities.pen == InputCapabilityAvailability::Available,
+        input_capabilities,
         tablet_mode_requested: tablet_mode,
-        tablet_mode_capabilities: macos_tablet_mode_capabilities(
+        tablet_mode_capabilities: deck_tablet_mode_capabilities(
             tablet_input_enabled,
             options.services.captures_typed_pen(),
             options.services.native_tablet_supported(),
@@ -5339,34 +5863,36 @@ fn validate_server_region_input(
         return Ok(());
     }
     Err(ConnectSmokeError::MultiMonitorUnsupported(format!(
-        "region input requires input protocol v{REGION_INPUT_PROTOCOL_VERSION} and \
+        "region input requires input protocol v{INPUT_PROTOCOL_VERSION} and \
          input_capabilities.region_input=available (host reported v{} / {:?})",
         hello.input_protocol_version, hello.input_capabilities.region_input,
     )))
 }
 
+fn validate_server_input_protocol(hello: &ServerHelloMsg) -> Result<(), ConnectSmokeError> {
+    arcen_protocol::messages::require_current_input_protocol(hello.input_protocol_version)?;
+    Ok(())
+}
+
 /// Truthful input capability report for this connection attempt. Region
 /// input-v1 is always available in this Deck build; `pen` (and every per-axis
 /// field, mirrored to the same value) is [`crate::typed_pen_capability`]:
-/// `Available` whenever the user has left typed tablet input enabled on a
-/// macOS Deck, `Unavailable` when the setting is off.
+/// `Available` when tablet input is enabled and this Deck captures typed pen
+/// samples, `Unavailable` otherwise.
 ///
 /// It deliberately does **not** depend on whether a tablet is attached right
-/// now (`DeckServices::tablet_presence`). Typed pen samples come from
-/// `AppKit` tablet events, which any tablet driver produces; the hello cannot be
-/// renegotiated mid-session, so tying the capability to presence left a
-/// tablet plugged in after connecting (or one whose HID descriptors the
-/// registry does not publish) without pressure until a reconnect. Advertising
-/// it with no tablet attached sends nothing: the host merely keeps its typed
-/// pen path ready. A 0.15 host treats this exactly as it treated a Deck with a
-/// tablet attached.
+/// now (`DeckServices::tablet_presence`). The hello cannot be renegotiated
+/// mid-session; tying the capability to presence left a
+/// tablet plugged in after connecting without pressure until a reconnect.
+/// Advertising it with no tablet attached sends nothing: the host merely
+/// keeps its typed pen path ready.
 ///
 /// Mirroring the overall `pen` value onto every per-axis field is a
 /// deliberate, documented simplification: `ClientHello` is a one-shot
 /// handshake with no empirical per-axis truth yet, and any axis-level
 /// refinement happens later, locally, in the in-session Tablet Monitor
 /// diagnostic panel — it is not re-sent over the wire mid-session.
-fn macos_input_capabilities(
+fn deck_input_capabilities(
     tablet_input_enabled: bool,
     captures_typed_pen: bool,
 ) -> InputCapabilitiesMsg {
@@ -5380,6 +5906,15 @@ fn macos_input_capabilities(
         host_cursor: InputCapabilityAvailability::Available,
         region_input: InputCapabilityAvailability::Available,
         gestures: InputCapabilityAvailability::Available,
+        gesture_routes: arcen_protocol::messages::GestureRoutesMsg::default(),
+        pixel_scroll: arcen_protocol::messages::GestureRouteMsg::Unknown,
+        mouse_buttons: arcen_protocol::messages::MouseButtonsMsg {
+            left: InputCapabilityAvailability::Available,
+            middle: InputCapabilityAvailability::Available,
+            right: InputCapabilityAvailability::Available,
+            back: InputCapabilityAvailability::Available,
+            forward: InputCapabilityAvailability::Available,
+        },
         pen,
         pen_pressure: pen,
         pen_tilt: pen,
@@ -5418,8 +5953,8 @@ const fn protocol_availability(
 
 /// Tablet-mode capabilities: local termination follows
 /// [`crate::typed_pen_capability`] (never tablet presence, see
-/// [`macos_input_capabilities`]).
-fn macos_tablet_mode_capabilities(
+/// [`deck_input_capabilities`]).
+fn deck_tablet_mode_capabilities(
     tablet_input_enabled: bool,
     captures_typed_pen: bool,
     native_tablet_supported: bool,
@@ -5430,7 +5965,7 @@ fn macos_tablet_mode_capabilities(
     ));
     TabletModeCapabilitiesMsg {
         local_termination: local,
-        // Physical Hard USB ownership is independent of the local AppKit
+        // Physical Hard USB ownership is independent of the local Deck's
         // typed-pen setting. A feature build advertises this capability only
         // after capture succeeds and exact device metadata is attached to the
         // same ClientHello.
@@ -5676,12 +6211,29 @@ fn clipboard_wire_message(
     })
 }
 
-async fn clipboard_send_turn(ready: bool) {
-    if ready {
-        tokio::task::yield_now().await;
-    } else {
-        std::future::pending::<()>().await;
+async fn clipboard_send_turn(
+    clipboard: &ClipboardSession,
+    bulk: &mpsc::Sender<Message>,
+    cancellation: &SessionCancellation,
+) -> Result<(), ConnectSmokeError> {
+    let permit = bulk.reserve().await.map_err(|_| {
+        ConnectSmokeError::TransportUnavailable("the bulk lane is unavailable".to_owned())
+    })?;
+    if cancellation.is_closed() {
+        return Err(ConnectSmokeError::SessionClosed);
     }
+    // Reserve first; when a newer copy or policy withdrawal races capacity,
+    // step the current outbox only after the actual slot becomes available.
+    let step = clipboard
+        .step_outbound()
+        .map_err(|_| ConnectSmokeError::Clipboard("frame encoding"))?;
+    if let arcen_media::clipboard::relay::Step::Ready { message, .. } = step {
+        if cancellation.is_closed() {
+            return Err(ConnectSmokeError::SessionClosed);
+        }
+        permit.send(clipboard_wire_message(message)?);
+    }
+    Ok(())
 }
 
 fn fresh_session_log_id() -> Result<CorrelationId, ConnectSmokeError> {
@@ -6650,6 +7202,7 @@ fn classify_disconnect_at(error: &ConnectSmokeError, observed_at: Instant) -> Se
         ConnectSmokeError::Url(_)
         | ConnectSmokeError::Randomness(_)
         | ConnectSmokeError::TransportUnavailable(_)
+        | ConnectSmokeError::InputProtocolMismatch(_)
         | ConnectSmokeError::MultiMonitorUnsupported(_)
         | ConnectSmokeError::SessionSetupFailed(_)
         | ConnectSmokeError::VideoRequestRefused(_) => {
@@ -7752,7 +8305,20 @@ mod tests {
         assert_eq!(hello.tablet_mode_requested, TabletModeMsg::LocalTermination);
         assert_eq!(
             hello.input_capabilities,
-            macos_input_capabilities(true, options.services.captures_typed_pen())
+            deck_input_capabilities(true, options.services.captures_typed_pen())
+        );
+        assert_eq!(
+            hello.supports_pen,
+            hello.input_capabilities.pen == InputCapabilityAvailability::Available
+        );
+        let mut disabled_options = options.clone();
+        disabled_options.tablet_input_enabled = false;
+        disabled_options.tablet_mode_requested = TabletModeMsg::DisabledMouseCompat;
+        let disabled = client_hello_with_metadata(&disabled_options, &sid);
+        assert!(!disabled.supports_pen);
+        assert_eq!(
+            disabled.input_capabilities.pen,
+            InputCapabilityAvailability::Unavailable
         );
         // A command line asking for the bridge forwards the first tablet,
         // where the system may use the component; nothing elsewhere.
@@ -7965,7 +8531,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({"type": SERVER_HELLO})).unwrap();
         assert!(validate_server_region_input(&options, &hello).is_err());
 
-        hello.input_protocol_version = REGION_INPUT_PROTOCOL_VERSION;
+        hello.input_protocol_version = INPUT_PROTOCOL_VERSION;
         hello.input_capabilities.region_input = InputCapabilityAvailability::Available;
         assert!(validate_server_region_input(&options, &hello).is_ok());
 
@@ -7973,6 +8539,23 @@ mod tests {
         hello.input_protocol_version = 0;
         hello.input_capabilities.region_input = InputCapabilityAvailability::Unknown;
         assert!(validate_server_region_input(&legacy_options, &hello).is_ok());
+    }
+
+    #[test]
+    fn a_single_display_also_refuses_an_incompatible_input_revision() {
+        let mut hello: ServerHelloMsg =
+            serde_json::from_value(serde_json::json!({"type": SERVER_HELLO})).unwrap();
+        for revision in [0, 4, 6] {
+            hello.input_protocol_version = revision;
+            let refusal = validate_server_input_protocol(&hello).unwrap_err();
+            assert!(matches!(
+                refusal,
+                ConnectSmokeError::InputProtocolMismatch(_)
+            ));
+            assert!(refusal.to_string().contains("update both peers"));
+        }
+        hello.input_protocol_version = arcen_protocol::messages::INPUT_PROTOCOL_VERSION;
+        assert!(validate_server_input_protocol(&hello).is_ok());
     }
 
     #[test]
@@ -8776,6 +9359,32 @@ mod tests {
         ));
     }
 
+    /// #986: the Linux Pier refuses a sign-in whose console layout does not
+    /// settle with a close frame before the challenge. The Deck reads it as
+    /// the host's words, not as a protocol error or a wrong password.
+    #[tokio::test]
+    async fn a_pre_challenge_retry_close_is_shown_and_is_not_a_credentials_failure() {
+        use crate::sign_in::{SignInFailure, SignInStage};
+        use tokio_tungstenite::tungstenite::protocol::{CloseFrame, frame::coding::CloseCode};
+        let reason = "the console's layout kept changing while its outputs were read; retry";
+        let mut first = futures_util::stream::iter([Ok(Message::Close(Some(CloseFrame {
+            code: CloseCode::Error,
+            reason: reason.into(),
+        })))]);
+        let error = recv_json(&mut first, Duration::from_secs(1))
+            .await
+            .expect_err("a close is not a JSON message");
+        assert!(matches!(&error, ConnectSmokeError::ClosedByHost(read) if read.contains(reason)));
+        assert!(error.to_string().ends_with(reason), "{error}");
+        assert_ne!(connect_error_class(&error), "auth");
+        let end = classify_disconnect(&error);
+        assert!(end.message.contains("retry"), "{}", end.message);
+        assert_eq!(
+            SignInFailure::from_end(&end, SignInStage::Attempt),
+            Some(SignInFailure::HostClosedConnection)
+        );
+    }
+
     #[test]
     fn devices_wait_only_after_a_transient_loss_never_after_a_close() {
         let lost = SessionEnd {
@@ -9534,20 +10143,29 @@ mod tests {
         } else {
             InputCapabilityAvailability::Unavailable
         };
-        let input = macos_input_capabilities(true, cfg!(target_os = "macos"));
+        let input = deck_input_capabilities(true, cfg!(target_os = "macos"));
         assert_eq!(input.pen, expected);
         assert_eq!(input.pen_pressure, expected);
+        assert!((1..=5).all(|button| input.mouse_buttons.accepts(button)));
+        assert!(!input.mouse_buttons.accepts(6));
         assert_eq!(
-            macos_tablet_mode_capabilities(true, cfg!(target_os = "macos"), false)
-                .local_termination,
+            input.pixel_scroll,
+            arcen_protocol::messages::GestureRouteMsg::Unknown
+        );
+        assert_eq!(
+            input.gesture_routes.magnify,
+            arcen_protocol::messages::GestureRouteMsg::Unknown
+        );
+        assert_eq!(
+            deck_tablet_mode_capabilities(true, cfg!(target_os = "macos"), false).local_termination,
             expected
         );
         assert_eq!(
-            macos_input_capabilities(false, cfg!(target_os = "macos")).pen,
+            deck_input_capabilities(false, cfg!(target_os = "macos")).pen,
             InputCapabilityAvailability::Unavailable
         );
         assert_eq!(
-            macos_tablet_mode_capabilities(false, cfg!(target_os = "macos"), false)
+            deck_tablet_mode_capabilities(false, cfg!(target_os = "macos"), false)
                 .local_termination,
             InputCapabilityAvailability::Unavailable
         );
@@ -9560,7 +10178,7 @@ mod tests {
         if !cfg!(target_os = "macos") {
             return;
         }
-        let client = macos_tablet_mode_capabilities(true, cfg!(target_os = "macos"), false);
+        let client = deck_tablet_mode_capabilities(true, cfg!(target_os = "macos"), false);
         let resolved = arcen_input::resolve_tablet_mode(
             arcen_input::TabletMode::LocalTermination,
             arcen_input::CapabilityAvailability::Available,
@@ -9668,7 +10286,7 @@ mod tests {
     #[test]
     fn hard_usb_capability_does_not_depend_on_local_typed_pen_setting() {
         assert_eq!(
-            macos_tablet_mode_capabilities(
+            deck_tablet_mode_capabilities(
                 false,
                 cfg!(target_os = "macos"),
                 cfg!(feature = "native-tablet")
@@ -9943,6 +10561,557 @@ mod tests {
         };
         assert_eq!(second.len(), arcen_protocol::CLIPBOARD_HEADER_SIZE + 1);
         assert!(!session.has_outbound_work());
+    }
+
+    #[tokio::test]
+    async fn clipboard_waits_for_a_real_permit_then_sends_the_newest_copy() {
+        let session = ClipboardSession::new();
+        session.set_policy(Some(ClipboardPolicyMsg {
+            protocol_version: CLIPBOARD_PROTOCOL_VERSION,
+            direction: arcen_protocol::messages::ClipboardDirectionMsg::Both,
+            content: arcen_protocol::messages::ClipboardContentMsg::All,
+            max_bytes: 64,
+        }));
+        let offer = |sequence| {
+            ClipboardItem::checked(
+                session.negotiation().unwrap(),
+                arcen_media::clipboard::ClipboardFlow::ClientToHost,
+                sequence,
+                arcen_media::clipboard::ClipboardKind::TextUtf8,
+                b"replacement".to_vec(),
+                false,
+            )
+            .unwrap()
+        };
+        assert!(session.queue_outbound(offer(1)));
+        let (bulk, mut drained) = mpsc::channel(1);
+        let (cancellation, _) = SessionCancellation::new();
+        bulk.try_send(Message::Ping(vec![])).unwrap();
+        let mut turn = Box::pin(clipboard_send_turn(&session, &bulk, &cancellation));
+        assert!(matches!(futures_util::poll!(turn.as_mut()), Poll::Pending));
+        assert!(session.queue_outbound(offer(2)));
+        assert!(
+            session.has_outbound_work(),
+            "a full lane must not advance the transfer"
+        );
+        assert!(matches!(drained.recv().await, Some(Message::Ping(_))));
+        turn.await.unwrap();
+        let Message::Text(text) = drained.recv().await.unwrap() else {
+            panic!("expected replacement's offer");
+        };
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["sequence"], 2);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_full_clipboard_turn_leaves_the_copy_pending() {
+        let session = ClipboardSession::new();
+        session.set_policy(Some(ClipboardPolicyMsg {
+            protocol_version: CLIPBOARD_PROTOCOL_VERSION,
+            direction: arcen_protocol::messages::ClipboardDirectionMsg::Both,
+            content: arcen_protocol::messages::ClipboardContentMsg::All,
+            max_bytes: 64,
+        }));
+        let item = ClipboardItem::checked(
+            session.negotiation().unwrap(),
+            arcen_media::clipboard::ClipboardFlow::ClientToHost,
+            3,
+            arcen_media::clipboard::ClipboardKind::TextUtf8,
+            b"copy".to_vec(),
+            false,
+        )
+        .unwrap();
+        assert!(session.queue_outbound(item));
+        let (bulk, mut drained) = mpsc::channel(1);
+        let (cancellation, _) = SessionCancellation::new();
+        bulk.try_send(Message::Ping(vec![])).unwrap();
+        let mut turn = Box::pin(clipboard_send_turn(&session, &bulk, &cancellation));
+        assert!(matches!(futures_util::poll!(turn.as_mut()), Poll::Pending));
+        drop(turn);
+        assert!(session.has_outbound_work());
+        assert!(matches!(drained.recv().await, Some(Message::Ping(_))));
+        clipboard_send_turn(&session, &bulk, &cancellation)
+            .await
+            .unwrap();
+        assert!(matches!(drained.recv().await, Some(Message::Text(_))));
+    }
+
+    #[tokio::test]
+    async fn cancellation_wins_when_clipboard_capacity_returns_at_the_same_time() {
+        let session = ClipboardSession::new();
+        session.set_policy(Some(ClipboardPolicyMsg {
+            protocol_version: CLIPBOARD_PROTOCOL_VERSION,
+            direction: arcen_protocol::messages::ClipboardDirectionMsg::Both,
+            content: arcen_protocol::messages::ClipboardContentMsg::All,
+            max_bytes: 64,
+        }));
+        assert!(
+            session.queue_outbound(
+                ClipboardItem::checked(
+                    session.negotiation().unwrap(),
+                    arcen_media::clipboard::ClipboardFlow::ClientToHost,
+                    7,
+                    arcen_media::clipboard::ClipboardKind::TextUtf8,
+                    b"cancelled".to_vec(),
+                    false,
+                )
+                .unwrap(),
+            )
+        );
+        let (bulk, mut receiver) = mpsc::channel(1);
+        bulk.try_send(Message::Ping(vec![])).unwrap();
+        let (cancellation, _) = SessionCancellation::new();
+        let mut turn = Box::pin(clipboard_send_turn(&session, &bulk, &cancellation));
+        assert!(matches!(futures_util::poll!(turn.as_mut()), Poll::Pending));
+        cancellation.close();
+        assert!(matches!(receiver.recv().await, Some(Message::Ping(_))));
+        assert!(matches!(turn.await, Err(ConnectSmokeError::SessionClosed)));
+        assert!(session.has_outbound_work());
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn policy_withdrawal_cancels_a_waiting_clipboard_turn() {
+        let session = ClipboardSession::new();
+        session.set_policy(Some(ClipboardPolicyMsg {
+            protocol_version: CLIPBOARD_PROTOCOL_VERSION,
+            direction: arcen_protocol::messages::ClipboardDirectionMsg::Both,
+            content: arcen_protocol::messages::ClipboardContentMsg::All,
+            max_bytes: 64,
+        }));
+        assert!(
+            session.queue_outbound(
+                ClipboardItem::checked(
+                    session.negotiation().unwrap(),
+                    arcen_media::clipboard::ClipboardFlow::ClientToHost,
+                    1,
+                    arcen_media::clipboard::ClipboardKind::TextUtf8,
+                    b"withdrawn".to_vec(),
+                    false,
+                )
+                .unwrap(),
+            )
+        );
+        let (bulk, mut receiver) = mpsc::channel(1);
+        let (cancellation, _) = SessionCancellation::new();
+        bulk.try_send(Message::Ping(vec![])).unwrap();
+        let mut turn = Box::pin(clipboard_send_turn(&session, &bulk, &cancellation));
+        assert!(matches!(futures_util::poll!(turn.as_mut()), Poll::Pending));
+        session.clear();
+        assert!(matches!(receiver.recv().await, Some(Message::Ping(_))));
+        turn.await.unwrap();
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(!session.has_outbound_work());
+    }
+
+    #[tokio::test]
+    async fn full_bulk_stops_only_the_optional_usb_device_and_releases_it() {
+        use arcen_usb_bridge::{AttachmentGeneration, UrbId, UsbSpeed};
+        use std::num::NonZeroU64;
+
+        struct Device {
+            released: Arc<AtomicBool>,
+        }
+        impl crate::runtime::usb::UsbTabletResponder for Device {
+            fn device(&self) -> arcen_protocol::messages::UsbHardDeviceMsg {
+                arcen_protocol::messages::UsbHardDeviceMsg {
+                    vendor_id: 0x1234,
+                    product_id: 1,
+                    bcd_device: 1,
+                    device_class: 0,
+                    speed: UsbSpeed::Full,
+                    hid_report_descriptors: Vec::new(),
+                    serial_number: None,
+                }
+            }
+            fn update_pen(&mut self, _: arcen_input::PenEvent) {}
+            fn submit<'a>(
+                &'a mut self,
+                _: arcen_protocol::UsbUrbSubmitHeader,
+                _: &'a [u8],
+            ) -> crate::runtime::usb::BoxFuture<
+                'a,
+                Result<crate::runtime::usb::UsbSubmitResult, String>,
+            > {
+                Box::pin(async { Ok(crate::runtime::usb::UsbSubmitResult::Pending) })
+            }
+            fn cancel(
+                &mut self,
+                _: AttachmentGeneration,
+                _: UrbId,
+            ) -> crate::runtime::usb::BoxFuture<'_, Result<Option<Vec<u8>>, String>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn has_async_completions(&self) -> bool {
+                false
+            }
+            fn next_completion(
+                &mut self,
+            ) -> crate::runtime::usb::BoxFuture<'_, Result<Vec<u8>, String>> {
+                Box::pin(std::future::pending())
+            }
+            fn shutdown(self: Box<Self>) -> crate::runtime::usb::BoxFuture<'static, ()> {
+                Box::pin(async move {
+                    self.released.store(true, Ordering::Release);
+                })
+            }
+        }
+
+        let released = Arc::new(AtomicBool::new(false));
+        let mut devices = crate::runtime::usb::UsbDevices::new(true);
+        let responder = || {
+            Box::new(Device {
+                released: Arc::clone(&released),
+            })
+        };
+        let record = devices.attach(responder(), "test").ok().unwrap();
+        let generation = NonZeroU64::new(7).unwrap();
+        assert!(
+            devices
+                .on_result(&arcen_protocol::messages::UsbDeviceResultMsg::attached(
+                    record.device,
+                    &record.usb_device,
+                    generation,
+                ))
+                .is_none()
+        );
+        let (bulk, _rx) = mpsc::channel(1);
+        bulk.try_send(Message::Ping(vec![])).unwrap();
+        let mut pending = BulkPending {
+            messages: VecDeque::from(vec![Message::Ping(vec![]); BULK_PENDING_LIMIT]),
+            ..BulkPending::default()
+        };
+        let (cancellation, _) = SessionCancellation::new();
+        let mut jobs = UsbShutdownJobs::default();
+        send_usb_completion(
+            &bulk,
+            &mut pending,
+            vec![1],
+            Some(record.device),
+            &mut devices,
+            &mut jobs,
+            &cancellation,
+        )
+        .unwrap();
+        assert!(devices.handles().is_empty());
+        assert_eq!(pending.len(), BULK_PENDING_LIMIT + 1);
+        assert!(matches!(pending.back(), Some(Message::Text(_))));
+        jobs.finish(tokio::time::Instant::now() + CLOSE_TIMEOUT)
+            .await;
+        assert!(released.load(Ordering::Acquire));
+
+        devices.insert_hello(responder());
+        let mut pending = BulkPending {
+            messages: VecDeque::from(vec![Message::Ping(vec![]); BULK_PENDING_LIMIT]),
+            ..BulkPending::default()
+        };
+        let mut jobs = UsbShutdownJobs::default();
+        assert!(matches!(
+            send_usb_completion(
+                &bulk,
+                &mut pending,
+                vec![1],
+                Some(arcen_protocol::messages::HELLO_USB_DEVICE),
+                &mut devices,
+                &mut jobs,
+                &cancellation,
+            ),
+            Err(ConnectSmokeError::TransportUnavailable(_))
+        ));
+        assert_eq!(
+            devices.handles(),
+            [arcen_protocol::messages::HELLO_USB_DEVICE]
+        );
+        devices.take_all().pop().unwrap().shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn hung_optional_shutdown_cannot_hold_session_close_or_escape_the_job_bound() {
+        use arcen_usb_bridge::{AttachmentGeneration, UrbId, UsbSpeed};
+
+        struct Hung {
+            dropped: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl Drop for Hung {
+            fn drop(&mut self) {
+                self.dropped.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        impl crate::runtime::usb::UsbTabletResponder for Hung {
+            fn device(&self) -> arcen_protocol::messages::UsbHardDeviceMsg {
+                arcen_protocol::messages::UsbHardDeviceMsg {
+                    vendor_id: 0x1234,
+                    product_id: 1,
+                    bcd_device: 1,
+                    device_class: 0,
+                    speed: UsbSpeed::Full,
+                    hid_report_descriptors: Vec::new(),
+                    serial_number: None,
+                }
+            }
+            fn update_pen(&mut self, _: arcen_input::PenEvent) {}
+            fn submit<'a>(
+                &'a mut self,
+                _: arcen_protocol::UsbUrbSubmitHeader,
+                _: &'a [u8],
+            ) -> crate::runtime::usb::BoxFuture<
+                'a,
+                Result<crate::runtime::usb::UsbSubmitResult, String>,
+            > {
+                Box::pin(std::future::pending())
+            }
+            fn cancel(
+                &mut self,
+                _: AttachmentGeneration,
+                _: UrbId,
+            ) -> crate::runtime::usb::BoxFuture<'_, Result<Option<Vec<u8>>, String>> {
+                Box::pin(std::future::pending())
+            }
+            fn has_async_completions(&self) -> bool {
+                false
+            }
+            fn next_completion(
+                &mut self,
+            ) -> crate::runtime::usb::BoxFuture<'_, Result<Vec<u8>, String>> {
+                Box::pin(std::future::pending())
+            }
+            fn shutdown(self: Box<Self>) -> crate::runtime::usb::BoxFuture<'static, ()> {
+                Box::pin(async move {
+                    let _owned = self;
+                    std::future::pending::<()>().await;
+                })
+            }
+        }
+
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut jobs = UsbShutdownJobs::default();
+        let count = usize::from(arcen_usb_bridge::MAX_HID_FORWARD_DEVICES) + 1;
+        for _ in 0..count {
+            jobs.schedule(Box::new(Hung {
+                dropped: Arc::clone(&dropped),
+            }));
+        }
+        assert!(jobs.saturated);
+        assert_eq!(jobs.deferred.len(), 1);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            jobs.finish(tokio::time::Instant::now()),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while dropped.load(Ordering::Acquire) != count {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[test]
+    fn session_command_sender_refuses_input_overload_without_signing_out() {
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        let (cancellation, _) = SessionCancellation::new();
+        let input = Arc::new(crate::runtime::lanes::InputAttachment::default());
+        let commands = SessionCommandSender {
+            sender,
+            input: Some(input),
+            cancellation,
+        };
+        for sequence in 0..arcen_input::INPUT_BACKLOG_CAP {
+            commands
+                .send(SessionCommand::Json(serde_json::json!({
+                    "type": "key_event", "pressed": sequence % 2 == 0,
+                    "scan_code": 4, "sequence": sequence,
+                })))
+                .unwrap();
+        }
+        assert!(
+            commands
+                .send(SessionCommand::Json(serde_json::json!({
+                    "type": "key_event", "pressed": true, "scan_code": 4,
+                })))
+                .is_err()
+        );
+        assert!(!commands.session_closed());
+    }
+
+    #[test]
+    fn input_overload_is_visible_without_masking_a_real_quic_loss() {
+        let input = crate::runtime::lanes::InputAttachment::default();
+        for sequence in 0..arcen_input::INPUT_BACKLOG_CAP {
+            input
+                .offer(serde_json::json!({
+                    "type": "key_event", "pressed": true, "sequence": sequence
+                }))
+                .unwrap();
+        }
+        assert!(
+            input
+                .offer(serde_json::json!({"type": "key_event", "sequence": 513}))
+                .is_err()
+        );
+        let end = session_lane_end(
+            Some(arcen_transport::quic::LaneTerminal::Ended(
+                arcen_transport::lanes::LaneEndReason::LaneExhausted(
+                    arcen_protocol::lanes::LaneRole::InputCursor,
+                ),
+            )),
+            &input,
+        )
+        .unwrap();
+        assert!(end.message.contains("Input backlog full"));
+        assert!(matches!(end.reason, DisconnectReason::Transient(_)));
+        assert!(matches!(
+            session_lane_end(
+                Some(arcen_transport::quic::LaneTerminal::ConnectionLost(None)),
+                &input,
+            ),
+            Err(ConnectSmokeError::UnexpectedEof)
+        ));
+    }
+
+    #[test]
+    fn a_session_future_dropped_before_first_poll_cannot_keep_accepting_input() {
+        let input = Arc::new(crate::runtime::lanes::InputAttachment::default());
+        let lifetime = InputSessionLifetime(Arc::clone(&input));
+        let never_polled = async move {
+            let _lifetime = lifetime;
+            std::future::pending::<()>().await;
+        };
+        drop(never_polled);
+        assert!(
+            input
+                .offer(serde_json::json!({"type": "key_event", "pressed": true}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn disabled_bulk_refuses_new_binary_and_json_without_refusing_control() {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let (cancellation, _) = SessionCancellation::new();
+        let commands = SessionCommandSender {
+            sender,
+            input: None,
+            cancellation: Arc::clone(&cancellation),
+        };
+        cancellation.bulk_disabled.store(true, Ordering::Release);
+        assert!(
+            commands
+                .send(SessionCommand::Json(
+                    serde_json::json!({"type": "clipboard_data"})
+                ))
+                .is_err()
+        );
+        assert!(
+            commands
+                .send(SessionCommand::Binary(vec![
+                    arcen_protocol::FrameType::Clipboard as u8,
+                ]))
+                .is_err()
+        );
+        commands
+            .send(SessionCommand::Json(
+                serde_json::json!({"type": "health_ping"}),
+            ))
+            .unwrap();
+        assert!(matches!(receiver.try_recv(), Ok(SessionCommand::Json(_))));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(!commands.session_closed());
+    }
+
+    #[tokio::test]
+    async fn bulk_pending_is_finite_and_uses_returned_capacity_before_refusing() {
+        let (bulk, mut receiver) = mpsc::channel(1);
+        bulk.try_send(Message::Ping(vec![255])).unwrap();
+        let (cancellation, _) = SessionCancellation::new();
+        let mut pending = VecDeque::new();
+        for id in 0..BULK_PENDING_LIMIT {
+            send_bulk(
+                &bulk,
+                &mut pending,
+                Message::Ping(vec![u8::try_from(id).unwrap()]),
+                &cancellation,
+            )
+            .unwrap();
+        }
+        assert_eq!(pending.len(), BULK_PENDING_LIMIT);
+        assert!(matches!(
+            send_bulk(&bulk, &mut pending, Message::Ping(vec![200]), &cancellation,),
+            Err(ConnectSmokeError::Timeout)
+        ));
+        assert!(matches!(receiver.recv().await, Some(Message::Ping(bytes)) if bytes == [255]));
+        send_bulk(&bulk, &mut pending, Message::Ping(vec![200]), &cancellation).unwrap();
+        assert_eq!(pending.len(), BULK_PENDING_LIMIT);
+        assert!(matches!(receiver.recv().await, Some(Message::Ping(bytes)) if bytes == [0]));
+        cancellation.close();
+        assert!(matches!(
+            send_bulk(&bulk, &mut pending, Message::Ping(vec![201]), &cancellation,),
+            Err(ConnectSmokeError::SessionClosed)
+        ));
+
+        let (closed_bulk, receiver) = mpsc::channel(1);
+        drop(receiver);
+        let (active, _) = SessionCancellation::new();
+        assert!(matches!(
+            send_bulk(
+                &closed_bulk,
+                &mut VecDeque::new(),
+                Message::Ping(vec![]),
+                &active,
+            ),
+            Err(ConnectSmokeError::Timeout)
+        ));
+    }
+
+    #[test]
+    fn terminal_backlog_over_sixty_four_never_accepts_generic_bulk_or_grows() {
+        let mut pending = BulkPending::default();
+        for id in 0..BULK_TERMINAL_LIMIT {
+            queue_usb_terminal(&mut pending, Message::Ping(vec![u8::try_from(id).unwrap()]));
+        }
+        assert_eq!(pending.len(), BULK_TERMINAL_LIMIT);
+        assert!(!pending.terminal_overflow);
+        queue_usb_terminal(&mut pending, Message::Ping(vec![255]));
+        assert_eq!(pending.len(), BULK_TERMINAL_LIMIT);
+        assert!(
+            pending.terminal_overflow,
+            "the loop must disable the bulk lane"
+        );
+
+        let (bulk, _receiver) = mpsc::channel(1);
+        bulk.try_send(Message::Ping(vec![254])).unwrap();
+        let (cancellation, _) = SessionCancellation::new();
+        assert!(matches!(
+            send_bulk(&bulk, &mut pending, Message::Ping(vec![253]), &cancellation,),
+            Err(ConnectSmokeError::Timeout)
+        ));
+        assert_eq!(pending.len(), BULK_TERMINAL_LIMIT);
+    }
+
+    #[test]
+    fn disabling_bulk_discards_already_buffered_host_device_commands() {
+        let (sender, mut incoming) = mpsc::channel(crate::runtime::lanes::BULK_CHANNEL);
+        for _ in 0..crate::runtime::lanes::BULK_CHANNEL {
+            sender.try_send(Message::Binary(vec![1])).unwrap();
+        }
+        assert_eq!(
+            discard_disabled_bulk(&mut incoming),
+            crate::runtime::lanes::BULK_CHANNEL
+        );
+        assert!(matches!(
+            incoming.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
     }
 
     #[test]
@@ -10231,6 +11400,7 @@ mod tests {
                 serde_json::json!({
                     "type": SERVER_HELLO,
                     "server_name": "Mock Arcen",
+                    "input_protocol_version": arcen_protocol::messages::INPUT_PROTOCOL_VERSION,
                     "version": "3.0.0",
                     "codec": "h264",
                     "negotiated_transport": arcen_protocol::CAPABILITY_TRANSPORT_QUIC
@@ -10414,6 +11584,7 @@ mod tests {
                 serde_json::json!({
                     "type": SERVER_HELLO,
                     "server_name": "Forwarding Pier",
+                    "input_protocol_version": arcen_protocol::messages::INPUT_PROTOCOL_VERSION,
                     "version": "3.0.0",
                     "codec": "h264",
                     "negotiated_transport": arcen_protocol::CAPABILITY_TRANSPORT_QUIC,
@@ -10511,6 +11682,7 @@ mod tests {
                 serde_json::json!({
                     "type": SERVER_HELLO,
                     "server_name": "Session Mock",
+                    "input_protocol_version": arcen_protocol::messages::INPUT_PROTOCOL_VERSION,
                     "version": "3.0.0",
                     "codec": "h264",
                     "negotiated_transport": arcen_protocol::CAPABILITY_TRANSPORT_QUIC
@@ -10594,6 +11766,7 @@ mod tests {
                 serde_json::json!({
                     "type": SERVER_HELLO,
                     "server_name": "Refresh Mock",
+                    "input_protocol_version": arcen_protocol::messages::INPUT_PROTOCOL_VERSION,
                     "version": "3.0.0",
                     "codec": "h264",
                     "negotiated_transport": arcen_protocol::CAPABILITY_TRANSPORT_QUIC
@@ -10737,6 +11910,7 @@ mod tests {
                 serde_json::json!({
                     "type": SERVER_HELLO,
                     "server_name": "Disclaimer Mock",
+                    "input_protocol_version": arcen_protocol::messages::INPUT_PROTOCOL_VERSION,
                     "version": "3.0.0",
                     "codec": "h264",
                     "negotiated_transport": arcen_protocol::CAPABILITY_TRANSPORT_QUIC
@@ -10941,6 +12115,7 @@ mod tests {
                 serde_json::json!({
                     "type": SERVER_HELLO,
                     "server_name": "Command Mock",
+                    "input_protocol_version": arcen_protocol::messages::INPUT_PROTOCOL_VERSION,
                     "version": "3.0.0",
                     "codec": "h264",
                     "negotiated_transport": arcen_protocol::CAPABILITY_TRANSPORT_QUIC
@@ -11004,6 +12179,157 @@ mod tests {
             })))
             .unwrap();
         server.await.unwrap();
+    }
+
+    #[derive(Clone, Default)]
+    struct EndLog(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for EndLog {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for EndLog {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self {
+            self.clone()
+        }
+    }
+
+    // The close logs from spawned tasks, so the subscriber is global.
+    fn shared_end_log() -> EndLog {
+        static LOG: std::sync::OnceLock<EndLog> = std::sync::OnceLock::new();
+        LOG.get_or_init(|| {
+            let log = EndLog::default();
+            tracing::subscriber::set_global_default(
+                tracing_subscriber::fmt()
+                    .with_writer(log.clone())
+                    .with_ansi(false)
+                    .finish(),
+            )
+            .unwrap();
+            log
+        })
+        .clone()
+    }
+
+    /// What the Deck's session `sid` logged about its end after byte
+    /// `from`, once its cause line has arrived and a moment more has shown
+    /// no extra line.
+    async fn deck_end_lines(log: &EndLog, from: usize, sid: &str) -> Vec<String> {
+        let lines = || {
+            let text = String::from_utf8(log.0.lock().unwrap()[from..].to_vec()).unwrap();
+            text.lines()
+                .filter(|line| line.contains(sid))
+                .filter_map(|line| {
+                    let what = line.split_once("arcen::transport: ")?.1;
+                    let what = what.rsplit_once(" connection=")?.0;
+                    (what.starts_with("control lane ended")
+                        || what.starts_with("QUIC connection ended"))
+                    .then(|| what.to_owned())
+                })
+                .collect::<Vec<_>>()
+        };
+        for _ in 0..80 {
+            if lines().iter().any(|line| line.starts_with("QUIC")) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        lines()
+    }
+
+    /// A Deck session at `port` past its hello exchange: the handle, the
+    /// Pier's end, the Deck's session id and where its logging starts.
+    async fn deck_in_streaming(
+        pier: &LoopbackPier,
+        port: u16,
+        log: &EndLog,
+    ) -> (SessionHandle, LoopbackPierControl, String, usize) {
+        let from = log.0.lock().unwrap().len();
+        let mut options = switch_options(port, pier.tls());
+        options.account_switch = crate::account_switch::AccountSwitchMode::Off;
+        let handle = spawn_session(options);
+        let mut ws = pier.accept().await;
+        ws.send(Message::Text(
+            serde_json::json!({
+                "type": SERVER_HELLO,
+                "server_name": "Mock Arcen",
+                "input_protocol_version": arcen_protocol::messages::INPUT_PROTOCOL_VERSION,
+                "version": "3.0.0",
+                "codec": "h264",
+                "negotiated_transport": arcen_protocol::CAPABILITY_TRANSPORT_QUIC
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        let Some(Ok(Message::Text(hello))) = ws.next().await else {
+            panic!("client_hello expected");
+        };
+        let sid = serde_json::from_str::<Value>(&hello).unwrap()["session_log_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let _quality = ws.next().await.unwrap().unwrap();
+        (handle, ws, sid, from)
+    }
+
+    async fn deck_ends(handle: &mut SessionHandle) {
+        loop {
+            let event = timeout(Duration::from_secs(15), handle.events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if matches!(event, SessionEvent::Ended(_)) {
+                return;
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_deck_that_stalls_logs_the_stall_then_its_quic_cause() {
+        let log = shared_end_log();
+        let pier = LoopbackPier::bind();
+        let (mut handle, _ws, sid, from) = deck_in_streaming(&pier, pier.port(), &log).await;
+        // The Pier holds the session open and says nothing: the Deck's own
+        // timer is the only thing that can end it.
+        deck_ends(&mut handle).await;
+        assert_eq!(
+            deck_end_lines(&log, from, &sid).await,
+            [
+                "control lane ended: local_stall",
+                "QUIC connection ended: local_close"
+            ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pier_that_finishes_first_beats_the_decks_stall_timer() {
+        let log = shared_end_log();
+        let pier = LoopbackPier::bind();
+        let (mut handle, ws, sid, from) = deck_in_streaming(&pier, pier.port(), &log).await;
+        drop(ws);
+        deck_ends(&mut handle).await;
+        let lines = deck_end_lines(&log, from, &sid).await;
+        let peer_code = format!(
+            "QUIC connection ended: peer_closed({})",
+            arcen_protocol::lanes::SESSION_CLOSED_CLOSE_CODE
+        );
+        assert!(
+            matches!(lines.as_slice(), [first, cause]
+                if first == "control lane ended: clean_eof"
+                    && (cause == "QUIC connection ended: local_close" || *cause == peer_code)),
+            "{lines:?}"
+        );
     }
 
     const SWITCH_OFFER_ID: &str =
@@ -11164,6 +12490,7 @@ mod tests {
                 serde_json::json!({
                     "type": SERVER_HELLO,
                     "server_name": "Switched",
+                    "input_protocol_version": arcen_protocol::messages::INPUT_PROTOCOL_VERSION,
                     "version": "3.0.0",
                     "codec": "h264",
                     "negotiated_transport": arcen_protocol::CAPABILITY_TRANSPORT_QUIC

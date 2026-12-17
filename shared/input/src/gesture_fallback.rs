@@ -45,7 +45,7 @@ pub const MAX_WHEEL_NOTCHES_PER_STEP: f64 = 4.0;
 pub enum GestureFallbackInput {
     /// Control pressed or released.
     Key(KeyEventMsg),
-    /// The wheel step (`unit: point`, 120 to a notch; positive: up, which
+    /// The wheel step (`unit: wheel`, 120 to a notch; positive: up, which
     /// zooms in).
     Scroll(MouseScrollMsg),
 }
@@ -126,7 +126,7 @@ pub fn magnify_chord(
     };
     let wheel = GestureFallbackInput::Scroll(MouseScrollMsg {
         dy: notches * WHEEL_UNITS_PER_NOTCH,
-        unit: ScrollUnitMsg::Point,
+        unit: ScrollUnitMsg::Wheel,
         motion_mode: PointerMotionMode::Relative,
         sequence: message.sequence,
         timestamp_ns: message.timestamp_ns,
@@ -177,7 +177,7 @@ mod tests {
             "20 % larger is one notch up"
         );
         assert_eq!(wheel.motion_mode, PointerMotionMode::Relative);
-        assert_eq!(wheel.unit, ScrollUnitMsg::Point);
+        assert_eq!(wheel.unit, ScrollUnitMsg::Wheel);
         // A step of 1 %, as a trackpad reports a pinch, is a small part of
         // a notch, not a whole one.
         let small = magnify_chord(&pinch(0.01), false).expect("chord");

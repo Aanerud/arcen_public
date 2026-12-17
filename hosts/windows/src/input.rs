@@ -55,32 +55,64 @@ use arcen_input::keyboard::scancode::{
     set1_scancode, Set1Scancode, LEFT_ALT, LEFT_CONTROL, LEFT_META, LEFT_SHIFT,
 };
 use arcen_protocol::messages::{
-    GestureMagnifyMsg, GestureValidationError, KeyEventMsg, MouseButtonMsg, MouseMoveMsg,
-    MouseMoveRelativeMsg, MouseScrollMsg, PenEventMsg, PenToolMsg, PointerMotionMode,
-    ScrollUnitMsg, TextCommitMsg, PEN_BUTTON_MIDDLE_CLICK, PEN_BUTTON_RIGHT_CLICK,
+    GestureMagnifyMsg, GestureRouteMsg, GestureValidationError, KeyEventMsg, MouseButtonMsg,
+    MouseMoveMsg, MouseMoveRelativeMsg, MouseScrollMsg, PenEventMsg, PenToolMsg, PointerMotionMode,
+    TextCommitMsg, PEN_BUTTON_MIDDLE_CLICK, PEN_BUTTON_RIGHT_CLICK,
 };
 
+use arcen_input::host_scroll::{HostScroll, HostScrollError, HostScrollTranslator};
 use arcen_input::keyboard::host_keys::pc_host_key;
 use arcen_protocol::keys::{MOD_ALT, MOD_CTRL, MOD_KEYPAD, MOD_META, MOD_SHIFT};
 
-fn wheel_delta_from_scroll(value: f64, unit: ScrollUnitMsg) -> i32 {
-    if value == 0.0 || !value.is_finite() {
-        return 0;
+/// How this Pier injects a `pixel` scroll: `SendInput` takes wheel units, not
+/// content pixels, so every Pixel sample is the wheel fallback (one wheel unit
+/// per logical pixel, the application's own line count and acceleration decide
+/// the distance). Never `Native`: the hello states exactly this.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) const PIXEL_SCROLL_ROUTE: GestureRouteMsg = GestureRouteMsg::Emulated;
+
+/// Why a shared host scroll has no `SendInput` injection.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WheelRefused {
+    /// Native pixels were never offered: never a wheel in disguise.
+    NativePixels,
+    /// An axis beyond a Windows wheel delta: the receiving window reads it
+    /// as the signed 16-bit high word of `WM_MOUSEWHEEL`, so more would wrap
+    /// into a different (even opposite) scroll.
+    Oversize,
+}
+
+impl std::fmt::Display for WheelRefused {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::NativePixels => "native pixels have no wheel injection on this host",
+            Self::Oversize => "wheel travel exceeds a Windows wheel delta (signed 16 bits)",
+        })
     }
-    let scaled = match unit {
-        ScrollUnitMsg::Line => value * 120.0,
-        ScrollUnitMsg::Point => value,
+}
+
+/// The whole `SendInput` wheel units `(horizontal, vertical)` of one shared
+/// host scroll, signed as `MOUSEEVENTF_WHEEL` / `MOUSEEVENTF_HWHEEL` (vertical
+/// positive up, horizontal positive right). Each axis is one record whose
+/// delta Windows delivers as a signed 16-bit value, so a larger one is
+/// refused here rather than wrapped.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn host_wheel_units(scroll: HostScroll) -> Result<(i32, i32), WheelRefused> {
+    let HostScroll::Wheel {
+        horizontal,
+        vertical,
+        ..
+    } = scroll
+    else {
+        return Err(WheelRefused::NativePixels);
     };
-    let rounded = scaled.round();
-    if rounded == 0.0 {
-        value.signum() as i32
-    } else if rounded > f64::from(i32::MAX) {
-        i32::MAX
-    } else if rounded < f64::from(i32::MIN) {
-        i32::MIN
-    } else {
-        rounded as i32
-    }
+    let delta = |units: i64| {
+        i16::try_from(units)
+            .map(i32::from)
+            .map_err(|_| WheelRefused::Oversize)
+    };
+    Ok((delta(horizontal)?, delta(vertical)?))
 }
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -658,11 +690,12 @@ mod windows_impl {
         is_identity_dxgi_rotation, modifier_targets, pen_click_virtual_abs, pen_injection_point,
         pen_ink_flags, pen_middle_click, pen_pixel_location, pen_pressure_to_windows,
         pen_rotation_to_windows, pen_tilt_to_windows, qt_key_to_host_key,
-        selected_output_to_virtual_abs, wheel_delta_from_scroll, DesktopRect, GestureMagnifyMsg,
-        GestureValidationError, HostKey, KeyEventMsg, MappedRegionButton, MappedRegionPen,
-        MappedRegionPoint, MappedRegionScroll, MetaReleaseMask, MouseButtonMsg, MouseMoveMsg,
-        MouseMoveRelativeMsg, MouseScrollMsg, PenEventMsg, PenPointerEdge, PenPointerState,
-        PenToolMsg, TextCommitMsg, INPUT, VK_CAPITAL, VK_MENU_MASK, VK_NUMLOCK, VK_SCROLL,
+        selected_output_to_virtual_abs, DesktopRect, GestureMagnifyMsg, GestureValidationError,
+        HostKey, HostScroll, HostScrollError, HostScrollTranslator, KeyEventMsg,
+        MappedRegionButton, MappedRegionPen, MappedRegionPoint, MappedRegionScroll,
+        MetaReleaseMask, MouseButtonMsg, MouseMoveMsg, MouseMoveRelativeMsg, MouseScrollMsg,
+        PenEventMsg, PenPointerEdge, PenPointerState, PenToolMsg, TextCommitMsg, INPUT, VK_CAPITAL,
+        VK_MENU_MASK, VK_NUMLOCK, VK_SCROLL,
     };
     use arcen_input::keyboard::scancode::{Set1Scancode, LEFT_CONTROL, LEFT_SHIFT, RIGHT_ALT};
     use arcen_input::text::{CharRoute, LayoutProbe};
@@ -682,7 +715,7 @@ mod windows_impl {
         KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
         MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
         MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-        MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
+        MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetKeyboardLayout, MapVirtualKeyExW, ToUnicodeEx, VkKeyScanExW, HKL, MAPVK_VK_TO_VSC_EX,
@@ -698,8 +731,6 @@ mod windows_impl {
         PEN_MASK_PRESSURE, PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN,
         SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     };
-
-    const WHEEL_DELTA: i32 = 120;
 
     enum DxgiGeometryError {
         Unavailable(String),
@@ -851,6 +882,7 @@ mod windows_impl {
 
     pub struct Injector {
         buttons_down: HashSet<i32>,
+        scroll: HostScrollTranslator,
         keys_down: HashSet<HostKey>,
         meta_mask: MetaReleaseMask,
         output: DesktopRect,
@@ -878,6 +910,7 @@ mod windows_impl {
             );
             Ok(Self {
                 buttons_down: HashSet::new(),
+                scroll: HostScrollTranslator::new(),
                 keys_down: HashSet::new(),
                 meta_mask: MetaReleaseMask::default(),
                 output,
@@ -899,6 +932,7 @@ mod windows_impl {
             );
             Ok(Self {
                 buttons_down: HashSet::new(),
+                scroll: HostScrollTranslator::new(),
                 keys_down: HashSet::new(),
                 meta_mask: MetaReleaseMask::default(),
                 output: virtual_desktop,
@@ -1047,17 +1081,9 @@ mod windows_impl {
                 );
                 return false;
             }
-            let flag = match (button, msg.pressed) {
-                (1, true) => MOUSEEVENTF_LEFTDOWN,
-                (1, false) => MOUSEEVENTF_LEFTUP,
-                (2, true) => MOUSEEVENTF_MIDDLEDOWN,
-                (2, false) => MOUSEEVENTF_MIDDLEUP,
-                (3, true) => MOUSEEVENTF_RIGHTDOWN,
-                (3, false) => MOUSEEVENTF_RIGHTUP,
-                _ => {
-                    tracing::debug!(target: INPUT, button, "unknown mouse button — dropped");
-                    return false;
-                }
+            let Some(edge) = Self::button_input(button, msg.pressed) else {
+                tracing::debug!(target: INPUT, button, "unknown mouse button — dropped");
+                return false;
             };
             if msg.pressed {
                 self.buttons_down.insert(button);
@@ -1077,7 +1103,6 @@ mod windows_impl {
                 sequence = msg.sequence,
                 "mouse_button"
             );
-            let edge = Self::mouse_input(0, 0, 0, flag);
             if let Some((ax, ay)) = position {
                 Self::send(&[
                     Self::mouse_input(
@@ -1113,14 +1138,9 @@ mod windows_impl {
                 );
                 return;
             }
-            let flag = match (button, mapped.pressed) {
-                (1, true) => MOUSEEVENTF_LEFTDOWN,
-                (1, false) => MOUSEEVENTF_LEFTUP,
-                (2, true) => MOUSEEVENTF_MIDDLEDOWN,
-                (2, false) => MOUSEEVENTF_MIDDLEUP,
-                (3, true) => MOUSEEVENTF_RIGHTDOWN,
-                (3, false) => MOUSEEVENTF_RIGHTUP,
-                _ => unreachable!("RegionInputAdapter emits only supported Windows buttons"),
+            let Some(edge) = Self::button_input(button, mapped.pressed) else {
+                tracing::debug!(target: INPUT, button, "unknown region mouse button — dropped");
+                return;
             };
             if mapped.pressed {
                 self.buttons_down.insert(button);
@@ -1145,11 +1165,79 @@ mod windows_impl {
                     0,
                     MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                 ),
-                Self::mouse_input(0, 0, 0, flag),
+                edge,
             ]);
         }
 
-        pub fn scroll(&self, msg: &MouseScrollMsg) {
+        /// One button edge: left, middle and right, and the two side buttons
+        /// (`XBUTTON1` back = wire 4, `XBUTTON2` forward = wire 5).
+        fn button_input(button: i32, pressed: bool) -> Option<INPUT> {
+            const XBUTTON1: i32 = 1;
+            const XBUTTON2: i32 = 2;
+            let (flags, data) = match (button, pressed) {
+                (1, true) => (MOUSEEVENTF_LEFTDOWN, 0),
+                (1, false) => (MOUSEEVENTF_LEFTUP, 0),
+                (2, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
+                (2, false) => (MOUSEEVENTF_MIDDLEUP, 0),
+                (3, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
+                (3, false) => (MOUSEEVENTF_RIGHTUP, 0),
+                (4, true) => (MOUSEEVENTF_XDOWN, XBUTTON1),
+                (4, false) => (MOUSEEVENTF_XUP, XBUTTON1),
+                (5, true) => (MOUSEEVENTF_XDOWN, XBUTTON2),
+                (5, false) => (MOUSEEVENTF_XUP, XBUTTON2),
+                _ => return None,
+            };
+            Some(Self::mouse_input(0, 0, data, flags))
+        }
+
+        /// The wheel records of whole wheel units; vertical first.
+        fn wheel_inputs(horizontal: i32, vertical: i32, inputs: &mut Vec<INPUT>) {
+            if vertical != 0 {
+                inputs.push(Self::mouse_input(0, 0, vertical, MOUSEEVENTF_WHEEL));
+            }
+            if horizontal != 0 {
+                inputs.push(Self::mouse_input(0, 0, horizontal, MOUSEEVENTF_HWHEEL));
+            }
+        }
+
+        /// Forgets the partial wheel unit of the current scroll: a region
+        /// change, a reset or the end of the session.
+        pub fn reset_wheel(&mut self) {
+            self.scroll.clear();
+        }
+
+        /// The whole wheel units to inject for a shared conversion (`None`:
+        /// nothing to inject, with the reason logged when it is a refusal). A
+        /// phase marker or a fraction of a unit moves nothing.
+        fn wheel_to_inject(
+            route: &str,
+            sequence: u64,
+            scroll: Result<HostScroll, HostScrollError>,
+        ) -> Option<(i32, i32)> {
+            let scroll = match scroll {
+                Ok(scroll) => scroll,
+                Err(error) => {
+                    tracing::warn!(target: INPUT, sequence, %error, "{route} refused");
+                    return None;
+                }
+            };
+            let (horizontal, vertical) = match super::host_wheel_units(scroll) {
+                Ok(units) => units,
+                Err(error) => {
+                    tracing::warn!(target: INPUT, sequence, %error, "{route} refused");
+                    return None;
+                }
+            };
+            (horizontal != 0 || vertical != 0).then_some((horizontal, vertical))
+        }
+
+        pub fn scroll(&mut self, msg: &MouseScrollMsg) {
+            let translated = self.scroll.single(msg, super::PIXEL_SCROLL_ROUTE);
+            let Some((horizontal, vertical)) =
+                Self::wheel_to_inject("mouse_scroll", msg.sequence, translated)
+            else {
+                return;
+            };
             self.meta_mask.pointer();
             let mut inputs = Vec::with_capacity(3);
             if super::prepends_absolute_position(msg.motion_mode) {
@@ -1161,33 +1249,32 @@ mod windows_impl {
                     MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                 ));
             }
-            if msg.dy != 0.0 {
-                inputs.push(Self::mouse_input(
-                    0,
-                    0,
-                    wheel_delta_from_scroll(msg.dy, msg.unit),
-                    MOUSEEVENTF_WHEEL,
-                ));
-            }
-            if msg.dx != 0.0 {
-                inputs.push(Self::mouse_input(
-                    0,
-                    0,
-                    wheel_delta_from_scroll(msg.dx, msg.unit),
-                    MOUSEEVENTF_HWHEEL,
-                ));
-            }
+            Self::wheel_inputs(horizontal, vertical, &mut inputs);
             Self::send(&inputs);
             tracing::debug!(
                 target: INPUT,
-                dx = msg.dx,
-                dy = msg.dy,
+                unit = ?msg.unit,
+                horizontal,
+                vertical,
                 sequence = msg.sequence,
                 "mouse_scroll"
             );
         }
 
-        pub fn scroll_region(&self, mapped: MappedRegionScroll, sequence: u64) {
+        pub fn scroll_region(&mut self, mapped: MappedRegionScroll, sequence: u64) {
+            let unit = mapped.unit;
+            let translated = self.scroll.region(
+                unit.into(),
+                mapped.phase.into(),
+                mapped.delta_x,
+                mapped.delta_y,
+                super::PIXEL_SCROLL_ROUTE,
+            );
+            let Some((horizontal, vertical)) =
+                Self::wheel_to_inject("region_pointer_scroll", sequence, translated)
+            else {
+                return;
+            };
             self.meta_mask.pointer();
             let mut inputs = Vec::with_capacity(3);
             inputs.push(Self::mouse_input(
@@ -1196,24 +1283,15 @@ mod windows_impl {
                 0,
                 MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
             ));
-            if mapped.vertical != 0 {
-                inputs.push(Self::mouse_input(0, 0, mapped.vertical, MOUSEEVENTF_WHEEL));
-            }
-            if mapped.horizontal != 0 {
-                inputs.push(Self::mouse_input(
-                    0,
-                    0,
-                    mapped.horizontal,
-                    MOUSEEVENTF_HWHEEL,
-                ));
-            }
+            Self::wheel_inputs(horizontal, vertical, &mut inputs);
             Self::send(&inputs);
             tracing::debug!(
                 target: INPUT,
                 desktop_x = mapped.position.desktop.x,
                 desktop_y = mapped.position.desktop.y,
-                horizontal = mapped.horizontal,
-                vertical = mapped.vertical,
+                unit = ?unit,
+                horizontal,
+                vertical,
                 sequence,
                 "region_pointer_scroll"
             );
@@ -1473,14 +1551,11 @@ mod windows_impl {
 
         /// Release any held buttons/keys — call on disconnect.
         pub fn close(&mut self) {
+            self.scroll.clear();
             for button in self.buttons_down.drain().collect::<Vec<_>>() {
-                let flag = match button {
-                    1 => MOUSEEVENTF_LEFTUP,
-                    2 => MOUSEEVENTF_MIDDLEUP,
-                    3 => MOUSEEVENTF_RIGHTUP,
-                    _ => continue,
-                };
-                Self::send(&[Self::mouse_input(0, 0, 0, flag)]);
+                if let Some(release) = Self::button_input(button, false) {
+                    Self::send(&[release]);
+                }
             }
             self.reset_modifiers();
         }
@@ -2017,8 +2092,9 @@ impl Injector {
         false
     }
     pub fn button_region(&mut self, mapped: MappedRegionButton, sequence: u64) {}
-    pub fn scroll(&self, msg: &MouseScrollMsg) {}
-    pub fn scroll_region(&self, mapped: MappedRegionScroll, sequence: u64) {}
+    pub fn scroll(&mut self, msg: &MouseScrollMsg) {}
+    pub fn scroll_region(&mut self, mapped: MappedRegionScroll, sequence: u64) {}
+    pub fn reset_wheel(&mut self) {}
     pub fn key_event(&mut self, msg: &KeyEventMsg) {}
     pub fn gesture_magnify(
         &mut self,
@@ -2060,16 +2136,22 @@ mod tests {
         pen_injection_point, pen_ink_flags, pen_middle_click, pen_pixel_location,
         pen_pressure_to_windows, pen_rotation_to_windows, pen_tilt_to_windows,
         prepends_absolute_position, qt_key_to_host_key, qt_key_to_vk, qt_key_to_windows,
-        relative_move_plan, scan_from_mapped, selected_output_to_virtual_abs,
-        wheel_delta_from_scroll, DesktopRect, HostKey, MetaReleaseMask, PenPointerEdge,
-        PenPointerState, MOD_ALT, MOD_CTRL, MOD_KEYPAD, MOD_META, MOD_SHIFT, VK_CAPITAL,
+        relative_move_plan, scan_from_mapped, selected_output_to_virtual_abs, DesktopRect, HostKey,
+        MetaReleaseMask, PenPointerEdge, PenPointerState, MOD_ALT, MOD_CTRL, MOD_KEYPAD, MOD_META,
+        MOD_SHIFT, VK_CAPITAL,
+    };
+    use super::{
+        host_wheel_units, HostScroll, HostScrollError, HostScrollTranslator, WheelRefused,
+        PIXEL_SCROLL_ROUTE,
     };
     use arcen_input::keyboard::scancode::{
         Set1Scancode, LEFT_ALT, LEFT_CONTROL, LEFT_META, LEFT_SHIFT, RIGHT_ALT,
     };
+    use arcen_input::{ScrollPhase, ScrollUnit};
     use arcen_protocol::keys::{KEY_ALTGR, KEY_INTL_BACKSLASH};
     use arcen_protocol::messages::{
-        MouseMoveRelativeMsg, PenToolMsg, PointerMotionMode, ScrollUnitMsg,
+        GestureRouteMsg, MouseMoveRelativeMsg, MouseScrollMsg, PenToolMsg, PointerMotionMode,
+        ScrollPhaseMsg, ScrollUnitMsg,
     };
 
     #[test]
@@ -2113,13 +2195,126 @@ mod tests {
         assert!(!prepends_absolute_position(PointerMotionMode::Relative));
     }
 
+    fn single(unit: ScrollUnitMsg, phase: ScrollPhaseMsg, dx: f64, dy: f64) -> MouseScrollMsg {
+        MouseScrollMsg {
+            dx,
+            dy,
+            unit,
+            phase,
+            ..MouseScrollMsg::default()
+        }
+    }
+
+    /// The wheel units the injector sends for one single-display scroll.
+    fn injected(
+        host: &mut HostScrollTranslator,
+        message: &MouseScrollMsg,
+    ) -> Result<Option<(i32, i32)>, HostScrollError> {
+        let scroll = host.single(message, PIXEL_SCROLL_ROUTE)?;
+        Ok(host_wheel_units(scroll)
+            .ok()
+            .filter(|&(horizontal, vertical)| horizontal != 0 || vertical != 0))
+    }
+
     #[test]
-    fn wheel_delta_preserves_horizontal_fractions_for_point_scroll() {
-        assert_eq!(wheel_delta_from_scroll(0.5, ScrollUnitMsg::Line), 60);
-        assert_eq!(wheel_delta_from_scroll(-0.5, ScrollUnitMsg::Line), -60);
-        assert_eq!(wheel_delta_from_scroll(30.4, ScrollUnitMsg::Point), 30);
-        assert_eq!(wheel_delta_from_scroll(-0.25, ScrollUnitMsg::Point), -1);
-        assert_eq!(wheel_delta_from_scroll(f64::NAN, ScrollUnitMsg::Point), 0);
+    fn this_pier_offers_pixels_only_as_the_wheel_fallback() {
+        assert_eq!(PIXEL_SCROLL_ROUTE, GestureRouteMsg::Emulated);
+    }
+
+    #[test]
+    fn a_line_a_wheel_step_and_a_pixel_have_their_own_wheel_scale() {
+        let mut host = HostScrollTranslator::new();
+        let none = ScrollPhaseMsg::None;
+        let line = single(ScrollUnitMsg::Line, none, 0.0, 1.0);
+        assert_eq!(injected(&mut host, &line), Ok(Some((0, 120))));
+        let step = single(ScrollUnitMsg::Wheel, none, -2.0, -45.0);
+        assert_eq!(injected(&mut host, &step), Ok(Some((-2, -45))));
+        // One wheel unit per content pixel, horizontal positive right.
+        let pixels = single(ScrollUnitMsg::Pixel, none, 120.0, -3.0);
+        assert_eq!(injected(&mut host, &pixels), Ok(Some((120, -3))));
+    }
+
+    #[test]
+    fn a_quarter_pixel_is_kept_not_rounded_up_and_a_marker_moves_nothing() {
+        let mut host = HostScrollTranslator::new();
+        let quarter = single(ScrollUnitMsg::Pixel, ScrollPhaseMsg::Changed, 0.0, -0.25);
+        let sent: Vec<_> = (0..4)
+            .map(|_| injected(&mut host, &quarter).expect("accepted"))
+            .collect();
+        assert_eq!(sent, [None, None, None, Some((0, -1))]);
+        let ended = single(ScrollUnitMsg::Pixel, ScrollPhaseMsg::Ended, 0.0, 0.0);
+        assert_eq!(injected(&mut host, &ended), Ok(None));
+    }
+
+    #[test]
+    fn region_and_single_routes_inject_the_same_wheel_units() {
+        let mut single_route = HostScrollTranslator::new();
+        let mut region_route = HostScrollTranslator::new();
+        // 10 content pixels, in one delta or in pieces of 7 region units.
+        let whole = single(ScrollUnitMsg::Pixel, ScrollPhaseMsg::Changed, 0.0, 10.0);
+        assert_eq!(injected(&mut single_route, &whole), Ok(Some((0, 10))));
+        let mut total = 0;
+        let mut left = 1200_i64;
+        while left > 0 {
+            let step = left.min(7);
+            let scroll = region_route
+                .region(
+                    ScrollUnit::Pixel,
+                    ScrollPhase::Changed,
+                    0,
+                    step,
+                    PIXEL_SCROLL_ROUTE,
+                )
+                .expect("accepted");
+            total += host_wheel_units(scroll).expect("wheel").1;
+            left -= step;
+        }
+        assert_eq!(total, 10);
+    }
+
+    #[test]
+    fn a_native_pixel_is_never_injected_as_a_wheel() {
+        let native = HostScroll::NativePixels {
+            horizontal: 0,
+            vertical: 120,
+            phase: ScrollPhase::Changed,
+        };
+        assert_eq!(host_wheel_units(native), Err(WheelRefused::NativePixels));
+    }
+
+    #[test]
+    fn a_wheel_delta_beyond_the_signed_16_bit_word_is_refused_not_wrapped() {
+        let wheel = |horizontal, vertical| HostScroll::Wheel {
+            horizontal,
+            vertical,
+            source: ScrollUnit::Wheel,
+            phase: ScrollPhase::None,
+        };
+        let limit = i64::from(i16::MAX);
+        assert_eq!(
+            host_wheel_units(wheel(-limit, limit)),
+            Ok((-i32::from(i16::MAX), i32::from(i16::MAX)))
+        );
+        // 32768 would read back as -32768 in the high word of WM_MOUSEWHEEL.
+        for (horizontal, vertical) in [(0, limit + 1), (-limit - 2, 0), (i64::from(i32::MAX), 0)] {
+            assert_eq!(
+                host_wheel_units(wheel(horizontal, vertical)),
+                Err(WheelRefused::Oversize)
+            );
+        }
+    }
+
+    #[test]
+    fn a_rejected_sample_does_not_poison_the_next_one() {
+        let mut host = HostScrollTranslator::new();
+        let changed = ScrollPhaseMsg::Changed;
+        let half = single(ScrollUnitMsg::Pixel, changed, 0.0, 0.5);
+        assert_eq!(injected(&mut host, &half), Ok(None));
+        for bad in [f64::NAN, f64::INFINITY, 1e12, -1e12] {
+            let message = single(ScrollUnitMsg::Pixel, changed, 0.0, bad);
+            assert!(injected(&mut host, &message).is_err());
+        }
+        assert_eq!(injected(&mut host, &half), Ok(Some((0, 1))));
     }
 
     #[test]

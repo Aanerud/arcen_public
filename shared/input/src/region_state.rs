@@ -239,6 +239,9 @@ impl RegionInputState {
                 if button == 0 {
                     return Err(RegionInputStateError::ZeroButton);
                 }
+                if button > arcen_protocol::messages::MAX_MOUSE_BUTTON {
+                    return Err(RegionInputStateError::UnsupportedButton(button));
+                }
                 if pressed {
                     if self.held_buttons.contains(&button) {
                         return Err(RegionInputStateError::ButtonAlreadyHeld(button));
@@ -385,6 +388,7 @@ pub enum RegionInputStateError {
         received: RegionLogicalPosition,
     },
     ZeroButton,
+    UnsupportedButton(u8),
     ButtonAlreadyHeld(u8),
     ButtonNotHeld(u8),
     PenFieldOutOfRange(&'static str),
@@ -416,6 +420,12 @@ impl Display for RegionInputStateError {
                 formatter.write_str("button or scroll position is not the latest pointer position")
             }
             Self::ZeroButton => formatter.write_str("pointer button must be nonzero"),
+            Self::UnsupportedButton(button) => {
+                write!(
+                    formatter,
+                    "pointer button {button} is not one of the five mouse buttons"
+                )
+            }
             Self::ButtonAlreadyHeld(button) => {
                 write!(formatter, "pointer button {button} is already held")
             }

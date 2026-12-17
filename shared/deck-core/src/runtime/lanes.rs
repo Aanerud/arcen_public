@@ -45,8 +45,8 @@
 )]
 
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -54,7 +54,7 @@ use arcen_protocol::lanes::{
     LANE_ATTACHMENT_MSG_TYPE, LaneAttachmentMsg, LaneRole, SessionClose, SessionRecord,
     lane_for_binary_message,
 };
-use arcen_transport::lanes::LaneFailure;
+use arcen_transport::lanes::{LaneEndReason, LaneFailure};
 use arcen_transport::quic::{
     LaneConnection, LaneRecoveryStep, LaneSendError, LaneTerminal, LaneWriteOutcome,
     LocalLaneWriter, PeerLaneEvent, PeerLaneReader, SessionLane, SessionLaneSocket,
@@ -63,7 +63,7 @@ use arcen_transport::quic::{
 use bytes::Bytes;
 use futures_util::{Sink, Stream};
 use serde_json::Value;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -74,9 +74,306 @@ use super::session_events::{PeerEventSender, PeerSource};
 use crate::runtime::frame_queue::IncomingMediaSender;
 
 /// Bulk messages waiting for the bulk lane worker, in either direction.
-const BULK_CHANNEL: usize = 64;
+pub(super) const BULK_CHANNEL: usize = 64;
 /// How often a full input lane is retried.
 const INPUT_RETRY: Duration = Duration::from_millis(5);
+const INPUT_FLUSH_BATCH: usize = 8;
+const INPUT_COUNT_BITS: u32 = 10;
+const INPUT_BYTE_BITS: u32 = 20;
+const INPUT_COUNT_MASK: u64 = (1 << INPUT_COUNT_BITS) - 1;
+const INPUT_BYTE_MASK: u64 = (1 << INPUT_BYTE_BITS) - 1;
+const INPUT_AGE_SHIFT: u32 = INPUT_COUNT_BITS + INPUT_BYTE_BITS;
+
+struct StampedInput {
+    checked: arcen_input::CheckedInputMessage,
+    admitted_at: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum InputFailure {
+    Capacity = 1,
+    Oversize = 2,
+    Stale = 3,
+    Writer = 4,
+    Malformed = 5,
+}
+
+impl InputFailure {
+    fn notice(self) -> &'static str {
+        match self {
+            Self::Capacity => "Input backlog full; attachment ending to release held input",
+            Self::Oversize => "Input record exceeds the stream limit; attachment ending",
+            Self::Stale => "Input backlog aged out; attachment ending without replaying old input",
+            Self::Writer => "Input delivery uncertain; attachment ending to release held input",
+            Self::Malformed => "Input record invalid; attachment ending without replaying it",
+        }
+    }
+
+    fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::Capacity),
+            2 => Some(Self::Oversize),
+            3 => Some(Self::Stale),
+            4 => Some(Self::Writer),
+            5 => Some(Self::Malformed),
+            _ => None,
+        }
+    }
+}
+
+/// The bounded producer queue and the checked outbox share one atomic
+/// count/byte budget. The producer never takes the worker's outbox lock.
+pub struct InputAttachment {
+    sender: mpsc::Sender<StampedInput>,
+    receiver: Mutex<Option<mpsc::Receiver<StampedInput>>>,
+    budget: AtomicU64,
+    epoch: Instant,
+    wake: Notify,
+    failed: std::sync::atomic::AtomicU8,
+    closed: AtomicBool,
+    sent: AtomicU64,
+    protected_seen: AtomicBool,
+}
+
+impl Default for InputAttachment {
+    fn default() -> Self {
+        let (sender, receiver) = mpsc::channel(arcen_input::INPUT_BACKLOG_CAP);
+        Self {
+            sender,
+            receiver: Mutex::new(Some(receiver)),
+            budget: AtomicU64::new(0),
+            epoch: Instant::now(),
+            wake: Notify::new(),
+            failed: std::sync::atomic::AtomicU8::new(0),
+            closed: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            protected_seen: AtomicBool::new(false),
+        }
+    }
+}
+
+impl InputAttachment {
+    pub fn offer(&self, value: Value) -> Result<(), Value> {
+        self.offer_at(value, Instant::now())
+    }
+
+    fn offer_at(&self, value: Value, admitted_at: Instant) -> Result<(), Value> {
+        if self.failed.load(Ordering::Acquire) != 0 || self.closed.load(Ordering::Acquire) {
+            return Err(value);
+        }
+        let original = Arc::new(value);
+        let checked = match arcen_input::CheckedInputMessage::new(Arc::clone(&original)) {
+            Ok(checked) => checked,
+            Err(reason) => {
+                self.fail(match reason {
+                    arcen_input::InputRejection::Oversize { .. } => InputFailure::Oversize,
+                    arcen_input::InputRejection::Capacity { .. } => InputFailure::Capacity,
+                    arcen_input::InputRejection::Stale { .. } => InputFailure::Stale,
+                    arcen_input::InputRejection::Malformed => InputFailure::Malformed,
+                });
+                return Err(Arc::try_unwrap(original).unwrap_or_else(|value| (*value).clone()));
+            }
+        };
+        let bytes = checked.bytes();
+        let milliseconds = self.milliseconds(admitted_at);
+        if !self.adjust_budget(0, 0, 1, bytes, Some(milliseconds)) {
+            self.fail(InputFailure::Capacity);
+            drop(checked);
+            return Err(Arc::try_unwrap(original).unwrap_or_else(|value| (*value).clone()));
+        }
+        if let Err(error) = self.sender.try_send(StampedInput {
+            checked,
+            admitted_at,
+        }) {
+            let _ = self.adjust_budget(1, bytes, 0, 0, None);
+            self.fail(InputFailure::Writer);
+            drop(error);
+            return Err(Arc::try_unwrap(original).unwrap_or_else(|value| (*value).clone()));
+        }
+        self.wake.notify_one();
+        if self.failed.load(Ordering::Acquire) != 0 || self.closed.load(Ordering::Acquire) {
+            return Err(Arc::try_unwrap(original).unwrap_or_else(|value| (*value).clone()));
+        }
+        Ok(())
+    }
+
+    fn milliseconds(&self, instant: Instant) -> u64 {
+        u64::try_from(instant.saturating_duration_since(self.epoch).as_millis())
+            .unwrap_or(u64::MAX >> INPUT_AGE_SHIFT)
+            .clamp(1, u64::MAX >> INPUT_AGE_SHIFT)
+    }
+
+    fn budget_state(&self) -> (usize, usize, u64) {
+        let raw = self.budget.load(Ordering::Acquire);
+        (
+            (raw & INPUT_COUNT_MASK) as usize,
+            ((raw >> INPUT_COUNT_BITS) & INPUT_BYTE_MASK) as usize,
+            raw >> INPUT_AGE_SHIFT,
+        )
+    }
+
+    fn adjust_budget(
+        &self,
+        remove_count: usize,
+        remove_bytes: usize,
+        add_count: usize,
+        add_bytes: usize,
+        admitted_ms: Option<u64>,
+    ) -> bool {
+        self.budget
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |raw| {
+                let old_count = (raw & INPUT_COUNT_MASK) as usize;
+                let old_bytes = ((raw >> INPUT_COUNT_BITS) & INPUT_BYTE_MASK) as usize;
+                let count = old_count
+                    .checked_sub(remove_count)?
+                    .checked_add(add_count)?;
+                let bytes = old_bytes
+                    .checked_sub(remove_bytes)?
+                    .checked_add(add_bytes)?;
+                if count > arcen_input::INPUT_BACKLOG_CAP
+                    || bytes > arcen_input::INPUT_BACKLOG_MAX_BYTES
+                {
+                    return None;
+                }
+                let oldest = if count == 0 {
+                    0
+                } else if old_count == 0 {
+                    admitted_ms.unwrap_or(raw >> INPUT_AGE_SHIFT)
+                } else {
+                    admitted_ms.map_or(raw >> INPUT_AGE_SHIFT, |new| {
+                        (raw >> INPUT_AGE_SHIFT).min(new)
+                    })
+                };
+                Some(
+                    (oldest << INPUT_AGE_SHIFT)
+                        | ((bytes as u64) << INPUT_COUNT_BITS)
+                        | count as u64,
+                )
+            })
+            .is_ok()
+    }
+
+    fn fail(&self, reason: InputFailure) {
+        if self
+            .failed
+            .compare_exchange(0, reason as u8, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let (discarded, bytes, _) = self.budget_state();
+            tracing::warn!(
+                target: crate::log_target::INPUT,
+                discarded,
+                bytes,
+                notice = reason.notice(),
+                "input attachment ending; held input will be released"
+            );
+            self.wake.notify_one();
+        }
+    }
+
+    pub fn failure_notice(&self) -> Option<&'static str> {
+        InputFailure::from_code(self.failed.load(Ordering::Acquire)).map(InputFailure::notice)
+    }
+
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.receiver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        self.wake.notify_one();
+    }
+
+    fn take_receiver(&self) -> Option<mpsc::Receiver<StampedInput>> {
+        self.receiver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+
+    fn admit_stamped(
+        &self,
+        outbox: &mut arcen_input::InputLaneOutbox,
+        stamped: StampedInput,
+    ) -> bool {
+        if Instant::now().saturating_duration_since(stamped.admitted_at)
+            > arcen_input::INPUT_BACKLOG_MAX_AGE
+        {
+            self.fail(InputFailure::Stale);
+            return false;
+        }
+        let (old_count, old_bytes) = (outbox.len(), outbox.bytes());
+        let bytes = stamped.checked.bytes();
+        let protected = matches!(
+            stamped.checked.class(),
+            arcen_input::InputRecordClass::Edge | arcen_input::InputRecordClass::PenContactMotion
+        );
+        if let Err(reason) = outbox.try_push_checked_at(stamped.checked, stamped.admitted_at) {
+            let failure = match reason {
+                arcen_input::InputRejection::Oversize { .. } => InputFailure::Oversize,
+                arcen_input::InputRejection::Capacity { .. } => InputFailure::Capacity,
+                arcen_input::InputRejection::Stale { .. } => InputFailure::Stale,
+                arcen_input::InputRejection::Malformed => InputFailure::Malformed,
+            };
+            self.fail(failure);
+            return false;
+        }
+        if !self.adjust_budget(
+            1 + old_count,
+            bytes.saturating_add(old_bytes),
+            outbox.len(),
+            outbox.bytes(),
+            None,
+        ) {
+            self.fail(InputFailure::Capacity);
+            return false;
+        }
+        if protected {
+            self.protected_seen.store(true, Ordering::Release);
+        }
+        true
+    }
+
+    fn flush(
+        &self,
+        sender: &arcen_transport::quic::LaneSender,
+        outbox: &mut arcen_input::InputLaneOutbox,
+    ) -> bool {
+        if self.failed.load(Ordering::Acquire) != 0 || self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        for _ in 0..INPUT_FLUSH_BATCH {
+            if outbox
+                .oldest_age_at(Instant::now())
+                .is_some_and(|age| age > arcen_input::INPUT_BACKLOG_MAX_AGE)
+            {
+                self.fail(InputFailure::Stale);
+                return false;
+            }
+            let Some(message) = outbox.front() else { break };
+            let record = session_record_bytes(&SessionRecord::Text(message.to_string()));
+            match sender.try_send(record) {
+                Ok(()) => {
+                    let (old_count, old_bytes) = (outbox.len(), outbox.bytes());
+                    self.sent.fetch_add(1, Ordering::Release);
+                    outbox.pop_front();
+                    if !self.adjust_budget(old_count, old_bytes, outbox.len(), outbox.bytes(), None)
+                    {
+                        self.fail(InputFailure::Capacity);
+                        return false;
+                    }
+                }
+                Err(LaneSendError::Full(_)) => break,
+                Err(LaneSendError::Closed(_) | LaneSendError::Oversize { .. }) => {
+                    self.fail(InputFailure::Writer);
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
 
 /// Converts a session message to its lane record. `None` for raw frames.
 #[must_use]
@@ -126,15 +423,16 @@ fn lane_io_error(kind: std::io::ErrorKind, detail: String) -> WebSocketError {
 
 /// A peer that speaks another transport layout, as the error the session
 /// reports to the user.
-fn exit_error(exit: &arcen_transport::quic::LaneExit) -> WebSocketError {
+fn exit_error(
+    exit: &arcen_transport::quic::LaneExit,
+    cause: Option<arcen_transport::lanes::ConnectionEnd>,
+) -> WebSocketError {
+    let detail = arcen_transport::quic::control_exit_detail(exit, cause);
     match exit {
-        arcen_transport::quic::LaneExit::ConnectionLost {
-            mismatch: Some(mismatch),
-        } => lane_io_error(std::io::ErrorKind::Unsupported, mismatch.message()),
-        other => lane_io_error(
-            std::io::ErrorKind::ConnectionAborted,
-            format!("control lane ended: {other:?}"),
-        ),
+        arcen_transport::quic::LaneExit::ConnectionLost { mismatch: Some(_) } => {
+            lane_io_error(std::io::ErrorKind::Unsupported, detail)
+        }
+        _ => lane_io_error(std::io::ErrorKind::ConnectionAborted, detail),
     }
 }
 
@@ -159,6 +457,13 @@ impl DeckLaneSocket {
     #[must_use]
     pub fn lanes(&self) -> &LaneConnection {
         self.socket.lanes()
+    }
+
+    /// Records that the Deck itself gave up on a stalled control lane,
+    /// before the socket is dropped, so the log names that as the cause.
+    pub fn record_local_stall(&self) {
+        self.socket
+            .record_control_end(arcen_transport::quic::ControlEnd::LocalStall);
     }
 
     fn authorize(&self, text: &str) -> Result<(), WebSocketError> {
@@ -203,7 +508,10 @@ impl Stream for DeckLaneSocket {
         loop {
             match std::task::ready!(Pin::new(&mut this.socket).poll_next(context)) {
                 None => return Poll::Ready(None),
-                Some(Err(exit)) => return Poll::Ready(Some(Err(exit_error(&exit)))),
+                Some(Err(exit)) => {
+                    let cause = this.socket.lanes().close_cause();
+                    return Poll::Ready(Some(Err(exit_error(&exit, cause))));
+                }
                 Some(Ok(SessionRecord::Text(text))) if is_lane_attachment(&text) => {
                     if let Err(error) = this.authorize(&text) {
                         return Poll::Ready(Some(Err(error)));
@@ -300,6 +608,7 @@ impl LaneActivity {
 /// The attachment's lane workers. Dropping it aborts every worker.
 pub struct DeckLaneWorkers {
     tasks: Vec<JoinHandle<()>>,
+    bulk_task: JoinHandle<()>,
     /// Clipboard, HID and USB messages to send on the bulk lane.
     pub bulk_out: mpsc::Sender<Message>,
     /// Clipboard and USB messages the Pier sent on the bulk lane.
@@ -315,6 +624,15 @@ impl Drop for DeckLaneWorkers {
         for task in &self.tasks {
             task.abort();
         }
+        self.bulk_task.abort();
+    }
+}
+
+impl DeckLaneWorkers {
+    /// Stops only optional bulk forwarding after irrecoverable local
+    /// saturation. The other lane workers and control socket remain live.
+    pub fn disable_bulk(&self) {
+        self.bulk_task.abort();
     }
 }
 
@@ -325,7 +643,7 @@ pub fn spawn_deck_lane_workers(
     media: IncomingMediaSender,
     events: mpsc::UnboundedSender<SessionEvent>,
     peer_events: PeerEventSender,
-    input: mpsc::UnboundedReceiver<Value>,
+    input: Arc<InputAttachment>,
 ) -> DeckLaneWorkers {
     let activity = LaneActivity::new();
     let (bulk_out_tx, bulk_out_rx) = mpsc::channel(BULK_CHANNEL);
@@ -357,15 +675,16 @@ pub fn spawn_deck_lane_workers(
             peer_events,
             ended_tx.clone(),
         )),
-        tokio::spawn(bulk_lane_worker(
-            lanes.clone(),
-            bulk_out_rx,
-            bulk_in_tx,
-            ended_tx,
-        )),
     ];
+    let bulk_task = tokio::spawn(bulk_lane_worker(
+        lanes.clone(),
+        bulk_out_rx,
+        bulk_in_tx,
+        ended_tx,
+    ));
     DeckLaneWorkers {
         tasks,
+        bulk_task,
         bulk_out: bulk_out_tx,
         bulk_in: bulk_in_rx,
         activity,
@@ -637,44 +956,92 @@ async fn reopen_session_lane(
     }
 }
 
-/// Logs a reset of the input backlog since `resets_before`.
-fn note_backlog_reset(outbox: &arcen_input::InputLaneOutbox, resets_before: u64) {
-    if outbox.backlog_resets() != resets_before {
-        tracing::warn!(
-            target: crate::log_target::INPUT,
-            discarded = outbox.backlog_discarded(),
-            resets = outbox.backlog_resets(),
-            "input lane stalled: waiting input discarded and every held key and button released"
-        );
+struct InputWorkerClose(Arc<InputAttachment>);
+
+impl Drop for InputWorkerClose {
+    fn drop(&mut self) {
+        self.0.close();
     }
 }
 
-/// Sends what the input lane has room for, in order. A backlog that grew
-/// obsolete behind a stalled lane is released rather than replayed
-/// ([`arcen_input::InputLaneOutbox`]).
-fn flush_input(
-    sender: &arcen_transport::quic::LaneSender,
-    outbox: &mut arcen_input::InputLaneOutbox,
-) {
-    let resets = outbox.backlog_resets();
-    outbox.expire();
-    note_backlog_reset(outbox, resets);
-    while let Some(message) = outbox.front() {
-        let record = session_record_bytes(&SessionRecord::Text(message.to_string()));
-        match sender.try_send(record) {
-            Ok(()) => {
-                outbox.pop_front();
-            }
-            Err(LaneSendError::Oversize { len, .. }) => {
-                tracing::warn!(
-                    target: crate::log_target::INPUT,
-                    len,
-                    "oversize input record dropped"
-                );
-                outbox.pop_front();
-            }
-            Err(LaneSendError::Full(_) | LaneSendError::Closed(_)) => return,
+fn input_failure_terminal() -> LaneTerminal {
+    LaneTerminal::Ended(LaneEndReason::LaneExhausted(LaneRole::InputCursor))
+}
+
+async fn await_input_lane<F>(
+    opening: F,
+    input: &InputAttachment,
+) -> Result<SessionLane, LaneTerminal>
+where
+    F: std::future::Future<Output = Result<SessionLane, LaneTerminal>>,
+{
+    tokio::pin!(opening);
+    let mut retry = tokio::time::interval(INPUT_RETRY);
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        if input.failure_notice().is_some() || input.closed.load(Ordering::Acquire) {
+            return Err(input_failure_terminal());
         }
+        let (count, _, oldest_ms) = input.budget_state();
+        if count > 0
+            && oldest_ms != 0
+            && input.milliseconds(Instant::now()).saturating_sub(oldest_ms)
+                > arcen_input::INPUT_BACKLOG_MAX_AGE.as_millis() as u64
+        {
+            input.fail(InputFailure::Stale);
+            return Err(input_failure_terminal());
+        }
+        tokio::select! {
+            () = input.wake.notified() => {}
+            _ = retry.tick(), if count > 0 => {}
+            result = &mut opening => {
+                if input.failure_notice().is_some() {
+                    return Err(input_failure_terminal());
+                }
+                return result;
+            }
+        }
+    }
+}
+
+async fn stop_input_worker(
+    lanes: &LaneConnection,
+    input: &InputAttachment,
+    outbox: &mut arcen_input::InputLaneOutbox,
+    events: &PeerEventSender,
+    ended: &mpsc::Sender<LaneTerminal>,
+    terminal: LaneTerminal,
+) {
+    if let Some(notice) = input.failure_notice() {
+        outbox.reset_at(Instant::now());
+        events.send_latest(SessionEvent::ConnectionStatusHint(Some(notice.to_owned())));
+    }
+    let terminal = match terminal {
+        terminal @ (LaneTerminal::ConnectionLost(Some(_))
+        | LaneTerminal::Ended(LaneEndReason::ConnectionEnded(_))) => terminal,
+        other => lanes.ended().map_or(other, LaneTerminal::Ended),
+    };
+    report_end(ended, LaneRole::InputCursor, terminal).await;
+}
+
+fn uncertain_input_exit(
+    lanes: &LaneConnection,
+    exit: &arcen_transport::quic::LaneExit,
+) -> LaneTerminal {
+    match exit {
+        arcen_transport::quic::LaneExit::ConnectionLost {
+            mismatch: Some(mismatch),
+        } => LaneTerminal::ConnectionLost(Some(*mismatch)),
+        arcen_transport::quic::LaneExit::ConnectionLost { mismatch: None } => lanes
+            .close_cause()
+            .map_or(LaneTerminal::ConnectionLost(None), |end| {
+                LaneTerminal::Ended(LaneEndReason::ConnectionEnded(end))
+            }),
+        arcen_transport::quic::LaneExit::Failed {
+            action: arcen_transport::lanes::LaneRecoveryAction::EndAttachment { reason, .. },
+            ..
+        } => LaneTerminal::Ended(*reason),
+        _ => input_failure_terminal(),
     }
 }
 
@@ -687,34 +1054,51 @@ fn flush_input(
 /// input keeps flowing meanwhile.
 async fn input_lane_worker(
     lanes: LaneConnection,
-    mut input: mpsc::UnboundedReceiver<Value>,
+    input: Arc<InputAttachment>,
     events: PeerEventSender,
     ended: mpsc::Sender<LaneTerminal>,
 ) {
-    let mut lane = match open_session_lane(&lanes, LaneRole::InputCursor).await {
-        Ok(lane) => lane,
-        Err(terminal) => {
-            report_end(&ended, LaneRole::InputCursor, terminal).await;
-            return;
-        }
+    let Some(mut incoming) = input.take_receiver() else {
+        input.fail(InputFailure::Writer);
+        report_end(&ended, LaneRole::InputCursor, input_failure_terminal()).await;
+        return;
     };
+    let _worker_close = InputWorkerClose(Arc::clone(&input));
     let mut outbox = arcen_input::InputLaneOutbox::default();
+    let mut lane =
+        match await_input_lane(open_session_lane(&lanes, LaneRole::InputCursor), &input).await {
+            Ok(lane) => lane,
+            Err(terminal) => {
+                stop_input_worker(&lanes, &input, &mut outbox, &events, &ended, terminal).await;
+                return;
+            }
+        };
     let mut retry = tokio::time::interval(INPUT_RETRY);
     retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut lane_sent_baseline = input.sent.load(Ordering::Acquire);
     // A host message or cursor image the worker had no room for yet.
     let mut held: Option<(SessionEvent, usize)> = None;
     loop {
         tokio::select! {
-            biased;
-            value = input.recv() => {
-                let Some(value) = value else {
+            () = input.wake.notified() => {
+                if input.failure_notice().is_some() || input.closed.load(Ordering::Acquire) {
+                    stop_input_worker(&lanes, &input, &mut outbox, &events, &ended, input_failure_terminal()).await;
+                    return;
+                }
+            }
+            stamped = incoming.recv() => {
+                let Some(stamped) = stamped else {
                     lane.sender.finish();
                     return;
                 };
-                let resets = outbox.backlog_resets();
-                outbox.push(value);
-                note_backlog_reset(&outbox, resets);
-                flush_input(&lane.sender, &mut outbox);
+                if !input.admit_stamped(&mut outbox, stamped) {
+                    stop_input_worker(&lanes, &input, &mut outbox, &events, &ended, input_failure_terminal()).await;
+                    return;
+                }
+                if !input.flush(&lane.sender, &mut outbox) {
+                    stop_input_worker(&lanes, &input, &mut outbox, &events, &ended, input_failure_terminal()).await;
+                    return;
+                }
             }
             () = events.room(), if held.is_some() => {
                 if let Some((event, bytes)) = held.take() {
@@ -748,7 +1132,23 @@ async fn input_lane_worker(
                     events.send_cursor_position(bytes);
                 }
                 Ok(_) => {}
-                Err(exit) => match reopen_session_lane(&lanes, LaneRole::InputCursor, &exit).await {
+                Err(exit) => {
+                    if matches!(exit, arcen_transport::quic::LaneExit::ConnectionLost { .. }) {
+                        stop_input_worker(&lanes, &input, &mut outbox, &events, &ended, uncertain_input_exit(&lanes, &exit)).await;
+                        return;
+                    }
+                    let (count, _, _) = input.budget_state();
+                    let sent = input.sent.load(Ordering::Acquire) != lane_sent_baseline;
+                    if count != 0 || (sent && input.protected_seen.load(Ordering::Acquire)) {
+                        input.fail(InputFailure::Writer);
+                        stop_input_worker(&lanes, &input, &mut outbox, &events, &ended, uncertain_input_exit(&lanes, &exit)).await;
+                        return;
+                    }
+                    if sent {
+                        tracing::info!(target: crate::log_target::INPUT, "motion-only input lane replacement; old position is not replayed");
+                        outbox = arcen_input::InputLaneOutbox::default();
+                    }
+                    match await_input_lane(reopen_session_lane(&lanes, LaneRole::InputCursor, &exit), &input).await {
                     Ok(replacement) => {
                         tracing::info!(
                             target: crate::log_target::INPUT,
@@ -758,15 +1158,22 @@ async fn input_lane_worker(
                         // holds when the lane is replaced; so does the Deck.
                         events.send_cursor_lane_reset();
                         lane = replacement;
-                        flush_input(&lane.sender, &mut outbox);
+                        lane_sent_baseline = input.sent.load(Ordering::Acquire);
+                        input.protected_seen.store(false, Ordering::Release);
                     }
                     Err(terminal) => {
-                        report_end(&ended, LaneRole::InputCursor, terminal).await;
+                        stop_input_worker(&lanes, &input, &mut outbox, &events, &ended, terminal).await;
                         return;
+                    }
                     }
                 },
             },
-            _ = retry.tick(), if !outbox.is_empty() => flush_input(&lane.sender, &mut outbox),
+            _ = retry.tick(), if !outbox.is_empty() || input.failure_notice().is_some() => {
+                if !input.flush(&lane.sender, &mut outbox) {
+                    stop_input_worker(&lanes, &input, &mut outbox, &events, &ended, input_failure_terminal()).await;
+                    return;
+                }
+            },
         }
     }
 }
@@ -892,6 +1299,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn control_exit_errors_name_known_causes() {
+        use arcen_transport::lanes::ConnectionEnd;
+        use arcen_transport::quic::LaneExit;
+        let lost = LaneExit::ConnectionLost { mismatch: None };
+        let known = exit_error(&lost, Some(ConnectionEnd::PeerClosed { code: 7 }));
+        let WebSocketError::Io(known) = known else {
+            panic!("io error expected");
+        };
+        assert_eq!(known.kind(), std::io::ErrorKind::ConnectionAborted);
+        assert!(known.to_string().ends_with("peer_closed(7)"));
+        let WebSocketError::Io(unknown) = exit_error(&lost, None) else {
+            panic!("io error expected");
+        };
+        assert_eq!(unknown.to_string(), format!("control lane ended: {lost:?}"));
+        let mismatch = arcen_protocol::lanes::PeerTransportMismatch::LaneVersion { received: 2 };
+        let exit = LaneExit::ConnectionLost {
+            mismatch: Some(mismatch),
+        };
+        let WebSocketError::Io(error) = exit_error(&exit, Some(ConnectionEnd::IdleTimeout)) else {
+            panic!("io error expected");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        assert_eq!(error.to_string(), mismatch.message());
+    }
+
+    #[test]
     fn session_messages_round_trip_through_lane_records() {
         let messages = [
             Message::Text("{\"type\":\"health_ping\"}".to_owned()),
@@ -939,6 +1372,161 @@ mod tests {
     }
 
     const FRAME_CLIPBOARD: u8 = arcen_protocol::FrameType::Clipboard as u8;
+
+    #[test]
+    fn input_is_bounded_at_the_producer_even_before_the_lane_opens() {
+        let input = InputAttachment::default();
+        for sequence in 0..arcen_input::INPUT_BACKLOG_CAP {
+            input
+                .offer(serde_json::json!({
+                    "type": "key_event", "scan_code": 4,
+                    "pressed": sequence % 2 == 0, "sequence": sequence
+                }))
+                .unwrap();
+        }
+        assert_eq!(input.budget_state().0, arcen_input::INPUT_BACKLOG_CAP);
+        assert!(input.budget_state().1 <= arcen_input::INPUT_BACKLOG_MAX_BYTES);
+        assert!(
+            input
+                .offer(serde_json::json!({"type": "key_event", "sequence": 513}))
+                .is_err()
+        );
+        assert_eq!(
+            input.failure_notice(),
+            Some(InputFailure::Capacity.notice())
+        );
+        assert!(
+            input
+                .offer(serde_json::json!({"type": "key_event", "sequence": 514}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn producer_and_checked_outbox_share_credits_through_motion_coalescing() {
+        let input = InputAttachment::default();
+        let mut incoming = input.take_receiver().unwrap();
+        for sequence in 0..128 {
+            input
+                .offer(serde_json::json!({
+                    "type": "mouse_move", "x": sequence, "y": 2
+                }))
+                .unwrap();
+        }
+        let mut outbox = arcen_input::InputLaneOutbox::default();
+        for _ in 0..128 {
+            assert!(input.admit_stamped(&mut outbox, incoming.try_recv().unwrap()));
+            let (records, bytes, _) = input.budget_state();
+            assert!(records <= arcen_input::INPUT_BACKLOG_CAP);
+            assert!(bytes <= arcen_input::INPUT_BACKLOG_MAX_BYTES);
+        }
+        assert_eq!(outbox.len(), 1);
+        assert_eq!(input.budget_state().0, 1);
+        assert_eq!(input.budget_state().1, outbox.bytes());
+        input
+            .offer(serde_json::json!({"type": "key_event", "pressed": true}))
+            .unwrap();
+        assert!(input.admit_stamped(&mut outbox, incoming.try_recv().unwrap()));
+        assert_eq!(outbox.len(), 2);
+        assert_eq!(input.budget_state().0, 2);
+        assert_eq!(outbox.front().unwrap()["type"], "mouse_move");
+        let (old_count, old_bytes) = (outbox.len(), outbox.bytes());
+        outbox.pop_front();
+        assert!(input.adjust_budget(old_count, old_bytes, outbox.len(), outbox.bytes(), None));
+        assert_eq!(outbox.front().unwrap()["type"], "key_event");
+        let (old_count, old_bytes) = (outbox.len(), outbox.bytes());
+        outbox.pop_front();
+        assert!(input.adjust_budget(old_count, old_bytes, 0, 0, None));
+        assert_eq!(input.budget_state(), (0, 0, 0));
+        input
+            .offer(serde_json::json!({"type": "key_event", "pressed": false}))
+            .unwrap();
+        assert_eq!(input.budget_state().0, 1);
+        assert_ne!(input.budget_state().2, 0, "fresh admission gets a new age");
+    }
+
+    #[test]
+    fn a_key_queued_during_reopen_marks_the_replacement_generation_when_consumed() {
+        let input = InputAttachment::default();
+        let mut incoming = input.take_receiver().unwrap();
+        let sent_before_reopen = input.sent.load(Ordering::Acquire);
+        input
+            .offer(serde_json::json!({"type": "key_event", "pressed": true}))
+            .unwrap();
+        assert!(
+            !input.protected_seen.load(Ordering::Acquire),
+            "a queued edge does not belong to the old writer generation"
+        );
+        input.protected_seen.store(false, Ordering::Release);
+        let mut outbox = arcen_input::InputLaneOutbox::default();
+        assert!(input.admit_stamped(&mut outbox, incoming.try_recv().unwrap()));
+        assert!(input.protected_seen.load(Ordering::Acquire));
+        let (old_count, old_bytes) = (outbox.len(), outbox.bytes());
+        outbox.pop_front();
+        assert!(input.adjust_budget(old_count, old_bytes, outbox.len(), outbox.bytes(), None));
+        input.sent.fetch_add(1, Ordering::Release);
+        assert_eq!(input.budget_state().0, 0);
+        assert!(
+            input.sent.load(Ordering::Acquire) != sent_before_reopen
+                && input.protected_seen.load(Ordering::Acquire),
+            "a second lane failure must not reopen after this delivered key"
+        );
+    }
+
+    #[test]
+    fn malformed_checked_region_record_has_an_explicit_failure_class() {
+        let input = InputAttachment::default();
+        let mut incoming = input.take_receiver().unwrap();
+        input
+            .offer(serde_json::json!({
+                "type": "region_pointer_motion", "region_id": "invalid"
+            }))
+            .unwrap();
+        let mut outbox = arcen_input::InputLaneOutbox::default();
+        assert!(!input.admit_stamped(&mut outbox, incoming.try_recv().unwrap()));
+        assert_eq!(
+            input.failure_notice(),
+            Some(InputFailure::Malformed.notice())
+        );
+        assert!(outbox.is_empty());
+    }
+
+    #[tokio::test]
+    async fn capacity_refusal_interrupts_a_pending_input_lane_open() {
+        let input = Arc::new(InputAttachment::default());
+        let opening = Arc::clone(&input);
+        let task = tokio::spawn(async move {
+            await_input_lane(
+                std::future::pending::<Result<SessionLane, LaneTerminal>>(),
+                &opening,
+            )
+            .await
+        });
+        for sequence in 0..arcen_input::INPUT_BACKLOG_CAP {
+            input
+                .offer(serde_json::json!({
+                    "type": "key_event", "pressed": true, "sequence": sequence
+                }))
+                .unwrap();
+        }
+        assert!(
+            input
+                .offer(serde_json::json!({"type": "key_event", "sequence": 513}))
+                .is_err()
+        );
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .unwrap()
+                .unwrap(),
+            Err(LaneTerminal::Ended(LaneEndReason::LaneExhausted(
+                LaneRole::InputCursor
+            )))
+        ));
+        let (records, bytes, _) = input.budget_state();
+        assert_eq!(records, arcen_input::INPUT_BACKLOG_CAP);
+        assert!(bytes <= arcen_input::INPUT_BACKLOG_MAX_BYTES);
+    }
 
     mod isolation {
         //! Deck-side lane isolation on a real QUIC loopback against a
@@ -1055,6 +1643,205 @@ mod tests {
             lane.split_default().0.unwrap()
         }
 
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_aged_record_interrupts_input_lane_open_without_replay() {
+            let pair = pair().await;
+            let accepted_at = Instant::now() - Duration::from_secs(3);
+            let input = Arc::new(InputAttachment {
+                epoch: accepted_at - Duration::from_secs(1),
+                ..InputAttachment::default()
+            });
+            input
+                .offer_at(
+                    serde_json::json!({"type": "key_event", "pressed": true}),
+                    accepted_at,
+                )
+                .unwrap();
+            let (events_tx, peer_events, _events) =
+                crate::runtime::session_events::session_events();
+            let (ended_tx, mut ended) = mpsc::channel(1);
+            let worker = tokio::spawn(input_lane_worker(
+                pair.deck.clone(),
+                Arc::clone(&input),
+                peer_events,
+                ended_tx,
+            ));
+            assert!(matches!(
+                tokio::time::timeout(STEP, ended.recv()).await.unwrap(),
+                Some(LaneTerminal::Ended(LaneEndReason::LaneExhausted(
+                    LaneRole::InputCursor
+                )))
+            ));
+            assert_eq!(input.failure_notice(), Some(InputFailure::Stale.notice()));
+            let _ = events_tx;
+            worker.await.unwrap();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn replacing_a_lane_after_an_accepted_edge_ends_the_attachment() {
+            let pair = pair().await;
+            let input = Arc::new(InputAttachment::default());
+            let (events_tx, peer_events, _events) =
+                crate::runtime::session_events::session_events();
+            let (ended_tx, mut ended) = mpsc::channel(1);
+            let worker = tokio::spawn(input_lane_worker(
+                pair.deck.clone(),
+                Arc::clone(&input),
+                peer_events,
+                ended_tx,
+            ));
+            let mut pier_input = SessionLane::split(
+                tokio::time::timeout(STEP, pair.pier.next_peer_lane(LaneRole::InputCursor))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            input
+                .offer(serde_json::json!({"type": "key_event", "pressed": true}))
+                .unwrap();
+            assert!(matches!(
+                tokio::time::timeout(STEP, pier_input.reader.next_record())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                SessionRecord::Text(_)
+            ));
+            pier_input.sender.finish();
+            assert!(matches!(
+                tokio::time::timeout(STEP, ended.recv()).await.unwrap(),
+                Some(LaneTerminal::Ended(LaneEndReason::LaneExhausted(
+                    LaneRole::InputCursor
+                )))
+            ));
+            assert_eq!(input.failure_notice(), Some(InputFailure::Writer.notice()));
+            let _ = events_tx;
+            worker.await.unwrap();
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn motion_only_lane_replacement_keeps_the_attachment_and_does_not_replay() {
+            let pair = pair().await;
+            let input = Arc::new(InputAttachment::default());
+            let (events_tx, peer_events, _events) =
+                crate::runtime::session_events::session_events();
+            let (ended_tx, mut ended) = mpsc::channel(1);
+            let worker = tokio::spawn(input_lane_worker(
+                pair.deck.clone(),
+                Arc::clone(&input),
+                peer_events,
+                ended_tx,
+            ));
+            let mut first = SessionLane::split(
+                tokio::time::timeout(STEP, pair.pier.next_peer_lane(LaneRole::InputCursor))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            input
+                .offer(serde_json::json!({"type": "mouse_move", "x": 1, "y": 2}))
+                .unwrap();
+            assert!(matches!(
+                tokio::time::timeout(STEP, first.reader.next_record())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                SessionRecord::Text(_)
+            ));
+            first.sender.finish();
+            let mut replacement = SessionLane::split(
+                tokio::time::timeout(STEP, pair.pier.next_peer_lane(LaneRole::InputCursor))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            input
+                .offer(serde_json::json!({"type": "mouse_move", "x": 3, "y": 4}))
+                .unwrap();
+            let SessionRecord::Text(text) =
+                tokio::time::timeout(STEP, replacement.reader.next_record())
+                    .await
+                    .unwrap()
+                    .unwrap()
+            else {
+                panic!("expected only the new movement");
+            };
+            assert_eq!(serde_json::from_str::<Value>(&text).unwrap()["x"], 3);
+            assert!(input.failure_notice().is_none());
+            assert!(matches!(
+                ended.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            let _ = events_tx;
+            worker.abort();
+            let _ = worker.await;
+        }
+
+        #[tokio::test]
+        async fn producer_does_not_wait_for_the_workers_lock() {
+            let input = Arc::new(InputAttachment::default());
+            let guard = input.receiver.lock().unwrap();
+            let producer = Arc::clone(&input);
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let thread = std::thread::spawn(move || {
+                let result = producer.offer(serde_json::json!({
+                    "type": "mouse_move", "x": 1, "y": 2
+                }));
+                done_tx.send(result).unwrap();
+            });
+            let result = done_rx.recv_timeout(Duration::from_secs(1));
+            drop(guard);
+            assert!(result.unwrap().is_ok());
+            thread.join().unwrap();
+            assert!(input.failure_notice().is_none());
+            input.close();
+            assert!(
+                input
+                    .offer(serde_json::json!({"type": "key_event", "pressed": true}))
+                    .is_err()
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn stopping_bulk_does_not_stop_input_or_control() {
+            let pair = pair().await;
+            let (media, _receiver) = incoming_media_inbox();
+            let (events_tx, peer_events, _events) =
+                crate::runtime::session_events::session_events();
+            let input = Arc::new(InputAttachment::default());
+            let workers = spawn_deck_lane_workers(
+                &pair.deck,
+                media,
+                events_tx,
+                peer_events,
+                Arc::clone(&input),
+            );
+            workers.disable_bulk();
+            tokio::time::timeout(STEP, workers.bulk_out.closed())
+                .await
+                .unwrap();
+            let mut reader = SessionLane::split(
+                tokio::time::timeout(STEP, pair.pier.next_peer_lane(LaneRole::InputCursor))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            )
+            .unwrap();
+            input
+                .offer(serde_json::json!({"type": "key_event", "pressed": true}))
+                .unwrap();
+            assert!(matches!(
+                tokio::time::timeout(STEP, reader.reader.next_record())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                SessionRecord::Text(_)
+            ));
+            assert!(pair.deck.ended().is_none(), "control connection stays live");
+        }
+
         /// Exact still image (ADR 0016 R2): fences and barriers are applied
         /// on the video lane before the access unit behind them is queued,
         /// never enter the frame queue, and name that access unit's fence;
@@ -1072,7 +1859,7 @@ mod tests {
             hub.set_accepting(true);
             let (events_tx, peer_events, _events) =
                 crate::runtime::session_events::session_events();
-            let (_input_tx, input_rx) = mpsc::unbounded_channel();
+            let input_rx = Arc::new(InputAttachment::default());
             let _workers =
                 spawn_deck_lane_workers(&pair.deck, media, events_tx, peer_events, input_rx);
             let video = open_writer(&pair.pier, LaneRole::Video).await;
@@ -1158,7 +1945,8 @@ mod tests {
             let audio_queue = receiver.audio_lane().clone();
             let (events_tx, peer_events, mut events) =
                 crate::runtime::session_events::session_events();
-            let (input_tx, input_rx) = mpsc::unbounded_channel();
+            let input_tx = Arc::new(InputAttachment::default());
+            let input_rx = Arc::clone(&input_tx);
             let workers =
                 spawn_deck_lane_workers(&pair.deck, media, events_tx, peer_events, input_rx);
 
@@ -1216,7 +2004,7 @@ mod tests {
 
                 let sent = Instant::now();
                 input_tx
-                    .send(serde_json::json!({
+                    .offer(serde_json::json!({
                         "type": "key_event",
                         "scan_code": 4,
                         "pressed": sequence % 2 == 0,
@@ -1279,7 +2067,7 @@ mod tests {
             let pair = pair().await;
             let (media, _receiver) = incoming_media_inbox();
             let (events_tx, peer_events, mut events) = session_events();
-            let (_input_tx, input_rx) = mpsc::unbounded_channel();
+            let input_rx = Arc::new(InputAttachment::default());
             let _workers =
                 spawn_deck_lane_workers(&pair.deck, media, events_tx, peer_events, input_rx);
             let pier_input = SessionLane::split(
@@ -1386,7 +2174,7 @@ mod tests {
             let (media, _receiver) = incoming_media_inbox();
             let (events_tx, peer_events, _events) =
                 crate::runtime::session_events::session_events();
-            let (_input_tx, input_rx) = mpsc::unbounded_channel();
+            let input_rx = Arc::new(InputAttachment::default());
             let mut workers =
                 spawn_deck_lane_workers(&pair.deck, media, events_tx, peer_events, input_rx);
             // The Pier fails every bulk lane the Deck opens until the role's
@@ -1428,7 +2216,7 @@ mod tests {
             let audio_queue = receiver.audio_lane().clone();
             let (events_tx, peer_events, mut events) =
                 crate::runtime::session_events::session_events();
-            let (_input_tx, input_rx) = mpsc::unbounded_channel();
+            let input_rx = Arc::new(InputAttachment::default());
             let _workers =
                 spawn_deck_lane_workers(&pair.deck, media, events_tx, peer_events, input_rx);
             let video = open_writer(&pair.pier, LaneRole::Video).await;

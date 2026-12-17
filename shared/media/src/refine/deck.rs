@@ -22,6 +22,8 @@ use arcen_protocol::refine::{
 };
 use arcen_protocol::wire::FrameType;
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// Monitors one session may refine (a peer cannot make the Deck allocate
@@ -259,8 +261,30 @@ struct PendingDigest {
     received_at: Duration,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ReadbackKey {
+    pub(super) id: u64,
+    pub(super) scope: RefineScope,
+    pub(super) level: VerificationLevel,
+    pub(super) fence: u64,
+}
+
+#[derive(Debug)]
+pub(super) struct PendingReadback {
+    pub(super) key: ReadbackKey,
+    pub(super) tracked_live: Option<Arc<AtomicBool>>,
+}
+
+impl PendingReadback {
+    pub(super) fn is_live(&self) -> bool {
+        self.tracked_live
+            .as_ref()
+            .is_none_or(|live| live.load(Ordering::Acquire))
+    }
+}
+
 /// Refinement state of one monitor.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 struct MonitorState {
     disabled: bool,
     generation: Option<Generation>,
@@ -272,6 +296,7 @@ struct MonitorState {
     clear_all: bool,
     digest: Option<PendingDigest>,
     verdict: Option<Verdict>,
+    readback: Option<PendingReadback>,
 }
 
 impl MonitorState {
@@ -286,6 +311,7 @@ impl MonitorState {
         self.clear_all = true;
         self.digest = None;
         self.verdict = None;
+        self.readback = None;
     }
 
     fn clear(&mut self) {
@@ -296,6 +322,7 @@ impl MonitorState {
         self.clear_all = true;
         self.digest = None;
         self.verdict = None;
+        self.readback = None;
     }
 
     fn visible_blocks(&self) -> u64 {
@@ -785,6 +812,14 @@ impl DeckRefineSession {
         }
         let (fence, blocks) = self.verdict_blocks(monitor_id)?;
         Some((level, fence, blocks))
+    }
+
+    pub(super) fn readback_slot(
+        &mut self,
+        monitor_id: u16,
+    ) -> Option<(RefineScope, &mut Option<PendingReadback>)> {
+        let state = self.monitors.get_mut(&monitor_id)?;
+        Some((state.generation?.scope, &mut state.readback))
     }
 
     /// The source grid and contract depth of `monitor_id`'s generation.

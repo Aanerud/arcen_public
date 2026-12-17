@@ -2189,13 +2189,19 @@ pub(crate) mod tests {
         // One session captures A; its release forgets it.
         let _ = held.complete(vec![a.clone()]);
         capture(&mut held, &wildcard);
-        assert_eq!(held.complete(Vec::new()), [a.clone()]);
+        assert_eq!(
+            held.complete(Vec::new()).as_slice(),
+            std::slice::from_ref(&a)
+        );
         held.hold(&[], Vec::new());
         assert!(held.complete(Vec::new()).is_empty());
         // A later session captures B: A's row does not come back.
         let _ = held.complete(vec![b.clone()]);
         capture(&mut held, &wildcard);
-        assert_eq!(held.complete(Vec::new()), [b.clone()]);
+        assert_eq!(
+            held.complete(Vec::new()).as_slice(),
+            std::slice::from_ref(&b)
+        );
         held.hold(&[], Vec::new());
         // Both plugged in: unknown until one leaves the listing. Neither
         // named row is on the host meanwhile; one unnamed row is.

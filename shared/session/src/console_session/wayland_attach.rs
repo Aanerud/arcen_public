@@ -31,7 +31,7 @@
 //!   session is joined afresh.
 
 use super::detached_hold::AfterDeckLeft;
-use super::{ConsoleRefusal, wayland_join::WaylandJoin};
+use super::{ConsoleRefusal, SessionLookup, session_watch::WatchStep, wayland_join::WaylandJoin};
 
 /// The product names Mutter gives the monitors it makes itself: a headless
 /// session's virtual monitor and a `ScreenCast.RecordVirtual` one.
@@ -298,6 +298,149 @@ pub const fn after_unlock(still_locked: bool) -> Result<(), ConsoleRefusal> {
 /// again and joins the same session.
 pub const AFTER_DECK_LEFT: AfterDeckLeft = AfterDeckLeft::LeaveConsole;
 
+/// Why a joined Wayland attachment ended: the one cause its launcher
+/// records. None of them ends the user's session; each leaves it locked
+/// (or, when the operating system ended it, gone).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinedEnd {
+    /// The Pier told the launcher the Deck left (it closed, or its
+    /// transport was lost: a joined session is never held for a resume).
+    DeckLeft,
+    /// A returning Deck asked to resume a session that is never held.
+    ResumeRefused,
+    /// The Pier's service is stopping.
+    ServiceStop,
+    /// Mutter closed the sharing (the session locked, or its compositor
+    /// went away).
+    SharingClosed,
+    /// A required desk is no longer private.
+    DeskPrivacyLost,
+    /// logind no longer has the session: its user signed out, or the host
+    /// is shutting down.
+    SessionEnded,
+    /// logind did not answer for long enough that the session is no longer
+    /// proved the account's: it is locked, not ended.
+    SessionUnproven,
+}
+
+impl JoinedEnd {
+    /// Every cause, for references and tests.
+    pub const ALL: [Self; 7] = [
+        Self::DeckLeft,
+        Self::ResumeRefused,
+        Self::ServiceStop,
+        Self::SharingClosed,
+        Self::DeskPrivacyLost,
+        Self::SessionEnded,
+        Self::SessionUnproven,
+    ];
+
+    /// Stable token for logs.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::DeckLeft => "deck_left",
+            Self::ResumeRefused => "resume_refused",
+            Self::ServiceStop => "service_stop",
+            Self::SharingClosed => "sharing_closed",
+            Self::DeskPrivacyLost => "desk_privacy_lost",
+            Self::SessionEnded => "session_ended",
+            Self::SessionUnproven => "session_unproven",
+        }
+    }
+
+    /// The end a launcher's watch over the session found; `None` while it
+    /// holds.
+    #[must_use]
+    pub const fn of_watch(step: WatchStep) -> Option<Self> {
+        match step {
+            WatchStep::Hold => None,
+            WatchStep::Ended => Some(Self::SessionEnded),
+            WatchStep::HandBack => Some(Self::SessionUnproven),
+        }
+    }
+
+    /// Whether the operating system, not the Deck or the Pier, ended the
+    /// attachment by ending the session.
+    #[must_use]
+    pub const fn operating_system_ended_it(self) -> bool {
+        matches!(self, Self::SessionEnded)
+    }
+}
+
+/// What logind's answer about a joined session means for anything read
+/// from it later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JoinedSessionState {
+    /// Still the session that was joined: same id, owner and leader.
+    Same,
+    /// logind no longer has it, or it is closing: it was ended (its user
+    /// signed out, or the host is shutting down).
+    Ended,
+    /// Another session now holds the id or the account: not the one that
+    /// was joined.
+    Replaced,
+    /// logind did not answer: nothing is concluded.
+    Unanswered,
+}
+
+/// [`JoinedSessionState`] from logind's answer about `session`, which was
+/// joined as `uid`'s with process `leader`.
+#[must_use]
+pub fn joined_session_state(
+    lookup: SessionLookup<'_>,
+    session: &str,
+    uid: u32,
+    leader: u32,
+) -> JoinedSessionState {
+    match lookup {
+        SessionLookup::Unknown => JoinedSessionState::Ended,
+        SessionLookup::Failed => JoinedSessionState::Unanswered,
+        // Identity first: a closing session that is not the one joined says
+        // nothing about the one that was.
+        SessionLookup::Known { fact, .. }
+            if fact.id != session || fact.uid != uid || fact.leader != leader =>
+        {
+            JoinedSessionState::Replaced
+        }
+        SessionLookup::Known { fact, .. } if fact.state == "closing" => JoinedSessionState::Ended,
+        SessionLookup::Known { .. } => JoinedSessionState::Same,
+    }
+}
+
+/// What one look at a joined session means for a claim that its user signed
+/// out (the operating system ended it under the Deck).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignOutLook {
+    /// logind proved the joined session ended.
+    Proved,
+    /// The session was replaced: not this session's end, and never a
+    /// sign-out claim.
+    NotSignOut,
+    /// Not proved yet: logind still shows the session (it may lag a
+    /// compositor that just went away) or did not answer. Look again until
+    /// the budget is spent; a failed look is never a sign-out.
+    KeepLooking,
+}
+
+/// [`SignOutLook`] for one look at the joined session.
+#[must_use]
+pub const fn sign_out_look(state: JoinedSessionState) -> SignOutLook {
+    match state {
+        JoinedSessionState::Ended => SignOutLook::Proved,
+        JoinedSessionState::Replaced => SignOutLook::NotSignOut,
+        JoinedSessionState::Same | JoinedSessionState::Unanswered => SignOutLook::KeepLooking,
+    }
+}
+
+/// How long a launcher keeps looking for logind to say the session ended
+/// after its sharing closed or its watch lost it: logind can lag the
+/// compositor that went away with the session.
+pub const SIGN_OUT_SETTLE: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// How often the launcher looks again while settling.
+pub const SIGN_OUT_POLL: std::time::Duration = std::time::Duration::from_millis(250);
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -456,5 +599,115 @@ mod tests {
         );
         assert_eq!(after_unlock(false), Ok(()));
         assert_eq!(after_unlock(true), Err(ConsoleRefusal::SessionUnreachable));
+    }
+
+    fn fact(state: &str, uid: u32, leader: u32, id: &str) -> super::super::ConsoleSessionFact {
+        super::super::ConsoleSessionFact {
+            id: id.to_owned(),
+            uid,
+            leader,
+            state: state.to_owned(),
+            ..super::super::ConsoleSessionFact::default()
+        }
+    }
+
+    #[test]
+    fn the_joined_session_is_the_same_only_while_logind_says_so() {
+        fn state(lookup: SessionLookup<'_>) -> JoinedSessionState {
+            joined_session_state(lookup, "c7", 1001, 4242)
+        }
+        let live = fact("active", 1001, 4242, "c7");
+        assert_eq!(
+            state(SessionLookup::Known {
+                fact: &live,
+                display_alive: true
+            }),
+            JoinedSessionState::Same
+        );
+        // Ended: logind has no such session, or it is closing.
+        assert_eq!(state(SessionLookup::Unknown), JoinedSessionState::Ended);
+        let closing = fact("closing", 1001, 4242, "c7");
+        assert_eq!(
+            state(SessionLookup::Known {
+                fact: &closing,
+                display_alive: true
+            }),
+            JoinedSessionState::Ended
+        );
+        // A later session under a reused id, or another account's.
+        for replaced in [
+            fact("active", 1001, 4243, "c7"),
+            fact("active", 1002, 4242, "c7"),
+            fact("active", 1001, 4242, "c8"),
+        ] {
+            assert_eq!(
+                state(SessionLookup::Known {
+                    fact: &replaced,
+                    display_alive: true
+                }),
+                JoinedSessionState::Replaced
+            );
+        }
+        // logind not answering concludes nothing about the session.
+        assert_eq!(state(SessionLookup::Failed), JoinedSessionState::Unanswered);
+    }
+
+    #[test]
+    fn sign_out_network_loss_and_a_service_stop_are_told_apart() {
+        // The launcher's watch: logind losing the session is an end the
+        // operating system caused; logind going quiet is not an end at all.
+        assert_eq!(JoinedEnd::of_watch(WatchStep::Hold), None);
+        let signed_out = JoinedEnd::of_watch(WatchStep::Ended).expect("ended");
+        assert!(signed_out.operating_system_ended_it());
+        let unproven = JoinedEnd::of_watch(WatchStep::HandBack).expect("hand back");
+        assert!(!unproven.operating_system_ended_it());
+        // A Deck that left (it closed, or its network was lost) and a
+        // service that is stopping never claim the operating system ended
+        // the session.
+        for end in JoinedEnd::ALL {
+            assert_eq!(
+                end.operating_system_ended_it(),
+                end == JoinedEnd::SessionEnded,
+                "{}",
+                end.token()
+            );
+        }
+        let mut tokens = JoinedEnd::ALL.map(JoinedEnd::token).to_vec();
+        tokens.sort_unstable();
+        tokens.dedup();
+        assert_eq!(tokens.len(), JoinedEnd::ALL.len());
+    }
+
+    #[test]
+    fn a_closing_session_that_is_not_the_one_joined_is_not_its_end() {
+        let other = fact("closing", 1001, 9999, "c7");
+        assert_eq!(
+            joined_session_state(
+                SessionLookup::Known {
+                    fact: &other,
+                    display_alive: true
+                },
+                "c7",
+                1001,
+                4242
+            ),
+            JoinedSessionState::Replaced
+        );
+    }
+
+    #[test]
+    fn only_a_proved_end_is_a_sign_out_and_a_failed_look_never_is() {
+        assert_eq!(
+            sign_out_look(JoinedSessionState::Ended),
+            SignOutLook::Proved
+        );
+        assert_eq!(
+            sign_out_look(JoinedSessionState::Replaced),
+            SignOutLook::NotSignOut
+        );
+        for state in [JoinedSessionState::Same, JoinedSessionState::Unanswered] {
+            assert_eq!(sign_out_look(state), SignOutLook::KeepLooking);
+        }
+        assert!(SIGN_OUT_POLL < SIGN_OUT_SETTLE);
     }
 }

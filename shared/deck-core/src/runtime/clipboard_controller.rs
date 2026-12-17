@@ -473,6 +473,10 @@ mod tests {
     use crate::runtime::clipboard_session::ReceivedHostItem;
     use crate::runtime::clipboard_session::tests::take_outbound;
 
+    #[expect(
+        clippy::struct_excessive_bools,
+        reason = "The fake models independent clipboard behaviors exercised by different tests"
+    )]
     #[derive(Default)]
     struct FakeState {
         token: u64,

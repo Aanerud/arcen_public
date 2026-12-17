@@ -111,7 +111,7 @@ area = "session lifetime"
 products = ["hosts/linux"]
 difference = "Only the Linux Pier has a disconnected-session idle timeout."
 earned_by = "Follows PD-002: only the Linux Pier owns the lifetime of the session it serves; Windows and macOS sessions belong to the operating system."
-code = [{ path = "hosts/linux/src/config.rs", symbol = "disconnected_idle_timeout_secs" }]
+code = [{ path = "shared/session/src/pier_config/linux.rs", symbol = "disconnected_idle_timeout_secs" }]
 config = ["hosts/linux:platform.session.disconnected_idle_timeout_secs"]
 
 [[difference]]
@@ -352,11 +352,13 @@ code = [
 id = "PD-021"
 area = "Deck depth facts"
 products = ["clients/macos", "clients/windows"]
-difference = "The facts behind \"ten bits at the glass\" (the decision drawn from them is GAP-031)."
-earned_by = "Windows: DWM composes windowed swap chains at desktop depth unless advanced colour or independent flip applies. macOS: CAMetalLayer EDR and pixel-format facts."
+difference = "The facts behind \"ten bits at the glass\". The decision drawn from them is shared: both Decks map their facts onto arcen_deck_core::present::depth::effective_output_depth and word it with screens::statistics::output_depth_row; an unknown fact is never read as proof."
+earned_by = "Windows: DWM composes windowed swap chains at desktop depth unless advanced colour or independent flip applies, and the output's bits per colour, advanced colour and DWM's composition path are read per window (DXGI GetDesc1, DisplayConfig, GetFrameStatisticsMedia). macOS: CAMetalLayer EDR and pixel-format facts prove the presenter only; scanout depth and the compositor are not reported to the Deck."
 code = [
   { path = "clients/windows/src/present/depth.rs", symbol = "DepthFacts" },
+  { path = "clients/windows/src/shell/output_depth.rs", symbol = "OutputWatch" },
   { path = "clients/macos/src/ui/video_metal_layer.rs", symbol = "setWantsExtendedDynamicRangeContent" },
+  { path = "clients/macos/src/ui/video_layer_status.rs", symbol = "output_depth_verdict" },
 ]
 
 [[difference]]
@@ -844,6 +846,21 @@ code = [
   { path = "hosts/macos/src/input/mod.rs", symbol = "doubleClickInterval" },
 ]
 
+[[difference]]
+id = "PD-058"
+area = "scroll and gesture injection"
+products = ["hosts/linux", "hosts/windows", "hosts/macos"]
+difference = "The active injector states whether pixel scrolling is native or emulated and which gestures it translates into shortcuts. A wheel fraction is never a pixel. A shortcut is not native multitouch."
+earned_by = "CoreGraphics accepts pixel scroll events and a phase, while the macOS virtual HID pointer reports wheel travel. Windows SendInput takes wheel units; Linux uinput takes relative wheel axes and Mutter RemoteDesktop takes discrete steps or continuous axis units. These APIs do not guarantee a pixel displacement in the target application."
+code = [
+  { path = "shared/input/src/host_scroll.rs", symbol = "HostScrollTranslator" },
+  { path = "hosts/linux/src/input/uinput.rs", symbol = "REL_WHEEL_HI_RES" },
+  { path = "hosts/linux/src/input/wayland.rs", symbol = "PointerAxis" },
+  { path = "hosts/windows/src/input.rs", symbol = "MOUSEEVENTF_HWHEEL" },
+  { path = "hosts/macos/src/input/mod.rs", symbol = "CGEventCreateScrollWheelEvent2" },
+]
+decision = "docs/earned-differences/ED-0007-shared-input-parity.md"
+
 [[gap]]
 id = "GAP-053"
 area = "keyboard"
@@ -884,18 +901,6 @@ code = [
 ]
 
 [[gap]]
-id = "GAP-007"
-area = "negotiation"
-products = ["hosts/windows"]
-difference = "The Windows Pier does not validate the active transport during negotiation; the Linux Pier does."
-why_open = "Diverged copies of negotiate_client_transport."
-owner = "Windows Host"
-code = [
-  { path = "hosts/linux/src/session/handshake.rs", symbol = "negotiate_client_transport" },
-  { path = "hosts/windows/src/session.rs", symbol = "negotiate_client_transport" },
-]
-
-[[gap]]
 id = "GAP-009"
 area = "multi-monitor"
 products = ["hosts/linux", "hosts/windows", "hosts/macos"]
@@ -921,7 +926,7 @@ id = "GAP-017"
 area = "time zone"
 products = ["hosts/macos"]
 difference = "The macOS Pier restores the Deck's time zone through its own launchd sentinel (`ARCEN_SESSION_TZ`), not the shared durable restore lease. The session's lease removes the zone when the session ends or the agent gets SIGTERM, and a restarted Agent Helper removes a zone a crashed one left, unless something else has changed `TZ` since."
-why_open = "The restore exists; whether the difference is earned is open. The zone lives only in the account's GUI launchd domain, which ends with the session, so a durable lease may have nothing left to restore. Crash and restart recovery through the sentinel is not yet proved on a Mac; a PD row replaces this gap once it is."
+why_open = "The zone lives only in the account's GUI launchd domain, which ends with the session. Both apply and restore check ownership before changing an existing zone. Fake launchctl tests cover a later user change, a failed restore and repeated cleanup. Crash and restart recovery through the sentinel still needs a real Mac; a PD row replaces this gap once it is proved."
 owner = "macOS Host"
 code = [
   { path = "shared/session/src/restore_lease.rs" },
@@ -942,58 +947,13 @@ code = [
 ]
 
 [[gap]]
-id = "GAP-023"
-area = "Deck clipboard"
-products = ["clients/windows"]
-difference = "The Windows Deck has no paste-as-keystrokes."
-why_open = "Not implemented yet; arcen_deck_core::paste_keys is used by the macOS Deck only."
-owner = "Windows Client"
-code = [{ path = "clients/macos/src/ui/paste_keys.rs" }]
-
-[[gap]]
-id = "GAP-024"
-area = "Deck screens"
-products = ["clients/windows"]
-difference = "The Windows Deck has no connection test or colour check screen."
-why_open = "Not implemented yet; both screens are in arcen_deck_core::screens."
-owner = "Windows Client"
-code = [{ path = "clients/macos/src/ui/connection_test.rs", symbol = "ConnectionTest" }]
-
-[[gap]]
-id = "GAP-027"
-area = "Deck present"
-products = ["clients/macos", "clients/windows"]
-difference = "Video fit rounding: the macOS Deck fits, draws and maps input through the shared arcen_deck_core::present::fit::PictureRect (edges snapped to physical pixels); the Windows Deck still fits locally (VideoFit, offsets rounded only), drawing and input from that one local value."
-why_open = "The Windows Deck has not moved onto the shared picture geometry yet."
-owner = "Shared/Architecture"
-code = [{ path = "shared/deck-core/src/present/fit.rs" }, { path = "clients/macos/src/ui/app.rs" }, { path = "clients/windows/src/present/composition.rs" }]
-
-[[gap]]
-id = "GAP-054"
-area = "Deck input"
-products = ["clients/macos"]
-difference = "The macOS Deck's secondary Match My Layout windows gather a trackpad into whole notches (arcen_input::deck_wheel) even for a host that takes precise scroll; the Windows Deck sends precise, phased scroll from every session window."
-why_open = "Not an OS limit: egui gives every viewport its own MouseWheel events with their phases. A secondary viewport still reads egui's smoothed delta (dispatch_secondary_scroll) into an accumulator built for notches; sending its Point events needs a per-viewport precise send through the region runtime and that monitor's own point-to-pixel scale."
-owner = "macOS Client"
-code = [{ path = "clients/macos/src/ui/app.rs", symbol = "dispatch_secondary_scroll" }]
-
-[[gap]]
-id = "GAP-031"
-area = "Deck present"
-products = ["clients/macos", "clients/windows"]
-difference = "Each Deck decides \"ten bits at the glass\" from its depth facts in its own code."
-why_open = "The facts are earned (PD-021); the decision is portable."
-owner = "Shared/Architecture"
-code = [{ path = "clients/windows/src/present/depth.rs", symbol = "EffectiveDepth" }]
-
-[[gap]]
 id = "GAP-032"
 area = "Deck diagnostics"
 products = ["clients/windows"]
-difference = "Debug switches (ARCEN_SHOW_STREAM_STATS, ARCEN_SHOW_LOSSLESS_TILES) exist only on the macOS Deck."
-why_open = "Minor; no OS reason."
+difference = "The Windows Deck draws Stream Statistics (Session menu, or --connect with stats) and the Lossless Tile View, and honours ARCEN_SHOW_STREAM_STATS and ARCEN_SHOW_LOSSLESS_TILES in developer builds like the macOS Deck; it does not draw the Connection Health overlay, whose Session menu item is greyed and says \"(not on Windows yet)\"."
+why_open = "Not implemented yet: the shared health overlay text (screens::statistics::health_overlay_text) needs about thirty facts the Windows shell has not been wired to supply; no OS reason."
 owner = "Windows Client"
-code = [{ path = "clients/macos/src/ui/app.rs", symbol = "ARCEN_SHOW_STREAM_STATS" }]
+code = [{ path = "clients/macos/src/ui/app.rs", symbol = "paint_health_overlay" }]
 
 [[gap]]
 id = "GAP-035"
@@ -1010,11 +970,14 @@ code = [
 [[gap]]
 id = "GAP-040"
 area = "support bundle"
-products = ["hosts/linux", "hosts/windows", "hosts/macos"]
-difference = "A Deck's support bundle can include its crash reports when asked (Settings checkbox, `--include-crash-dumps`); a Pier records the request as `crash_reports_not_collected` and includes none."
-why_open = "Each OS keeps a Pier's crash reports where the Pier can read them (systemd-coredump, WER LocalDumps, DiagnosticReports); only that source adapter is OS-specific. The opt-in, the manifest record and the scrubbing are shared."
+products = ["hosts/linux", "hosts/windows"]
+difference = "A Deck's support bundle can include its crash reports when asked (Settings checkbox, `--include-crash-dumps`). The macOS Pier does so for its own system-wide diagnostic reports: the newest three `.ips` reports of the service and the login-window agent, rebuilt from an allowlist of stack, exception and image fields (shared `PierCrashSource`, `sanitize_diagnostic_report`); a user's own agent reports are not read. The Linux and Windows Piers record the request as `crash_reports_not_collected` and include none."
+why_open = "Not implemented yet, because no source there is proved free of process memory. systemd-coredump keeps whole-process cores, which can hold a sign-in password; the Windows Pier's installer sets no stack-only WER LocalDumps policy (the Deck's does, DumpType 1), so a dump there may too. Routes to research: `coredumpctl info` text (metadata and stack trace, no core) read through the existing journal access, and a Pier-scoped LocalDumps key with DumpType 1 (a packaging change for Release/Security) read through the shared minidump check. The opt-in, caps, eligibility and manifest record are shared; only a source adapter is missing. The macOS source is implemented and compiled, not yet qualified on hardware."
 owner = "Shared/Architecture"
-code = [{ path = "shared/observability/src/support_bundle.rs", symbol = "CrashReportsNotCollected" }]
+code = [
+  { path = "shared/observability/src/support_bundle.rs", symbol = "CrashReportsNotCollected" },
+  { path = "shared/observability/src/support_bundle/crash.rs", symbol = "PierCrashSource" },
+]
 
 [[gap]]
 id = "GAP-044"
@@ -1032,11 +995,13 @@ code = [
 id = "GAP-050"
 area = "deskside privacy"
 products = ["hosts/windows"]
-difference = "With desk privacy on (the default on every Pier), the Linux and macOS Piers make the desk dark before the session is shown (Linux blanks and grabs before GDM completes a remote sign-in; macOS before it serves the session); the Windows Pier detaches the desk's monitors from the desktop only once its session agent holds the display lease, so between a sign-in that unlocks or moves the session to the console and the detach (a few seconds) the desk's monitors show the session; and a desk whose session can only be shown on a monitor at the desk (no virtual display, the NVIDIA head is a desk monitor or a dummy plug, or another vendor's GPU NVAPI cannot describe) is served with its screens reported visible (best effort, since 0.21.3), or refused when privacy.desk is required, rather than darkened."
+difference = "The Windows Pier detaches monitors only once its agent holds the display lease. This cannot prove the desk stayed dark while signing in, unlocking or moving to the console. Required desk privacy refuses fresh sign-ins before the transition (pre_exposure_unproved). Best effort still detaches monitors where possible and keeps the warning for that attachment, even after a successful read-back."
 why_open = "Not implemented yet. Darkening a monitor is earned (GDI's SetDeviceGammaRamp silently refuses all-black ramps, per its Microsoft Learn documentation; DDC/CI power-off through VCP 0xD6 is optional per monitor, slow, and undone by the monitor's own power button; a black topmost window is drawn under the Start menu, notifications, the task switcher and the secure desktop), so the Windows Pier detaches the monitors (SetDisplayConfig under the display lease's recovery journal). Routes for the window: detach before the sign-in opens the session, as LocalSystem on the console's input desktop (the technique console_recovery already uses for restore-display --console); for the refused desks: prefer an NVIDIA head with nothing physically connected in nvapi_headless provisioning when desk privacy is on, or a supported virtual display. Proved on the lab vGPU guest only (a head reporting itself physically connected detached and restored after the Deck left and after the session agent was killed); not on a physical workstation. The GeForce-plus-virtual-display case (a negotiated display, deskside::virtual_output_instead_of, DisplayLease::detach_desk_monitors) is covered by unit tests only, not on a real PC."
 owner = "Windows Host"
 code = [
   { path = "hosts/windows/src/display.rs", symbol = "detach_desk_monitors" },
+  { path = "hosts/windows/src/session.rs", symbol = "admit_desk_before_transition" },
+  { path = "hosts/windows/src/deskside.rs", symbol = "admit_before_transition" },
   { path = "hosts/windows/src/deskside.rs", symbol = "virtual_output_instead_of" },
   { path = "hosts/windows/src/deskside.rs", symbol = "prove_desk_dark" },
   { path = "shared/session/src/console_session/desk_privacy.rs", symbol = "desk_outputs_dark" },
@@ -1046,12 +1011,38 @@ code = [
 id = "GAP-051"
 area = "deskside privacy"
 products = ["hosts/windows"]
-difference = "While a Deck is attached with desk privacy on, the Linux Pier blocks every input device a person at the desk can drive the desktop with (keyboards, mice, touchpads, tablets, touch screens: EVIOCGRAB) and the macOS Pier every event its own process did not post; the Windows Pier's low-level hooks (WH_KEYBOARD_LL, WH_MOUSE_LL) block the desk's keyboard and mouse only, so a pen tablet or touch screen at the desk still reaches the session through WM_POINTER."
+difference = "The Windows Pier's low-level keyboard and mouse hooks (WH_KEYBOARD_LL, WH_MOUSE_LL) do not block desk pen or touch input through WM_POINTER. A successful hook probe never establishes complete coverage. Best effort reports the shortfall while continuing to monitor the hooks. Required privacy must refuse without proof of all local input as well as prior screen protection (GAP-050)."
 why_open = "Not implemented yet. Low-level hooks do not see pointer (pen and touch) input on Windows; the routes considered are taking the desk's HID digitizers (disable or exclusive open while attached, re-enabled on detach and by the display watchdog's recovery) or a pointer-input redirection of the console session. Neither is built; the lab Windows Pier has no desk pen or touch screen to prove either on. Desk privacy's default proves the hook thread with the keyboard canary (InputHookGuard::install_keyboard_proved); blocking a physical desk mouse is unit-tested, not lab-proven (the lab Pier has no desk mouse). The mouse hook is given only the low 32 bits of an event's dwExtraInfo, so Arcen's injection markers are 32-bit: through 0.20.8 a 64-bit marker made the hook swallow every move, button and wheel a Deck sent (no pointer, no clicks), which an earlier note here misread as Windows never calling WH_MOUSE_LL for an injected move."
 owner = "Windows Host"
 code = [
   { path = "hosts/windows/src/deskside.rs", symbol = "InputHookGuard" },
+  { path = "hosts/windows/src/deskside.rs", symbol = "coverage_after_live_probe" },
   { path = "hosts/windows/src/input.rs", symbol = "InjectSyntheticPointerInput" },
+]
+
+[[gap]]
+id = "GAP-087"
+area = "deskside privacy"
+products = ["hosts/macos"]
+difference = "The preview's event tap is not proof that every desk pen and touch device is blocked. At the login window the Pier also lacks proof that the desk stays dark through sign-in. The default warns and continues; required privacy refuses before streaming."
+why_open = "Qualify local digitizer enumeration and hot-plug observation alongside the event tap, including pen and touch input on a physical Mac. Prove the display and input protections across a login-window hand-over separately. A successful filter installation or a later dark display cannot replace either observation."
+owner = "macOS Host"
+code = [
+  { path = "hosts/macos/src/desk_privacy.rs", symbol = "admit_before_exposure" },
+  { path = "shared/session/src/console_session/desk_privacy.rs", symbol = "LocalInputCoverage" },
+]
+
+[[gap]]
+id = "GAP-088"
+area = "session model"
+products = ["hosts/macos"]
+difference = "The Windows Pier serves whichever session WTS reports on the console (WTSGetActiveConsoleSessionId), including after a local user switch. The macOS Pier does not support fast user switching: when the console user record names the login window while a signed-in session is still on the console, it refuses every Deck with console_sessions_unreadable instead of relaying it to a desktop."
+why_open = "Not an OS limit: macOS reports each session's console state (SessionInfo, kCGSSessionOnConsoleKey), but the preview has no qualified routing for a switched-out session's agent, its lock or its displays (#993). Unsupported for now and documented in packaging/macos/README.md. Closed when the macOS Pier routes, locks and restores a fast-user-switched session on a physical Mac, or when this decision is recorded in an ADR."
+owner = "macOS Host"
+code = [
+  { path = "hosts/macos/src/console.rs", symbol = "pub fn contradicting_console_session(" },
+  { path = "hosts/windows/src/windows_session.rs", symbol = "WTSGetActiveConsoleSessionId" },
+  { path = "shared/session/src/console_session/mod.rs", symbol = "SessionsUnreadable" },
 ]
 
 [[gap]]
@@ -1077,23 +1068,17 @@ owner = "Shared/Architecture"
 code = [{ path = "shared/session/src/console_session/foreign_service.rs", symbol = "ConsoleNotice" }]
 
 [[gap]]
-id = "GAP-055"
-area = "observability"
-products = ["hosts/macos"]
-difference = "The Linux and Windows Piers write a service-wide HEALTH_SNAPSHOT each minute, the worst state any session committed (shared `ServiceHealth`; the Windows broker hears it from its session agents); the macOS Pier writes only each stream's own snapshot, from its own frame-rate verdict."
-why_open = "Not implemented yet: the macOS stream runs the shared SessionHealth (HealthStatsReporter), but its committed state is not passed out of HealthStatsReporter::report, and the network service has no ServiceHealth and no agent relay message to hear it, as the Windows broker does."
-owner = "macOS Host"
-code = [{ path = "hosts/macos/src/stream.rs", symbol = "emit_health_snapshot" }]
-
-[[gap]]
 id = "GAP-057"
 area = "session lifecycle"
-products = ["hosts/windows"]
-difference = "When the operating system signs the session out or shuts down under a live Deck, the Windows Pier writes the session's end (`signed_out`, `host_shutdown`) and its service stop (`host_shutdown`) within the shared `host_shutdown` budget: the agent from a hidden window's WM_ENDSESSION, the service from PRESHUTDOWN with a bounded drain. The Linux and macOS Piers have not adopted the shared contract."
-why_open = "Not audited yet on Linux and macOS: whether a Pier there records a session the operating system ends under a live Deck (systemd's stop of the Pier and logind's end of the user session at shutdown; launchd and loginwindow on macOS) is unproven. Each would use the same `StopCause`, `DrainDeadline` and `SessionTally`."
+products = ["hosts/linux", "hosts/windows", "hosts/macos"]
+difference = "Windows receives WM_ENDSESSION and PRESHUTDOWN. Linux observes logind for the joined session and systemd for shutdown. The Mac service treats SIGTERM as a requested stop; the desktop agent reports an interrupted stream as failed, not a guessed sign-out or shutdown. The Piers share shutdown budgets, not a fabricated common OS signal."
+why_open = "Verify end records and hand-back during real Linux sign-out and shutdown, including a concurrent capture exit. On macOS neither launchd's SIGTERM nor NSWorkspace.willPowerOffNotification distinguishes logout from power-off for this agent. Investigate a native quit-reason source and qualify it separately. Check for exactly one end under simultaneous Deck departure and agent stop."
 owner = "Shared/Architecture"
 code = [
   { path = "shared/session/src/host_shutdown.rs", symbol = "SessionTally" },
+  { path = "hosts/linux/src/stop_cause.rs", symbol = "StopCause" },
+  { path = "hosts/linux/src/session/launcher.rs", symbol = "confirm_sign_out" },
+  { path = "hosts/macos/src/main.rs", symbol = "StreamingAttachments" },
   { path = "hosts/windows/src/session_end.rs", symbol = "WM_ENDSESSION" },
   { path = "hosts/windows/src/service.rs", symbol = "SERVICE_CONTROL_PRESHUTDOWN" },
 ]
@@ -1102,17 +1087,20 @@ code = [
 id = "GAP-060"
 area = "displays"
 products = ["hosts/linux"]
-difference = "The Windows and macOS Piers, and the Linux Pier on an Xorg console, read their displays before and after a Deck and print them with `arcen-pier diagnose displays`; on a GNOME Wayland console (Mutter virtual monitors) the Linux Pier reads neither, so that restore is not proved and the command reports that a Wayland console is not read yet."
-why_open = "Not implemented yet: Mutter's `org.gnome.Mutter.DisplayConfig.GetCurrentState` reports each monitor's mode, refresh, scale, transform, primary and colour mode; a reader would fill the same shared `DisplayTruth`."
+difference = "On a joined GNOME Wayland console the Linux Pier reads Mutter's DisplayConfig.GetCurrentState before and after the attachment and for diagnose displays. It compares the readings without applying a layout. Missing or stale observations do not prove a match."
+why_open = "Qualify the read-back on a physical GNOME desk, including locked hand-back, display hot-plug, a compositor replacement and an interrupted attachment. Reading a joined console does not prove restoration of a separately created virtual desktop."
 owner = "Linux Host"
-code = [{ path = "hosts/linux/src/session/diagnose.rs", symbol = "pub fn diagnose_main" }]
+code = [
+  { path = "hosts/linux/src/session/diagnose.rs", symbol = "pub fn diagnose_main" },
+  { path = "hosts/linux/src/session/console_wayland.rs", symbol = "report_displays_after" },
+]
 
 [[gap]]
 id = "GAP-061"
 area = "HID device forwarding"
 products = ["hosts/linux", "hosts/windows", "hosts/macos", "clients/macos", "clients/windows"]
-difference = "The Linux and Windows Piers forward HID devices that are not pen tablets (ADR 0030): on by default (usb.passthrough absent or enabled; disabled turns it off with Native tablet, arcen_session::pier_config::UsbPassthroughPolicy), several at once, each attached and given back on its own over the per-device records (usb_hard_devices_v1: usb_device_attach, usb_device_detach, usb_device_result). The Linux Pier does so on every session with a user, the joined console included (arcen_usb_bridge::admit_forwarded_session, BridgeSeat::Forwarded); the Windows Pier through usbip-win2, which its installer installs, while the session owns the console unlocked (arcen_usb_bridge::windows_usbip). The macOS Pier does not advertise usb_hid_forward_v1 or usb_hard_devices_v1 yet, so a Deck offers it its tablet alone, as before. Neither Deck's USB component captures a device that is not a tablet yet (DeckServices::start_usb_device_responder refuses). The decisions are shared: the classifier and the HID view (arcen_usb_bridge::classify_captured_device, classify_claimed_device, HidView), the guard's report-descriptor re-check, the policy (UsbPassthroughPolicy::hid_forward_policy, on by default), the route rule that a Windows Pier presents no digitizer or pointer (ForwardRoute::WindowsUsbip, HidPublishPolicy::NoPointers), the capabilities and records (arcen_protocol::messages), the Deck's device list and session set (arcen_deck_core::hid_devices, runtime::usb::UsbDevices)."
-why_open = "Not implemented yet on the other products. The macOS Pier its publish policy for the admitted classes and the per-device records; the macOS Deck's helper and the Windows Deck's USB service must capture admitted HID devices (several at once, by serial number) through start_usb_device_responder; both shells must feed usb_device_result to ForwardSession and offer Give back and Use on host. Admitting Xbox controllers (GIP and XUSB, not HID) is an open decision."
+difference = "The Linux and Windows Piers forward HID devices that are not pen tablets (ADR 0030): on by default (usb.passthrough absent or enabled; disabled turns it off with Native tablet, arcen_session::pier_config::UsbPassthroughPolicy), several at once, each attached and given back on its own over the per-device records (usb_hard_devices_v1: usb_device_attach, usb_device_detach, usb_device_result). The Linux Pier does so on every session with a user, the joined console included (arcen_usb_bridge::admit_forwarded_session, BridgeSeat::Forwarded); the Windows Pier through usbip-win2, which its installer installs, while the session owns the console unlocked (arcen_usb_bridge::windows_usbip). The macOS Pier states usb_hid_forward_v1 and usb_hard_devices_v1 in its hello when this Mac proved virtual HID and usb.passthrough is not disabled (session::forwarding_offered), and publishes admitted game controllers and vendor devices, not keyboards or pointers, as IOHIDUserDevices through a child of its entitled executable (forwarded_devices, ForwardRoute::MacosHidUserDevice, HidPublishPolicy::GameAndVendorOnly). Both Decks implement DeckServices::start_usb_device_responder: the macOS Deck through its privileged helper and the Windows Deck through its USB service (CaptureKind::Device), offered only where that component is installed and approved (forwards_usb_devices) and refused visibly by one that predates device requests. The decisions are shared: the classifier and the HID view (arcen_usb_bridge::classify_captured_device, classify_claimed_device, HidView), the guard's report-descriptor re-check, the policy (UsbPassthroughPolicy::hid_forward_policy, on by default), the route rule that a Windows Pier presents no digitizer or pointer (ForwardRoute::WindowsUsbip, HidPublishPolicy::NoPointers), the capabilities and records (arcen_protocol::messages), the Deck's device list and session set (arcen_deck_core::hid_devices, runtime::usb::UsbDevices)."
+why_open = "Implemented and offered, not accepted or qualified: no run on hardware is recorded for the macOS Pier's forwarded devices, for either Deck capturing a device that is not a tablet, or for the pairs between them. An offer depends on a runtime proof (the Mac has the virtual-HID entitlement) and on a Deck component that is installed and approved, which a symbol does not show. The macOS Pier's hello offer is pinned by test (session::tests::the_hello_offers_device_forwarding_only_where_virtual_hid_is_proved); a Deck's offer is not tested without its component. Admitting Xbox controllers (GIP and XUSB, not HID) is an open decision."
 owner = "Shared/Architecture"
 code = [
   { path = "shared/usb-bridge/src/hid_admission.rs", symbol = "pub fn classify_captured_device" },
@@ -1389,7 +1377,7 @@ status = { "hosts/linux" = "present", "hosts/windows" = "present", "hosts/macos"
 id = "service_health_snapshot"
 description = "Writes the service's minute HEALTH_SNAPSHOT from its sessions' committed health"
 proof = 'ServiceHealth\b'
-status = { "hosts/linux" = "present", "hosts/windows" = "present", "hosts/macos" = "GAP-055" }
+status = { "hosts/linux" = "present", "hosts/windows" = "present", "hosts/macos" = "present" }
 
 [[capability]]
 id = "direct_resume"
@@ -1481,19 +1469,19 @@ status = { "clients/macos" = "present", "clients/windows" = "present" }
 id = "deck_paste_keys"
 description = "Paste as keystrokes"
 proof = 'paste_keys'
-status = { "clients/macos" = "present", "clients/windows" = "GAP-023" }
+status = { "clients/macos" = "present", "clients/windows" = "present" }
 
 [[capability]]
 id = "deck_connection_test"
 description = "Connection test screen"
 proof = 'screens::connection_test'
-status = { "clients/macos" = "present", "clients/windows" = "GAP-024" }
+status = { "clients/macos" = "present", "clients/windows" = "present" }
 
 [[capability]]
 id = "deck_colour_check"
 description = "Colour check screen"
 proof = 'colour_check::'
-status = { "clients/macos" = "present", "clients/windows" = "GAP-024" }
+status = { "clients/macos" = "present", "clients/windows" = "present" }
 
 [[capability]]
 id = "stranded_window_repatriation"
@@ -1521,8 +1509,8 @@ status = { "clients/macos" = "present", "clients/windows" = "present" }
 
 [[capability]]
 id = "deck_shared_wheel"
-description = "Wheel accumulation through arcen_input::deck_wheel"
-proof = 'deck_wheel'
+description = "Shared wheel accumulation through WindowScroll on macOS and WheelAccumulator on Windows"
+proofs = { "clients/macos" = 'WindowScroll::for_host\(', "clients/windows" = 'WheelAccumulator::new\(' }
 status = { "clients/macos" = "present", "clients/windows" = "present" }
 
 [[capability]]
@@ -1535,7 +1523,7 @@ status = { "clients/macos" = "present", "clients/windows" = "present" }
 id = "deck_stream_stats"
 description = "Stream statistics debug overlay"
 proof = 'ARCEN_SHOW_STREAM_STATS'
-status = { "clients/macos" = "present", "clients/windows" = "GAP-032" }
+status = { "clients/macos" = "present", "clients/windows" = "present" }
 
 # --- Local copies of shared constants and types ---------------------------------
 
@@ -1620,6 +1608,7 @@ paths = { "clients/macos" = ["shared/deck-core/src/support_bundle"], "clients/wi
 id = "bundle_crash_reports_opt_in"
 description = "Crash reports enter a support bundle only when asked, and the manifest records the choice"
 proof = 'crash_report_choice'
+proofs = { "hosts/linux" = 'collect_pier_crash_reports', "hosts/windows" = 'collect_pier_crash_reports', "hosts/macos" = 'collect_pier_crash_reports' }
 status = { "hosts/linux" = "present", "hosts/windows" = "present", "hosts/macos" = "present", "clients/macos" = "present", "clients/windows" = "present" }
 paths = { "clients/macos" = ["shared/deck-core/src/support_bundle"], "clients/windows" = ["shared/deck-core/src/support_bundle"] }
 
@@ -1627,7 +1616,8 @@ paths = { "clients/macos" = ["shared/deck-core/src/support_bundle"], "clients/wi
 id = "bundle_crash_reports"
 description = "A support bundle can include the product's own crash reports"
 proof = 'CrashReportSource'
-status = { "hosts/linux" = "GAP-040", "hosts/windows" = "GAP-040", "hosts/macos" = "GAP-040", "clients/macos" = "present", "clients/windows" = "present" }
+status = { "hosts/linux" = "GAP-040", "hosts/windows" = "GAP-040", "hosts/macos" = "present", "clients/macos" = "present", "clients/windows" = "present" }
+proofs = { "hosts/macos" = 'PierCrashSource::DiagnosticReports' }
 paths = { "clients/macos" = ["shared/deck-core/src/support_bundle"], "clients/windows" = ["shared/deck-core/src/support_bundle"] }
 
 [[capability]]

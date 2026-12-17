@@ -94,6 +94,9 @@ pub struct ConsoleRecord {
     pub on_console: bool,
     /// The login finished (`kCGSessionLoginDoneKey`).
     pub login_done: bool,
+    /// The session is being logged out (`kCGSSessionIsLoggingOutKey`); macOS
+    /// can leave such a record behind after the logout has finished.
+    pub logging_out: bool,
 }
 
 impl ConsoleRecord {
@@ -158,6 +161,7 @@ fn record_from(fields: &std::collections::HashMap<String, String>) -> Option<Con
         unique,
         on_console: flag("kCGSSessionOnConsoleKey")?,
         login_done: flag("kCGSessionLoginDoneKey").unwrap_or(false),
+        logging_out: flag("kCGSSessionIsLoggingOutKey").unwrap_or(false),
     })
 }
 
@@ -851,11 +855,22 @@ mod tests {
                 unique: "BFBA0E99-3841-4A36-922D-7D5167443DE6".to_owned(),
                 on_console: true,
                 login_done: true,
+                logging_out: false,
             }]
         );
         assert!(!records[0].is_login_window());
         let login = parse_console_user(LOGIN_WINDOW).expect("parsed");
         assert!(login[0].is_login_window());
+    }
+
+    #[test]
+    fn the_logging_out_flag_is_read() {
+        let stale = SIGNED_IN.replace(
+            "kCGSSessionOnConsoleKey : TRUE\n",
+            "kCGSSessionOnConsoleKey : TRUE\n      kCGSSessionIsLoggingOutKey : TRUE\n",
+        );
+        assert!(parse_console_user(&stale).expect("parsed")[0].logging_out);
+        assert!(!parse_console_user(SIGNED_IN).expect("parsed")[0].logging_out);
     }
 
     #[test]

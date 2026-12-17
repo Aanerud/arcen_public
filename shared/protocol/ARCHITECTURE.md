@@ -47,7 +47,7 @@ JSON shapes it keeps.
 
 - `lib.rs` — crate root, re-exports, `#![forbid(unsafe_code)]`.
 - `messages.rs` — all wire message types, including exact clipboard-v1
-  policy/offers and negotiated input-v4 region-scoped input DTOs.
+  policy/offers and input-v5 scroll, button and gesture capabilities.
 - `region_input.rs` — dependency-free typed region pointer/pen JSON DTOs. Products
   convert their primitive wire ids/coordinates to `arcen-media` domain types;
   this crate deliberately does not depend on `arcen-media` or `arcen-input`.

@@ -145,6 +145,12 @@ pub struct OutputTruth {
     pub hdr_switch: Option<bool>,
     /// Bits per colour channel on the output's link; `None` when unknown.
     pub bits_per_channel: Option<u8>,
+    /// The logical scale the compositor runs the output at, in thousandths
+    /// (1.5 is `1500`); `None` where the OS has none or it was not read.
+    pub scale_milli: Option<u32>,
+    /// Whether the output is mirrored (a flipped transform); `None` where
+    /// the OS has none or it was not read.
+    pub flipped: Option<bool>,
 }
 
 impl OutputTruth {
@@ -164,6 +170,8 @@ impl OutputTruth {
             colour: ColourMode::Unknown,
             hdr_switch: None,
             bits_per_channel: None,
+            scale_milli: None,
+            flipped: None,
         }
     }
 
@@ -246,6 +254,18 @@ impl DisplayTruth {
                     .edid_fingerprint()
                     .unwrap_or_else(|| "unread".to_owned()),
             );
+            // Only where the OS reports them: the line every other Pier
+            // prints does not change.
+            if output.scale_milli.is_some() || output.flipped.is_some() {
+                text.pop();
+                if let Some(scale) = output.scale_milli {
+                    let _ = write!(text, " scale={}", scale_text(scale));
+                }
+                if let Some(flipped) = output.flipped {
+                    let _ = write!(text, " flipped={flipped}");
+                }
+                text.push('\n');
+            }
         }
         text
     }
@@ -329,7 +349,18 @@ fn push_output_json(json: &mut String, output: &OutputTruth) {
         }
         None => json.push_str("null"),
     }
+    if let Some(scale) = output.scale_milli {
+        let _ = write!(json, ",\"scale\":{}", scale_text(scale));
+    }
+    if let Some(flipped) = output.flipped {
+        let _ = write!(json, ",\"flipped\":{flipped}");
+    }
     json.push('}');
+}
+
+/// A scale in thousandths as a decimal (`1500` is `1.5`).
+fn scale_text(milli: u32) -> String {
+    format!("{}.{:03}", milli / 1000, milli % 1000)
 }
 
 fn push_json_string(json: &mut String, value: &str) {
@@ -448,6 +479,10 @@ pub enum DisplayField {
     HdrSwitch,
     /// Bits per colour channel.
     BitDepth,
+    /// The logical scale.
+    Scale,
+    /// Mirrored or not.
+    Flip,
 }
 
 impl DisplayField {
@@ -465,6 +500,8 @@ impl DisplayField {
             Self::Colour => "colour",
             Self::HdrSwitch => "hdr_switch",
             Self::BitDepth => "bits_per_channel",
+            Self::Scale => "scale",
+            Self::Flip => "flip",
         }
     }
 }
@@ -627,6 +664,22 @@ fn compare_output(was: &OutputTruth, now: &OutputTruth, out: &mut Vec<RestoreDif
         was.bits_per_channel,
         now.bits_per_channel,
         |bits| bits.to_string(),
+        out,
+    );
+    compare_known(
+        id,
+        DisplayField::Scale,
+        was.scale_milli,
+        now.scale_milli,
+        scale_text,
+        out,
+    );
+    compare_known(
+        id,
+        DisplayField::Flip,
+        was.flipped,
+        now.flipped,
+        |flipped| flipped.to_string(),
         out,
     );
 }
@@ -824,6 +877,149 @@ impl DisplayTruthReason {
     #[must_use]
     pub fn message(self, detail: &str) -> String {
         format!("{}: {detail}", self.code())
+    }
+}
+
+/// Why the displays of a session the Pier changes none of (a joined one)
+/// could not be read. A reading that fails proves nothing; it is never
+/// taken for "unchanged".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadFailure {
+    /// The compositor, bus or logind did not answer in time, or refused.
+    Unanswered,
+    /// The answer was not the documented display state.
+    Malformed,
+    /// The session or its compositor is not proved to be the one that was
+    /// joined.
+    Unproved,
+    /// Another process now speaks for the displays than the one that was
+    /// joined: the compositor restarted or was replaced.
+    SourceChanged,
+    /// The operating system no longer has the session (its user signed
+    /// out, or the host is shutting down).
+    SessionGone,
+}
+
+impl ReadFailure {
+    /// Stable token for logs.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Unanswered => "unanswered",
+            Self::Malformed => "malformed_reply",
+            Self::Unproved => "session_or_source_unproved",
+            Self::SourceChanged => "source_changed",
+            Self::SessionGone => "session_ended",
+        }
+    }
+}
+
+impl std::fmt::Display for ReadFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.token())
+    }
+}
+
+/// What a before/after pair of readings of a session's displays proves,
+/// when the Pier changed none of them (ADR 0025 §14).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionDisplayEvidence {
+    /// Every field both readings carry is the same.
+    Unchanged {
+        /// How many outputs were compared.
+        outputs: usize,
+    },
+    /// The displays read differently. The Pier changed none of them, so
+    /// this is the user's or the hardware's doing (a monitor plugged in, a
+    /// setting changed); nothing is restored.
+    Changed(Vec<RestoreDifference>),
+    /// The session itself ended while the Deck was attached or as it left:
+    /// there is nothing left to read, and nothing of it was the Pier's to
+    /// restore.
+    SessionEnded,
+    /// The pair cannot say.
+    NotProved(Unproved),
+}
+
+/// Why a pair of readings proves nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unproved {
+    /// The displays were not read before the Deck.
+    Before(ReadFailure),
+    /// The displays could not be read after it.
+    After(ReadFailure),
+    /// Both were read, but a field one side has, the other lacks.
+    Unread(Vec<RestoreDifference>),
+}
+
+impl SessionDisplayEvidence {
+    /// Stable token for logs.
+    #[must_use]
+    pub const fn token(&self) -> &'static str {
+        match self {
+            Self::Unchanged { .. } => "unchanged",
+            Self::Changed(_) => "changed",
+            Self::SessionEnded => "session_ended",
+            Self::NotProved(Unproved::Before(_)) => "before_unread",
+            Self::NotProved(Unproved::After(_)) => "after_unread",
+            Self::NotProved(Unproved::Unread(_)) => "fields_unread",
+        }
+    }
+}
+
+impl Unproved {
+    /// What is missing, for a log line.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Before(failure) | Self::After(failure) => failure.token().to_owned(),
+            Self::Unread(fields) => join_differences(fields),
+        }
+    }
+}
+
+/// The differences as one log field.
+#[must_use]
+pub fn join_differences(differences: &[RestoreDifference]) -> String {
+    differences
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Judges the displays of a session the Pier changed none of, read before
+/// the Deck, against those read after it.
+///
+/// A missing side proves nothing, and the session ending after a good first
+/// reading is its own outcome ([`SessionDisplayEvidence::SessionEnded`]),
+/// never a restoration failure.
+#[must_use]
+pub fn judge_session_displays(
+    before: &Result<DisplayTruth, ReadFailure>,
+    after: &Result<DisplayTruth, ReadFailure>,
+) -> SessionDisplayEvidence {
+    let (before, after) = match (before, after) {
+        (Err(failure), _) => {
+            return SessionDisplayEvidence::NotProved(Unproved::Before(*failure));
+        }
+        (Ok(_), Err(ReadFailure::SessionGone)) => return SessionDisplayEvidence::SessionEnded,
+        (Ok(_), Err(failure)) => {
+            return SessionDisplayEvidence::NotProved(Unproved::After(*failure));
+        }
+        (Ok(before), Ok(after)) => (before, after),
+    };
+    let (provable, unread): (Vec<_>, Vec<_>) = restore_differences(before, after)
+        .into_iter()
+        .partition(|difference| difference.provable);
+    if !provable.is_empty() {
+        SessionDisplayEvidence::Changed(provable)
+    } else if !unread.is_empty() {
+        SessionDisplayEvidence::NotProved(Unproved::Unread(unread))
+    } else {
+        SessionDisplayEvidence::Unchanged {
+            outputs: before.outputs.len(),
+        }
     }
 }
 
@@ -1076,6 +1272,149 @@ mod tests {
         assert_eq!(
             DisplayTruthReason::RestorePending.message("journal kept"),
             "display_restore_pending: journal kept"
+        );
+    }
+
+    fn read(truth_of: DisplayTruth) -> Result<DisplayTruth, ReadFailure> {
+        Ok(truth_of)
+    }
+
+    #[test]
+    fn displays_read_back_the_same_are_unchanged_for_a_session_nothing_changed() {
+        let before = truth(vec![output("a"), OutputTruth::new("b", "DISPLAY2")]);
+        assert_eq!(
+            judge_session_displays(&read(before.clone()), &read(before)),
+            SessionDisplayEvidence::Unchanged { outputs: 2 }
+        );
+    }
+
+    #[test]
+    fn a_monitor_moved_or_unplugged_meanwhile_is_a_change_not_a_restore() {
+        let before = truth(vec![output("a"), output("b")]);
+        let mut moved = before.clone();
+        moved.outputs[1].x = 2560;
+        let SessionDisplayEvidence::Changed(left) =
+            judge_session_displays(&read(before.clone()), &read(moved))
+        else {
+            panic!("a moved monitor is a change");
+        };
+        assert_eq!(left.len(), 1);
+        assert_eq!(
+            (left[0].output.as_str(), left[0].field),
+            ("b", DisplayField::Position)
+        );
+        let unplugged = truth(vec![output("a")]);
+        let SessionDisplayEvidence::Changed(left) =
+            judge_session_displays(&read(before), &read(unplugged))
+        else {
+            panic!("an unplugged monitor is a change");
+        };
+        assert_eq!(left[0].field, DisplayField::Present);
+    }
+
+    #[test]
+    fn a_pair_with_a_missing_side_proves_nothing_and_an_ended_session_is_its_own_outcome() {
+        let good = truth(vec![output("a")]);
+        let failures = [
+            ReadFailure::Unanswered,
+            ReadFailure::Malformed,
+            ReadFailure::Unproved,
+            ReadFailure::SourceChanged,
+            ReadFailure::SessionGone,
+        ];
+        for failure in failures {
+            // No first reading: nothing after it can be compared.
+            for after in [read(good.clone()), Err(failure)] {
+                assert_eq!(
+                    judge_session_displays(&Err(failure), &after),
+                    SessionDisplayEvidence::NotProved(Unproved::Before(failure))
+                );
+            }
+            // Stale identity, an interrupted attachment or a compositor
+            // that died leaves the second reading unmade: never unchanged.
+            let evidence = judge_session_displays(&read(good.clone()), &Err(failure));
+            if failure == ReadFailure::SessionGone {
+                assert_eq!(evidence, SessionDisplayEvidence::SessionEnded);
+            } else {
+                assert_eq!(
+                    evidence,
+                    SessionDisplayEvidence::NotProved(Unproved::After(failure))
+                );
+                assert_ne!(evidence.token(), "unchanged");
+            }
+        }
+    }
+
+    #[test]
+    fn a_field_one_side_lacks_is_unread_not_unchanged() {
+        let before = truth(vec![output("a")]);
+        let mut after = before.clone();
+        after.outputs[0].mode = None;
+        let SessionDisplayEvidence::NotProved(Unproved::Unread(fields)) =
+            judge_session_displays(&read(before), &read(after))
+        else {
+            panic!("an unread mode is not proved");
+        };
+        assert!(fields.iter().all(|difference| !difference.provable));
+        assert_eq!(fields[0].output, "a");
+        assert!(Unproved::Unread(fields).summary().contains("a mode"));
+    }
+
+    #[test]
+    fn every_read_failure_has_a_distinct_token() {
+        let mut tokens = [
+            ReadFailure::Unanswered,
+            ReadFailure::Malformed,
+            ReadFailure::Unproved,
+            ReadFailure::SourceChanged,
+            ReadFailure::SessionGone,
+        ]
+        .map(ReadFailure::token)
+        .to_vec();
+        tokens.sort_unstable();
+        tokens.dedup();
+        assert_eq!(tokens.len(), 5);
+    }
+
+    #[test]
+    fn a_scale_or_flip_change_is_a_difference_and_one_unread_side_is_not_a_match() {
+        let mut before = truth(vec![output("a")]);
+        before.outputs[0].scale_milli = Some(1500);
+        before.outputs[0].flipped = Some(false);
+        let mut after = before.clone();
+        assert!(restore_differences(&before, &after).is_empty());
+        after.outputs[0].scale_milli = Some(1000);
+        let left = restore_differences(&before, &after);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].field, DisplayField::Scale);
+        assert_eq!(
+            (left[0].before.as_str(), left[0].after.as_str()),
+            ("1.500", "1.000")
+        );
+        assert!(left[0].provable);
+        after.outputs[0].scale_milli = before.outputs[0].scale_milli;
+        after.outputs[0].flipped = Some(true);
+        let left = restore_differences(&before, &after);
+        assert_eq!(left[0].field, DisplayField::Flip);
+        // Read on one side only: not proved the same.
+        after.outputs[0].flipped = None;
+        let left = restore_differences(&before, &after);
+        assert_eq!(left.len(), 1);
+        assert!(!left[0].provable);
+        assert!(matches!(
+            judge_session_displays(&Ok(before.clone()), &Ok(after)),
+            SessionDisplayEvidence::NotProved(Unproved::Unread(_))
+        ));
+        // A Pier that reports neither is unaffected, and prints as before.
+        let plain = truth(vec![output("a")]);
+        assert!(restore_differences(&plain, &plain.clone()).is_empty());
+        assert!(!plain.to_text().contains("scale="));
+        assert!(!plain.to_json().contains("scale"));
+        assert!(before.to_text().contains("scale=1.500 flipped=false"));
+        assert!(
+            before
+                .to_json()
+                .contains("\"scale\":1.500,\"flipped\":false}")
         );
     }
 }

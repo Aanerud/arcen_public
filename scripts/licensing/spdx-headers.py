@@ -56,6 +56,7 @@ SKIP = [
     "shared/usb-bridge/fixtures/wacom-intuos5-touch-l/report-interface0.bin",
     "shared/usb-bridge/fixtures/wacom-intuos5-touch-l/report-interface1.bin",
     "shared/usb-bridge/fixtures/wacom-intuos5-touch-l/report-interface2.bin",
+    "shared/media/src/clipboard/testdata/windows-synthesised-dibv5-64x48.bin",
     # Arcen-generated H.264/H.265 test streams; annotated in REUSE.toml.
     "shared/media/tests/data/bitstream/*.264",
     "shared/media/tests/data/bitstream/*.265",

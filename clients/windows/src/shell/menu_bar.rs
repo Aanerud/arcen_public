@@ -282,8 +282,9 @@ impl MenuBar {
             return;
         };
         for (index, command) in installed.commands.iter().enumerate() {
-            // The Windows Deck has no Colour check yet.
-            let enabled = !matches!(command, MenuCommand::ToggleColourCheck)
+            // The health overlay is not drawn on Windows yet: greyed, and its
+            // title says so.
+            let enabled = !matches!(command, MenuCommand::ToggleHealth)
                 && (active || command.available_without_session());
             let flags = MF_BYCOMMAND | if enabled { MF_ENABLED } else { MF_GRAYED };
             // SAFETY: the menu belongs to this window, on its thread.

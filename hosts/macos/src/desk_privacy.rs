@@ -34,6 +34,14 @@
 //!   every 100 ms; one that stays disabled ends a required desk's session
 //!   and is reported as live input on a best-effort one, apart from the
 //!   displays' verdict.
+//! - **Before the desktop is shown:** the shared gate
+//!   (`DeskPrivacyState::admit_before_exposure`) runs once arming has proved
+//!   what it can, before the stream starts or a lock screen can take a
+//!   password ([`gate_inputs`]). Pen and touch are never proved here (an
+//!   event filter's tablet event types do not observe a local device), so
+//!   `privacy.desk = "required"` refuses on a Mac and a best-effort desk
+//!   tells its Deck that its input is not proved. The login window's sign-in
+//!   is the console transition a Deck can cause ([`sign_in_exposure`]).
 //! - **Hand-back:** the session is locked first; a panic locks it before the
 //!   displays come back. When the agent dies, the window server restores the
 //!   tables and removes the tap at once. The agent's lock guard then darkens
@@ -52,13 +60,103 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use arcen_session::console_session::desk_privacy::{
-    self, DeckInputRoute, DeskDisplayFact, DeskPrivacyRefusal, DeskPrivacyState, DeskPrivacyStatus,
-    EventPoster,
+    self, DeckDeskPrivacy, DeckInputRoute, DeskDisplayFact, DeskExposure, DeskPrivacyPlan,
+    DeskPrivacyPolicy, DeskPrivacyRefusal, DeskPrivacyState, DeskPrivacyStatus, EventPoster,
+    LocalInputCoverage, PreExposureEvidence,
 };
 
 /// The desk's privacy as it changes while held, for the stream to tell the
 /// Deck (`desk_privacy_update`).
 pub type DeskPrivacyUpdates = tokio::sync::mpsc::UnboundedReceiver<DeskPrivacyStatus>;
+
+/// What arming the desk proved before the Deck could see the session, or
+/// sign in to a locked one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArmEvidence {
+    /// The input filter started and read back enabled.
+    pub filter_enabled: bool,
+    /// Every display that goes dark read back dark.
+    pub displays_dark: bool,
+}
+
+/// The two inputs of the shared gate ([`DeskPrivacyState::admit_before_exposure`])
+/// from what arming proved.
+///
+/// This Pier never moves a desktop to the console and never unlocks one: a
+/// locked session stays locked until the person types the password at the
+/// streamed lock screen, and arming runs before the stream starts, so a
+/// dark read-back (locked or not) comes before anything the Deck can show or
+/// unlock. Input coverage stops at keyboard and mouse: an event filter at the
+/// HID tap sees who posted an event, not which device made it, so its tablet
+/// and gesture event types are not a proof that a local pen or touch device
+/// is blocked, and nothing here observes those devices.
+#[must_use]
+pub const fn gate_inputs(evidence: ArmEvidence) -> (PreExposureEvidence, LocalInputCoverage) {
+    let exposure = if evidence.displays_dark {
+        PreExposureEvidence::IsolatedBeforeTransition
+    } else {
+        PreExposureEvidence::Unproved
+    };
+    let input = if evidence.filter_enabled {
+        LocalInputCoverage::KeyboardMouseOnly
+    } else {
+        LocalInputCoverage::Unproved
+    };
+    (exposure, input)
+}
+
+/// What the hello says of the desk before anything is armed: the status of
+/// a desk the Pier does not protect as it is (`visible`, `off`, `not
+/// shown`); for a protected desk nothing is proved yet, so a pending
+/// best-effort desk says [`PENDING_STATUS`] until the real status follows as
+/// `desk_privacy_update` (arming never claims more than it read back), and a
+/// required desk the Mac cannot prove even in the best case is refused
+/// before any hello is sent.
+///
+/// # Errors
+///
+/// The refusal the shared gate returns for a required desk when everything
+/// the Mac can ever prove is proved ([`DeskPrivacyRefusal::PenTouchUnproved`]).
+pub fn hello_status(plan: DeskPrivacyPlan) -> Result<DeskPrivacyStatus, DeskPrivacyRefusal> {
+    if !plan.protects() {
+        return Ok(plan.status());
+    }
+    // Even a successful event tap can establish at most keyboard and mouse coverage.
+    DeskPrivacyState::new(plan).observe_input_coverage(LocalInputCoverage::KeyboardMouseOnly)?;
+    Ok(PENDING_STATUS)
+}
+
+/// What a best-effort desk's hello says until arming has read the desk back:
+/// not private, never a positive that nothing proved yet.
+pub const PENDING_STATUS: DeskPrivacyStatus = DeskPrivacyStatus::NotPrivate;
+
+/// The login window's sign-in is the one console transition the Deck can
+/// cause: the signed-in desktop appears at the desk when it completes. This
+/// agent runs as root in the login window's session and darkens and blocks
+/// nothing there (its only input is virtual HID, which an event filter
+/// cannot tell from the desk's), so nothing is proved before it. The shared
+/// gate refuses a required desk, and tells a best-effort Deck what is
+/// missing. A desk the Deck or the administrator turned off is unchanged.
+///
+/// # Errors
+///
+/// [`DeskPrivacyRefusal::PreExposureUnproved`] under a required desk.
+pub fn sign_in_exposure(
+    policy: DeskPrivacyPolicy,
+    deck: DeckDeskPrivacy,
+) -> Result<Option<DeskPrivacyStatus>, DeskPrivacyRefusal> {
+    let plan = policy.plan(DeskExposure::PhysicalDesk, deck);
+    if !plan.protects() {
+        return Ok(None);
+    }
+    let mut state = DeskPrivacyState::new(plan);
+    let (exposure, input) = gate_inputs(ArmEvidence {
+        filter_enabled: false,
+        displays_dark: false,
+    });
+    state.admit_before_exposure(exposure, input)?;
+    Ok(Some(state.status()))
+}
 
 /// The vendor id every virtual display this Pier creates carries.
 pub const PIER_VIRTUAL_VENDOR: u32 = 0x3456;
@@ -168,9 +266,20 @@ impl DeskPrivacy {
         // display already darkened. A best-effort desk keeps trying: the
         // watch darkens every display again each check and reports it dark
         // once it is.
-        if let Err(refusal) = darken_displays(&blanked) {
+        let dark = darken_displays(&blanked);
+        let evidence = ArmEvidence {
+            filter_enabled: privacy.filter.is_some(),
+            displays_dark: dark.is_ok(),
+        };
+        if let Err(refusal) = dark {
             state.watched(Err(refusal))?;
         }
+        // The shared gate, before the stream can show the desktop (or its
+        // lock screen take a password): a required desk whose isolation or
+        // keyboard-and-mouse and pen-and-touch coverage is not proved is
+        // refused, a best-effort one is told what is missing.
+        let (exposure, input) = gate_inputs(evidence);
+        state.admit_before_exposure(exposure, input)?;
         tell(&mut state, &updates_tx);
         let stop = Arc::clone(&privacy.stop);
         let lost = Arc::clone(&privacy.lost);
@@ -1478,6 +1587,169 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arcen_session::console_session::desk_privacy::{DeskPrivacyPlan, DeskPrivacySetting};
+
+    const PROVED: ArmEvidence = ArmEvidence {
+        filter_enabled: true,
+        displays_dark: true,
+    };
+
+    fn policy(setting: Option<DeskPrivacySetting>) -> DeskPrivacyPolicy {
+        DeskPrivacyPolicy::resolve(setting)
+    }
+
+    fn arm_result(
+        plan: DeskPrivacyPlan,
+        evidence: ArmEvidence,
+    ) -> (Result<(), DeskPrivacyRefusal>, DeskPrivacyStatus) {
+        let mut state = DeskPrivacyState::new(plan);
+        let (exposure, input) = gate_inputs(evidence);
+        let admitted = state.admit_before_exposure(exposure, input);
+        (admitted, state.status())
+    }
+
+    #[test]
+    fn arming_claims_only_what_it_read_back() {
+        assert_eq!(
+            gate_inputs(PROVED),
+            (
+                PreExposureEvidence::IsolatedBeforeTransition,
+                LocalInputCoverage::KeyboardMouseOnly
+            )
+        );
+        let lit = ArmEvidence {
+            displays_dark: false,
+            ..PROVED
+        };
+        assert_eq!(gate_inputs(lit).0, PreExposureEvidence::Unproved);
+        let unfiltered = ArmEvidence {
+            filter_enabled: false,
+            ..PROVED
+        };
+        assert_eq!(gate_inputs(unfiltered).1, LocalInputCoverage::Unproved);
+        // A tap's tablet and gesture event types never stand for pen and
+        // touch, and this Pier never reads a session as locked until
+        // isolated: only the two honest values come out.
+        for evidence in [PROVED, lit, unfiltered] {
+            let (exposure, input) = gate_inputs(evidence);
+            assert_ne!(exposure, PreExposureEvidence::LockedUntilIsolated);
+            assert_ne!(input, LocalInputCoverage::AllLocalInputs);
+        }
+    }
+
+    #[test]
+    fn a_required_desk_is_refused_while_pen_and_touch_are_unproved() {
+        assert_eq!(
+            arm_result(DeskPrivacyPlan::Required, PROVED).0,
+            Err(DeskPrivacyRefusal::PenTouchUnproved)
+        );
+        let lit = ArmEvidence {
+            displays_dark: false,
+            ..PROVED
+        };
+        assert_eq!(
+            arm_result(DeskPrivacyPlan::Required, lit).0,
+            Err(DeskPrivacyRefusal::PreExposureUnproved)
+        );
+        let nothing = ArmEvidence {
+            filter_enabled: false,
+            displays_dark: false,
+        };
+        assert_eq!(
+            arm_result(DeskPrivacyPlan::Required, nothing).0,
+            Err(DeskPrivacyRefusal::PreExposureUnproved)
+        );
+    }
+
+    #[test]
+    fn a_best_effort_desk_is_admitted_and_never_called_private_beyond_its_proof() {
+        let (admitted, status) = arm_result(DeskPrivacyPlan::BestEffort, PROVED);
+        assert_eq!(admitted, Ok(()));
+        assert_eq!(status, DeskPrivacyStatus::InputLive);
+        let nothing = ArmEvidence {
+            filter_enabled: false,
+            displays_dark: false,
+        };
+        let (admitted, status) = arm_result(DeskPrivacyPlan::BestEffort, nothing);
+        assert_eq!(admitted, Ok(()));
+        assert_eq!(status, DeskPrivacyStatus::NotPrivate);
+    }
+
+    #[test]
+    fn a_desk_that_is_off_or_not_shown_keeps_its_status() {
+        for plan in [
+            DeskPrivacyPlan::DeckVisible,
+            DeskPrivacyPlan::OperatorOff,
+            DeskPrivacyPlan::NotShown,
+        ] {
+            let nothing = ArmEvidence {
+                filter_enabled: false,
+                displays_dark: false,
+            };
+            assert_eq!(arm_result(plan, nothing), (Ok(()), plan.status()));
+        }
+    }
+
+    #[test]
+    fn a_required_desk_refuses_a_login_window_sign_in_it_cannot_isolate() {
+        let required = policy(Some(DeskPrivacySetting::Required));
+        for deck in [DeckDeskPrivacy::Private, DeckDeskPrivacy::Visible] {
+            assert_eq!(
+                sign_in_exposure(required, deck),
+                Err(DeskPrivacyRefusal::PreExposureUnproved)
+            );
+        }
+    }
+
+    #[test]
+    fn a_best_effort_login_window_tells_the_deck_the_sign_in_is_not_private() {
+        assert_eq!(
+            sign_in_exposure(policy(None), DeckDeskPrivacy::Private),
+            Ok(Some(DeskPrivacyStatus::NotPrivate))
+        );
+        assert_eq!(
+            sign_in_exposure(
+                policy(Some(DeskPrivacySetting::On)),
+                DeckDeskPrivacy::Private
+            ),
+            Ok(Some(DeskPrivacyStatus::NotPrivate))
+        );
+    }
+
+    #[test]
+    fn a_login_window_sign_in_is_unchanged_where_privacy_is_off() {
+        assert_eq!(
+            sign_in_exposure(policy(None), DeckDeskPrivacy::Visible),
+            Ok(None)
+        );
+        assert_eq!(
+            sign_in_exposure(
+                policy(Some(DeskPrivacySetting::Off)),
+                DeckDeskPrivacy::Private
+            ),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn a_pending_best_effort_hello_says_not_private_and_a_required_one_is_refused() {
+        assert_eq!(
+            hello_status(DeskPrivacyPlan::BestEffort),
+            Ok(DeskPrivacyStatus::NotPrivate)
+        );
+        assert_eq!(PENDING_STATUS, DeskPrivacyStatus::NotPrivate);
+        assert_eq!(
+            hello_status(DeskPrivacyPlan::Required),
+            Err(DeskPrivacyRefusal::PenTouchUnproved)
+        );
+        for plan in [
+            DeskPrivacyPlan::DeckVisible,
+            DeskPrivacyPlan::OperatorOff,
+            DeskPrivacyPlan::NotShown,
+        ] {
+            assert_eq!(hello_status(plan), Ok(plan.status()));
+        }
+    }
 
     #[test]
     fn only_the_pier_s_own_virtual_displays_stay_lit() {

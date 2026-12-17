@@ -1343,8 +1343,9 @@ fn configured_profile(config_path: &std::path::Path) -> arcen_telemetry::Operati
 
 /// What every process that serves a desktop reads before it starts.
 struct SessionHost {
-    /// Kept alive for the life of the process; dropping it stops the log.
-    _observability: Option<arcen_observability::InstalledObservability>,
+    /// Kept alive for the life of the process; a service flushes it before
+    /// it exits.
+    observability: Option<arcen_observability::InstalledObservability>,
     telemetry: arcen_pier_macos::observability::HostTelemetry,
     file_config: arcen_pier_macos::PierFileConfig,
 }
@@ -1444,7 +1445,7 @@ fn load_session_host(config_path: &std::path::Path) -> Result<SessionHost, ExitC
         }
     }
     Ok(SessionHost {
-        _observability: observability,
+        observability,
         telemetry,
         file_config,
     })
@@ -1618,7 +1619,7 @@ fn run_daemon(arguments: &[String], config_path: &std::path::Path) -> ExitCode {
              accounts and gives their agents a grant instead"
         );
     }
-    runtime.block_on(daemon_loop(
+    let code = runtime.block_on(daemon_loop(
         config,
         tls,
         host,
@@ -1627,7 +1628,36 @@ fn run_daemon(arguments: &[String], config_path: &std::path::Path) -> ExitCode {
         reconnect_window_secs,
         refine_allowed,
         checks_sign_in,
-    ))
+    ));
+    // The stop record is written only once it is durable, inside the part of
+    // the shutdown grant the departure leaves for it.
+    if let Some(observability) = &host_setup.observability
+        && let Err(error) = observability.flush(arcen_session::host_shutdown::STOP_RECORD_RESERVE)
+    {
+        eprintln!("daemon: structured log flush failed: {error}");
+    }
+    code
+}
+
+/// The daemon's `SIGTERM`, taken before the service listens so a stop that
+/// arrives while it starts is still recorded. Without a handler launchd's
+/// signal ends the process as it always did, with no stop record.
+fn daemon_stop_signal() -> Option<tokio::signal::unix::Signal> {
+    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .inspect_err(|error| {
+            eprintln!("daemon: no stop record on SIGTERM ({error})");
+        })
+        .ok()
+}
+
+/// Resolves when the service manager asks the daemon to stop.
+async fn daemon_stop_requested(signal: &mut Option<tokio::signal::unix::Signal>) {
+    match signal {
+        Some(signal) => {
+            let _ = signal.recv().await;
+        }
+        None => std::future::pending().await,
+    }
 }
 
 async fn daemon_loop(
@@ -1640,6 +1670,8 @@ async fn daemon_loop(
     refine_allowed: bool,
     checks_sign_in: bool,
 ) -> ExitCode {
+    let started = std::time::Instant::now();
+    let mut stop_signal = daemon_stop_signal();
     let address = match resolve_bind_addr(&host, port).await {
         Ok(address) => address,
         Err(error) => {
@@ -1708,6 +1740,24 @@ async fn daemon_loop(
         );
     }
     registry.set_telemetry(telemetry.clone());
+    // The service's minute `HEALTH_SNAPSHOT`: the worst state any attached
+    // session committed, as its agent reports it, by the rule the Linux and
+    // Windows Piers share (`ServiceHealth`).
+    tokio::spawn({
+        let registry = std::sync::Arc::clone(&registry);
+        async move {
+            let mut minute = tokio::time::interval(std::time::Duration::from_millis(
+                arcen_observability::session_health::SNAPSHOT_INTERVAL_MS,
+            ));
+            minute.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // The first tick is at once, before any session could report.
+            minute.tick().await;
+            loop {
+                minute.tick().await;
+                registry.emit_service_health_snapshot();
+            }
+        }
+    });
     // The Mach service first: it receives the agents' identity proofs.
     start_mach_service(release_signed);
     tokio::spawn(std::sync::Arc::clone(&registry).run(agent_listener));
@@ -1745,7 +1795,29 @@ async fn daemon_loop(
         }
     }
 
-    serve_decks(&listener, &registry, refine_allowed, checks_sign_in).await
+    tokio::select! {
+        code = serve_decks(&listener, &registry, refine_allowed, checks_sign_in) => code,
+        () = daemon_stop_requested(&mut stop_signal) => {
+            // A Deck's session lives in its agent, which locks the desk when
+            // the relay goes: the service ends no session and waits for none.
+            if let Some(fields) =
+                arcen_pier_macos::observability::service_stop_fields(started.elapsed())
+            {
+                telemetry.emit(
+                    arcen_telemetry::LifecycleEventKind::ServiceStop,
+                    &arcen_pier_macos::observability::SessionScope::service(
+                        arcen_telemetry::CorrelationId::from_uuid_v4_bytes(
+                            arcen_pier_macos::observability::random_correlation_bytes(),
+                        ),
+                    ),
+                    fields,
+                    arcen_telemetry::names::target::HEALTH,
+                    "service stop",
+                );
+            }
+            ExitCode::SUCCESS
+        }
+    }
 }
 
 /// Reports the served certificate and starts its lifecycle: `SIGHUP`
@@ -1852,6 +1924,24 @@ async fn serve_decks(
 /// because the sign-in and the session both run in the console user's agent.
 const RELAY_LIMIT: usize = AGENT_SIGN_IN_SLOTS;
 
+/// The console records' disagreement after fast user switching, read off the executor.
+async fn console_contradiction() -> Option<u32> {
+    tokio::task::spawn_blocking(arcen_pier_macos::console::console_contradiction)
+        .await
+        .ok()
+        .flatten()
+}
+
+fn contradiction_refusal(peer: std::net::SocketAddr, uid: u32) -> String {
+    tracing::error!(
+        target: arcen_telemetry::names::target::SESSION,
+        %peer,
+        uid,
+        "console records disagree; refusing the Deck (fast user switching is not supported)"
+    );
+    arcen_pier_macos::console::contradiction_refusal(uid)
+}
+
 /// Hands one admitted Deck to the console session's agent and relays it.
 ///
 /// A confirmed change of account (`handover`) signs the other account out
@@ -1874,14 +1964,34 @@ async fn relay_one(
         } else {
             AGENT_WAIT
         };
-        let attached = registry
-            .attach_checking(
-                arcen_pier_macos::console::console_holder,
-                &peer.to_string(),
-                wait,
-                checks_sign_in,
-            )
-            .await;
+        let attached = if let Some(uid) = console_contradiction().await {
+            Err(contradiction_refusal(peer, uid))
+        } else {
+            registry
+                .attach_checking(
+                    arcen_pier_macos::console::console_holder,
+                    &peer.to_string(),
+                    wait,
+                    checks_sign_in,
+                )
+                .await
+        };
+        // A switch during the agent wait can hand the Deck to the login window's agent.
+        let attached = match attached {
+            Ok(attached)
+                if attached.agent.kind
+                    == arcen_session::agent_relay::DesktopSessionKind::LoginWindow =>
+            {
+                match console_contradiction().await {
+                    Some(uid) => {
+                        registry.end_session(attached.session);
+                        Err(contradiction_refusal(peer, uid))
+                    }
+                    None => Ok(attached),
+                }
+            }
+            other => other,
+        };
         let attached = match attached {
             Ok(attached) => attached,
             Err(reason) => {
@@ -2300,7 +2410,59 @@ fn restore_stale_agent_timezone(reason: &str) {
     }
 }
 
-fn arm_timezone_sigterm_restore() {
+/// The end of a streaming attachment when its agent is told to stop.
+///
+/// launchd sends the agent `SIGTERM` for a stop, an uninstall, a log-out and
+/// a shutdown alike. The documented AppKit notice for the last two,
+/// `NSWorkspaceWillPowerOffNotification`, carries no `userInfo` and is posted
+/// for a log-out and for a power-off, and the Apple event that names the
+/// reason (`kAEQuitReason`: shut down, restart, log out) goes to a process
+/// that handles Apple events, which this background agent does not. So no
+/// public route tells a Pier whether the session ended by sign-out or by
+/// shutdown, and this Pier never records `signed_out` or `host_shutdown`
+/// (the shared `SessionEndedBy` classes, used where an operating-system
+/// notice names one, as on Windows).
+///
+/// What it can say is that the attachment was streaming when its agent was
+/// told to stop, which ends it. That is recorded once, as the class the
+/// shared vocabulary already has for a stream the host ended
+/// (`STOP_REASON`), before anything else is waited for and within the shared
+/// stop budget (`DrainDeadline`). The session itself is neither ended nor
+/// unlocked here: the lock guard locks it after the agent, as it does when an
+/// agent dies.
+mod agent_stop {
+    use arcen_session::console_session::stream_end::StreamEnd;
+    use arcen_session::host_shutdown::StreamingAttachments;
+
+    /// The `SESSION_END` class of an attachment its agent was told to stop.
+    /// Not `completed`, and never a sign-out or a shutdown the Pier did not
+    /// observe.
+    pub(super) const STOP_REASON: &str = StreamEnd::Failed.reason_class();
+
+    /// What a stop needs to write one streaming attachment's `SESSION_END`.
+    pub(super) struct EndRecord {
+        pub(super) telemetry: arcen_pier_macos::observability::HostTelemetry,
+        pub(super) scope: arcen_pier_macos::observability::SessionScope,
+        pub(super) started: std::time::Instant,
+        pub(super) frames: arcen_telemetry::SentFrames,
+        pub(super) summary: arcen_telemetry::SessionSummary,
+    }
+
+    /// The attachments this agent is streaming; the once-only rule and the
+    /// closed door after a stop are the shared registry's.
+    pub(super) static STREAMING: StreamingAttachments<EndRecord> = StreamingAttachments::new();
+}
+
+/// The agent's `SIGTERM`: records the end of every attachment that is
+/// streaming (`agent_stop`), before anything else is waited for and within
+/// the shared stop budget; then restores the session time zone when this is
+/// the launchd Agent Helper; then exits. The session is neither ended nor
+/// unlocked here: the lock guard locks it after the agent, as it does for an
+/// agent that dies.
+fn arm_agent_stop_handler(
+    telemetry: arcen_pier_macos::observability::HostTelemetry,
+    restore_timezone: bool,
+) {
     tokio::spawn(async move {
         let Ok(mut signal) =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -2308,30 +2470,88 @@ fn arm_timezone_sigterm_restore() {
             return;
         };
         let _ = signal.recv().await;
-        let (done, wait_done) = tokio::sync::oneshot::channel();
-        let _ = std::thread::Builder::new()
-            .name("arcen-tz-sigterm-restore".to_owned())
-            .spawn(move || {
-                let _ = done.send(
-                    arcen_pier_macos::timezone::restore_active_session_timezone_for_shutdown(),
-                );
-            });
-        match tokio::time::timeout(std::time::Duration::from_secs(2), wait_done).await {
-            Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(error))) => tracing::warn!(
-                target: arcen_telemetry::names::target::SESSION,
-                %error,
-                "could not restore active session timezone before SIGTERM exit"
-            ),
-            Ok(Err(error)) => tracing::warn!(
-                target: arcen_telemetry::names::target::SESSION,
-                %error,
-                "timezone restore task failed before SIGTERM exit"
-            ),
-            Err(_) => tracing::warn!(
-                target: arcen_telemetry::names::target::SESSION,
-                "timed out restoring active session timezone before SIGTERM exit"
-            ),
+        let stopping_since = std::time::Instant::now();
+        // The door closes and every streaming attachment is taken in one
+        // step; the records are queued here (an emit never waits), and only
+        // the flush, bounded by what is left of the shared reserve, runs on
+        // a thread of its own with its own wait.
+        let ended = agent_stop::STREAMING.begin_stop();
+        let count = ended.len();
+        for record in ended {
+            emit_session_end(
+                &record.telemetry,
+                &record.scope,
+                agent_stop::STOP_REASON,
+                record.started,
+                record.frames.count(),
+                &record.summary,
+            );
+        }
+        // Always flushed, bounded: a stream that claimed its own end just
+        // before the stop queued it in that step (`claim_end_with`), and only
+        // a flush after the door closed makes it durable before the exit.
+        {
+            let bound = arcen_session::host_shutdown::stop_record_bound(
+                stopping_since,
+                std::time::Instant::now(),
+            );
+            let (flushed, wait_flushed) = tokio::sync::oneshot::channel();
+            let _ = std::thread::Builder::new()
+                .name("arcen-agent-stop-flush".to_owned())
+                .spawn(move || {
+                    let _ = flushed.send(telemetry.flush(bound));
+                });
+            match tokio::time::timeout(bound + std::time::Duration::from_millis(250), wait_flushed)
+                .await
+            {
+                Ok(Ok(Ok(()))) if count > 0 => tracing::warn!(
+                    target: arcen_telemetry::names::target::SESSION,
+                    ended = count,
+                    reason_class = agent_stop::STOP_REASON,
+                    "the agent was told to stop with streaming attachments: their end is \
+                     recorded; the lock guard locks the session"
+                ),
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(error))) => tracing::warn!(
+                    target: arcen_telemetry::names::target::SESSION,
+                    %error,
+                    ended = count,
+                    "the end of the streaming attachments was queued but not made durable"
+                ),
+                Ok(Err(_)) | Err(_) => tracing::warn!(
+                    target: arcen_telemetry::names::target::SESSION,
+                    ended = count,
+                    "the end of the streaming attachments was queued; making it durable did \
+                     not finish before the agent exited"
+                ),
+            }
+        }
+        if restore_timezone {
+            let (done, wait_done) = tokio::sync::oneshot::channel();
+            let _ = std::thread::Builder::new()
+                .name("arcen-tz-sigterm-restore".to_owned())
+                .spawn(move || {
+                    let _ = done.send(
+                        arcen_pier_macos::timezone::restore_active_session_timezone_for_shutdown(),
+                    );
+                });
+            match tokio::time::timeout(std::time::Duration::from_secs(2), wait_done).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(error))) => tracing::warn!(
+                    target: arcen_telemetry::names::target::SESSION,
+                    %error,
+                    "could not restore active session timezone before SIGTERM exit"
+                ),
+                Ok(Err(error)) => tracing::warn!(
+                    target: arcen_telemetry::names::target::SESSION,
+                    %error,
+                    "timezone restore task failed before SIGTERM exit"
+                ),
+                Err(_) => tracing::warn!(
+                    target: arcen_telemetry::names::target::SESSION,
+                    "timed out restoring active session timezone before SIGTERM exit"
+                ),
+            }
         }
         std::process::exit(0);
     });
@@ -2350,9 +2570,10 @@ async fn agent_loop(
     // time. The login window has nobody to ask.
     if kind == arcen_session::agent_relay::DesktopSessionKind::User {
         tokio::spawn(ask_for_permissions_in_turn(ask_audio_consent));
-        if arcen_pier_macos::timezone::supported_in_this_process(false) {
-            arm_timezone_sigterm_restore();
-        }
+        arm_agent_stop_handler(
+            telemetry.clone(),
+            arcen_pier_macos::timezone::supported_in_this_process(false),
+        );
     } else {
         announce_permissions();
     }
@@ -3520,6 +3741,10 @@ fn handshake_failure_class(
         HandshakeError::NoDisplays(_) => ("offer", "no_displays"),
         HandshakeError::EncoderUnavailable(_) => ("offer", "encoder_unavailable"),
         HandshakeError::DisplayMirrored(_) => ("arrange_display", "display_mirrored"),
+        HandshakeError::InputProtocol { .. } => ("await_client_hello", "input_protocol_mismatch"),
+        HandshakeError::TransportOffer { .. } => ("await_client_hello", "transport_offer_refused"),
+        HandshakeError::HelloUnavailable { .. } => ("send_server_hello", "hello_unavailable"),
+        HandshakeError::DeskPrivacyRefused { .. } => ("desk_privacy", "desk_privacy_unproved"),
         HandshakeError::PeerClosed => ("handshake", "peer_closed"),
         HandshakeError::Transport(_) => ("handshake", "transport_error"),
         HandshakeError::UnexpectedMessage(_) => ("await_client_hello", "protocol_error"),
@@ -3544,6 +3769,35 @@ fn release_audio(lease: Option<SessionAudioLease>) -> bool {
         return false;
     }
     true
+}
+
+/// Writes an attachment's `SESSION_END`: the class it ended with, how long
+/// it lasted and what it sent. Frames sent is the field that separates "a
+/// client connected" from "a desktop arrived".
+fn emit_session_end(
+    telemetry: &arcen_pier_macos::observability::HostTelemetry,
+    scope: &arcen_pier_macos::observability::SessionScope,
+    reason_class: &str,
+    started: std::time::Instant,
+    frames_sent: u64,
+    summary: &arcen_telemetry::SessionSummary,
+) {
+    emit_session_event(
+        telemetry,
+        arcen_telemetry::LifecycleEventKind::SessionEnd,
+        scope,
+        arcen_telemetry::lifecycle_fields::session_end(
+            reason_class,
+            started.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
+            frames_sent,
+        )
+        .map(|mut fields| {
+            summary.insert_into(&mut fields);
+            fields
+        }),
+        arcen_telemetry::names::target::SESSION,
+        "session end",
+    );
 }
 
 /// Emits a session record, doing nothing when its fields could not be built.
@@ -4022,6 +4276,58 @@ async fn serve_one(
                 return SessionOutcome::Failed;
             }
 
+            // The last refusal before the stream: this agent's stop is a
+            // refusal too. The attachment starts and registers in one step
+            // (`SESSION_STREAM_START` is queued only when it registers), so
+            // a stream never starts after the stop began, a stop's end always
+            // follows the start, and a refused attach emits no start. The
+            // end is then written once, by the stream below or by the stop,
+            // whichever claims it first. The hand-back is the one an
+            // unstreamed attachment takes: lock first, then the rest.
+            let sent_frames = arcen_telemetry::SentFrames::default();
+            let Some(streaming) = agent_stop::STREAMING.register_with(
+                agent_stop::EndRecord {
+                    telemetry: telemetry.clone(),
+                    scope: scope_with_user(&session_id, Some(handshake.user.clone()), peer),
+                    started: session_started,
+                    frames: sent_frames.clone(),
+                    summary: session_summary(&handshake, None),
+                },
+                || {
+                    emit_session_event(
+                        telemetry,
+                        arcen_telemetry::LifecycleEventKind::SessionStreamStart,
+                        &scope_with_user(&session_id, Some(handshake.user.clone()), peer),
+                        arcen_telemetry::lifecycle_fields::session_stream_start(
+                            stream_start_fields(&handshake),
+                        ),
+                        arcen_telemetry::names::target::MEDIA,
+                        "session stream start",
+                    );
+                },
+            ) else {
+                end_unstreamed_attachment(
+                    takeover,
+                    MacAttachmentEnd {
+                        socket,
+                        serving_uid: session_policy.serving_uid,
+                        desk_privacy: &mut desk_privacy,
+                        handshake: &mut handshake,
+                        audio: session_audio.lease.take(),
+                        lock_guard,
+                        mirror_watch: None,
+                        audio_failed: false,
+                        handover: false,
+                    },
+                )
+                .await;
+                tracing::warn!(
+                    target: arcen_telemetry::names::target::SESSION,
+                    "the agent is stopping: this attachment was not started"
+                );
+                return SessionOutcome::Failed;
+            };
+
             // A shown desk is arranged only now, after the last return
             // before the stream: every ending from here is the hand-back,
             // which gives the desk back before the guard and its record go
@@ -4098,16 +4404,6 @@ async fn serve_one(
                     .collect(),
             );
 
-            emit_session_event(
-                telemetry,
-                arcen_telemetry::LifecycleEventKind::SessionStreamStart,
-                &scope_with_user(&session_id, Some(handshake.user.clone()), peer),
-                arcen_telemetry::lifecycle_fields::session_stream_start(stream_start_fields(
-                    &handshake,
-                )),
-                arcen_telemetry::names::target::MEDIA,
-                "session stream start",
-            );
             log_lifecycle(
                 &lifecycle.0,
                 "stream_started",
@@ -4166,6 +4462,7 @@ async fn serve_one(
                 },
                 privacy_lost.as_deref(),
                 handshake.lock_screen.then(session_unlocked),
+                sent_frames,
             )
             .await;
             // The Deck has left, however the stream ended: a newcomer waits
@@ -4251,26 +4548,20 @@ async fn serve_one(
                 Watched::WatchEnded { .. } | Watched::SignedIn { .. } => None,
             };
             let summary = session_summary(&handshake, stream_stats);
-            emit_session_event(
-                telemetry,
-                arcen_telemetry::LifecycleEventKind::SessionEnd,
-                &scope_with_user(&session_id, Some(handshake.user.clone()), peer),
-                arcen_telemetry::lifecycle_fields::session_end(
+            // Queued in the claim's own step: a stop that took the record
+            // writes it instead, and none can slip between this claim and the
+            // queueing to flush before it.
+            let end_scope = scope_with_user(&session_id, Some(handshake.user.clone()), peer);
+            streaming.claim_end_with(|| {
+                emit_session_end(
+                    telemetry,
+                    &end_scope,
                     reason_class,
-                    session_started
-                        .elapsed()
-                        .as_millis()
-                        .try_into()
-                        .unwrap_or(u64::MAX),
+                    session_started,
                     frames_sent,
-                )
-                .map(|mut fields| {
-                    summary.insert_into(&mut fields);
-                    fields
-                }),
-                arcen_telemetry::names::target::SESSION,
-                "session end",
-            );
+                    &summary,
+                );
+            });
             let handover = stream_end == Some(StreamEnd::SignedIn);
             // No repair races the hand-back's lock or teardown (#842).
             if let Some(watch) = &mirror_watch {
@@ -4347,10 +4638,36 @@ async fn serve_one(
             report_handshake_failure(telemetry, &error, &session_id, peer);
             SessionOutcome::Refused
         }
-        Err(error) => {
-            report_handshake_failure(telemetry, &error, &session_id, peer);
-            SessionOutcome::Refused
-        }
+        // A Deck whose hello is refused after sign-in (another input
+        // revision, no offer of this connection's transport, or a host hello
+        // that cannot be built) is told why,
+        // and its authenticated attachment ends through the one before-hello
+        // hand-back (lock first, restore, hand-over). Neither waits for the
+        // other: a blocked write to the Deck must not hold the lock up
+        // (D-01), and the refusal write has its own timeout.
+        Err(error) => match error.into_hello_refusal() {
+            Ok((reason, admission, error)) => {
+                let (locked, sent) = tokio::join!(
+                    end_before_hello(session_policy.serving_uid, admission, &session_id),
+                    arcen_pier_macos::net::refuse_with_reason(socket, &reason),
+                );
+                report_handshake_failure(telemetry, &error, &session_id, peer);
+                println!(
+                    "{reason}; its attachment ended, the session {} and the Deck {} told",
+                    if locked {
+                        "was locked"
+                    } else {
+                        "lock was not confirmed (see the log)"
+                    },
+                    if sent.is_ok() { "was" } else { "could not be" },
+                );
+                SessionOutcome::Refused
+            }
+            Err(error) => {
+                report_handshake_failure(telemetry, &error, &session_id, peer);
+                SessionOutcome::Refused
+            }
+        },
     }
 }
 
@@ -4633,8 +4950,9 @@ async fn arm_desk_privacy(
         }
     };
     let mut state = DeskPrivacyState::new(plan);
-    // The hello told the plan's own status.
-    let _ = state.hello_status();
+    // The hello told `not_private` until arming reads the desk back
+    // (`desk_privacy::hello_status`), so what arming finds is told as an update.
+    state.mark_told(arcen_pier_macos::desk_privacy::PENDING_STATUS);
     let privacy = arcen_pier_macos::blocking::run_exclusive(
         "arcen-macos-desk-privacy",
         &DESK_PRIVACY_SLOT,
@@ -4698,19 +5016,19 @@ enum Watched<T> {
 
 /// Runs the stream `serve` builds around this session's frame tally until
 /// it ends, until `privacy_lost` is set, or until `unlocked` resolves (a
-/// session served at its lock screen). The tally is made here and read
-/// here after the stream is dropped, so a watch-ended session reports what
-/// its own stream sent.
+/// session served at its lock screen). The tally is the caller's, so a stop
+/// can read it too, and is read here after the stream is dropped, so a
+/// watch-ended session reports what its own stream sent.
 async fn serve_watched<T, F, U>(
     serve: impl FnOnce(arcen_telemetry::SentFrames) -> F,
     privacy_lost: Option<&std::sync::atomic::AtomicBool>,
     unlocked: Option<U>,
+    sent_frames: arcen_telemetry::SentFrames,
 ) -> Watched<T>
 where
     F: std::future::Future<Output = T>,
     U: std::future::Future<Output = ()>,
 {
-    let sent_frames = arcen_telemetry::SentFrames::default();
     let served = serve(sent_frames.clone());
     let lost = async {
         match privacy_lost {
@@ -6573,6 +6891,47 @@ mod tests {
         assert!(locked < printed, "the lock comes before stdout");
     }
 
+    #[test]
+    fn a_refused_transport_offer_is_classified_after_sign_in() {
+        use arcen_pier_macos::session::HandshakeError;
+        let error = HandshakeError::TransportOffer {
+            refusal: arcen_protocol::TransportRefusal::NotOffered,
+            admission: None,
+        };
+        assert_eq!(
+            super::handshake_failure_class(&error),
+            ("await_client_hello", "transport_offer_refused")
+        );
+    }
+
+    #[test]
+    fn a_failed_input_revision_is_classified_after_sign_in() {
+        use arcen_pier_macos::session::HandshakeError;
+        let mismatch = arcen_protocol::messages::require_current_input_protocol(4).unwrap_err();
+        let error = HandshakeError::InputProtocol {
+            mismatch,
+            admission: None,
+        };
+        assert_eq!(
+            super::handshake_failure_class(&error),
+            ("await_client_hello", "input_protocol_mismatch")
+        );
+        assert!(error.to_string().contains("update both peers"));
+    }
+
+    #[test]
+    fn an_unbuildable_hello_is_classified_after_sign_in() {
+        use arcen_pier_macos::session::{HandshakeError, HelloError};
+        let error = HandshakeError::HelloUnavailable {
+            error: HelloError::Serialize("detail".to_owned()),
+            admission: None,
+        };
+        assert_eq!(
+            super::handshake_failure_class(&error),
+            ("send_server_hello", "hello_unavailable")
+        );
+    }
+
     /// #597: nothing on the agent's executor reaches `VideoToolbox` or Core
     /// Audio before the agent registers and before a Deck's warm-up wait.
     #[test]
@@ -7042,6 +7401,7 @@ mod tests {
             },
             Some(&lost),
             None::<std::future::Pending<()>>,
+            arcen_telemetry::SentFrames::default(),
         )
         .await;
         assert!(
@@ -7050,8 +7410,13 @@ mod tests {
         );
 
         // Without a watch the stream's own result stands.
-        let outcome =
-            serve_watched(|_| async { 7_u64 }, None, None::<std::future::Pending<()>>).await;
+        let outcome = serve_watched(
+            |_| async { 7_u64 },
+            None,
+            None::<std::future::Pending<()>>,
+            arcen_telemetry::SentFrames::default(),
+        )
+        .await;
         assert!(matches!(outcome, Watched::Stream(7)), "{outcome:?}");
     }
 
@@ -7073,6 +7438,7 @@ mod tests {
             },
             None,
             Some(unlocked.notified()),
+            arcen_telemetry::SentFrames::default(),
         )
         .await;
         assert!(
@@ -7183,7 +7549,9 @@ mod tests {
                 + span.matches("end_unstreamed_attachment(").count(),
             "every return before the stream locks the session"
         );
-        assert_eq!(span.matches("end_unstreamed_attachment(").count(), 2);
+        // The two ways a Deck that could not be sent its sound or microphone
+        // result ends, and the agent's own stop before it starts.
+        assert_eq!(span.matches("end_unstreamed_attachment(").count(), 3);
         // The mirror watch starts after the last return before the stream,
         // so no early return detaches it while its displays go (R2-04).
         let watched = at("MirrorWatch::start(");

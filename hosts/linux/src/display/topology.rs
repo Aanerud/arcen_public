@@ -205,7 +205,7 @@ pub enum LinuxTopologyError {
     Placement(TopologyPlacementError),
     #[error("{0}")]
     Virtual(arcen_outputs::VirtualTopologyError),
-    #[error("the compositor cannot lay these outputs out: {0}")]
+    #[error("output layout cannot be applied: {0}")]
     CompositorLayout(arcen_session::wayland_outputs::LayoutError),
 }
 
@@ -666,9 +666,9 @@ fn validate_monitor_dimensions(
 /// available head count, any monitor's requested pixel geometry is out of
 /// this tranche's bounds, a monitor's requested rotation exceeds its assigned
 /// head's capability, the planned virtual framebuffer exceeds this tranche's
-/// ceiling, or an applied-topology invariant is violated. No partial plan is
-/// ever returned: the caller must treat any `Err` as a whole-topology
-/// rejection.
+/// ceiling, the final footprints overlap, or an applied-topology invariant
+/// is violated. No partial plan is returned: any `Err` rejects the whole
+/// topology.
 pub fn plan_topology(
     requested: &RequestedMonitorTopology,
     generation: TopologyGeneration,
@@ -769,6 +769,11 @@ pub fn plan_topology_within(
     // a non-negative origin, so the whole layout is translated by one offset
     // that preserves every relative placement.
     let placed = arcen_media::apply_origin_policy(footprint_rects, ORIGIN_POLICY)?;
+    if let Some((first, second)) = arcen_outputs::admission::first_overlap(placed.rects()) {
+        return Err(LinuxTopologyError::CompositorLayout(
+            arcen_session::wayland_outputs::LayoutError::Overlap(first, second),
+        ));
+    }
     let translation = placed.translation();
     let bounds = placed.bounds();
     let footprint_rects = placed.rects().to_vec();
@@ -1181,6 +1186,44 @@ mod tests {
         assert!(!virtual_plan.same_desktop(&virtual_changed));
         assert!(virtual_plan.same_desktop(&virtual_plan.clone()));
         assert!(!plan.same_desktop(&virtual_plan));
+    }
+
+    #[test]
+    fn refuses_overlapping_footprints_but_accepts_touching_edges() {
+        let plan_pair = |second_x| {
+            let requested = RequestedMonitorTopology::new(vec![
+                requested_monitor("a", 0, 0, 1920, 1080, true, Rotation::Degrees0),
+                requested_monitor("b", second_x, 0, 1920, 1080, false, Rotation::Degrees0),
+            ])
+            .expect("requested");
+            plan_topology(&requested, generation(), &inventory(2))
+        };
+        assert!(matches!(
+            plan_pair(1000),
+            Err(LinuxTopologyError::CompositorLayout(
+                arcen_session::wayland_outputs::LayoutError::Overlap(0, 1)
+            ))
+        ));
+        let plan = plan_pair(1920).expect("edge contact is allowed");
+        assert_eq!(plan.monitors[1].x, 1920);
+        assert_eq!((plan.virtual_width, plan.virtual_height), (3840, 1080));
+    }
+
+    #[test]
+    fn accepts_touching_footprints_after_rotation_and_scaling() {
+        let mut primary = requested_monitor("a", 0, 0, 1920, 1080, true, Rotation::Degrees90)
+            .monitor()
+            .clone();
+        primary.scale = 2.0;
+        let requested = RequestedMonitorTopology::new(vec![
+            RequestedMonitor::new(primary, 540, 960).expect("primary"),
+            requested_monitor("b", 540, 0, 1920, 1080, false, Rotation::Degrees0),
+        ])
+        .expect("requested");
+        let plan = plan_topology(&requested, generation(), &inventory(2)).expect("plan");
+        assert_eq!(plan.monitors[0].width, 1080);
+        assert_eq!(plan.monitors[1].x, 1080);
+        assert_eq!((plan.virtual_width, plan.virtual_height), (3000, 1920));
     }
 
     #[test]

@@ -102,14 +102,12 @@ tells the Deck why. The Deck is told the refresh the display runs at.
 Dummy plugs work. Desk privacy (`privacy.desk`, `on` by default) prefers a
 display no monitor at the desk shows, but Windows reports a dummy plug as a
 physically connected monitor, so the Pier cannot prove the plug dark. With
-`on` it keeps the session, blocks the desk's keyboard and mouse, and tells
-the Deck: *Host screens could not be blanked (a dummy plug or a monitor that
-cannot be darkened). People at the host may see this session.* Nothing more
-is needed where nobody can see the plug's output. To keep the screens
-private as well, install the virtual display driver above: the Pier serves
-the virtual display and detaches the plug while a Deck is attached. Only
-`"privacy": {"desk": "required"}`, for sites whose rules demand it, refuses
-such a PC (`console_privacy_unavailable: desk_monitor_lit`).
+`on` it keeps the session and warns the Deck. With the virtual display
+driver above, the Pier can serve the virtual display and detach the plug
+while a Deck is attached. That does not prove the screens were private
+during sign-in or that local pen and touch input is blocked. A host with
+`"privacy": {"desk": "required"}` refuses an attachment when it cannot
+confirm those protections (`console_privacy_unavailable`).
 
 ### Choosing a dummy plug
 

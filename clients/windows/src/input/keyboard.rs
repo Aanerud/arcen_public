@@ -620,6 +620,19 @@ impl Keyboard {
     }
 }
 
+/// Whether a modifier key (Shift, Ctrl, Alt or a Windows key) is physically
+/// down now. A Paste as Keystrokes waits while one is, so no character of
+/// the paste becomes a shortcut.
+pub fn modifiers_held() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    };
+    [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
+        .into_iter()
+        // SAFETY: a plain read of the keyboard's physical state.
+        .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
+}
+
 /// Whether Caps Lock is on, as this thread's key state has it for the key
 /// message being handled (a Caps Lock press included: its toggle is in).
 fn caps_lock_on() -> bool {

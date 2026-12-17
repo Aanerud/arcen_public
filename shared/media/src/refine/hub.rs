@@ -13,21 +13,22 @@
 //!   worker thread (never the video decode thread) and committed with
 //!   revalidation.
 //! - The **presenter** implements [`RefineCompositor`] and calls
-//!   [`DeckRefineHub::compose`] for each frame it draws with a fence, then
+//!   [`DeckRefineHub::compose_tracked`] for each frame it draws with a fence, then
 //!   [`DeckRefineHub::presented`] once that frame is on screen and
-//!   [`DeckRefineHub::complete_readback`] with what it read back.
+//!   [`RefineReadbackTicket::complete`] with what it read back.
 //! - The **session** sends [`DeckRefineHub::take_control_messages`] to the
 //!   Pier and shows [`DeckRefineHub::status`].
 
 use super::deck::{
-    DeckRefineSession, DeckRefineStats, MonitorRefineStatus, OverlayDelta, RefineAdmission,
-    RefineDrop, TileTicket, VerificationLevel, VideoRecord,
+    DeckRefineSession, DeckRefineStats, MonitorRefineStatus, OverlayDelta, PendingReadback,
+    ReadbackKey, RefineAdmission, RefineDrop, TileTicket, VerificationLevel, VideoRecord,
 };
 use super::digest::block_fingerprint;
 use super::tile::{RefineGrid, TileRect};
 use arcen_protocol::refine::{LosslessRefineCapability, RefineControlMsg, RefineTileHeader};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 /// Decode jobs queued for the worker at most (the state owner already
@@ -61,6 +62,42 @@ pub struct ReadbackResult {
     pub blocks: Vec<Vec<u16>>,
 }
 
+/// Owns one queued readback. Drop it if the compositor cannot deliver a
+/// result, so the next compose can ask for the same verification again.
+#[derive(Debug)]
+#[must_use = "keep the ticket with the queued readback until it completes"]
+pub struct RefineReadbackTicket {
+    shared: Weak<Shared>,
+    key: ReadbackKey,
+    live: Arc<AtomicBool>,
+}
+
+impl RefineReadbackTicket {
+    /// Verifies the result only if this exact request is still current.
+    /// Consumes the ticket even when the result is malformed or obsolete.
+    #[allow(clippy::must_use_candidate, reason = "the outcome is informational")]
+    pub fn complete(self, result: &ReadbackResult) -> bool {
+        self.shared
+            .upgrade()
+            .is_some_and(|shared| shared.complete_readback(Some(self.key), result))
+    }
+}
+
+impl Drop for RefineReadbackTicket {
+    fn drop(&mut self) {
+        // Only this issuance observes the flag; no lock or wake on a GPU callback.
+        self.live.store(false, Ordering::Release);
+    }
+}
+
+impl ReadbackKey {
+    fn answers(self, request: &ReadbackRequest) -> bool {
+        self.scope.monitor_id == request.monitor_id
+            && self.level == request.level
+            && self.fence == request.fence
+    }
+}
+
 /// The Deck presenter's side of refinement: paint exact tiles over the
 /// presented frame, and read them back for verification levels 2 and 3.
 ///
@@ -73,9 +110,9 @@ pub trait RefineCompositor {
     /// it.
     fn apply_overlay(&mut self, grid: RefineGrid, delta: &OverlayDelta);
     /// Reads `request.blocks` back after the next composite completed and
-    /// delivers them through [`DeckRefineHub::complete_readback`].
-    /// A compositor that cannot read back ignores the request: the verdict
-    /// then stays at level 1.
+    /// delivers them through its [`RefineReadbackTicket`] (or
+    /// [`DeckRefineHub::complete_readback`] for legacy callers).
+    /// A tracked compositor that cannot read back drops the ticket.
     fn request_readback(&mut self, request: ReadbackRequest);
 }
 
@@ -96,8 +133,7 @@ pub type RefineWaker = Arc<dyn Fn() + Send + Sync>;
 struct Shared {
     session: Mutex<DeckRefineSession>,
     started: Instant,
-    /// The readback last requested, so a frame does not ask twice.
-    pending_readback: Mutex<Option<(u16, VerificationLevel, u64)>>,
+    next_readback_id: AtomicU64,
     /// `(timestamp_ms, monitor_id, fence)` of access units that followed a
     /// fence on the video lane, oldest first.
     tagged: Mutex<std::collections::VecDeque<(u32, u16, u64)>>,
@@ -113,6 +149,51 @@ impl Shared {
         if let Some(waker) = waker {
             waker();
         }
+    }
+
+    fn complete_readback(&self, ticket: Option<ReadbackKey>, result: &ReadbackResult) -> bool {
+        let request = &result.request;
+        let monitor_id = ticket.map_or(request.monitor_id, |key| key.scope.monitor_id);
+        let (key, grid, depth) = {
+            let mut session = lock(&self.session);
+            let Some((grid, depth)) = session.grid(monitor_id) else {
+                return false;
+            };
+            let Some((_, Some(pending))) = session.readback_slot(monitor_id) else {
+                return false;
+            };
+            let matches = match ticket {
+                Some(key) => pending.tracked_live.is_some() && pending.key == key,
+                None => pending.tracked_live.is_none() && pending.key.answers(request),
+            };
+            if !matches || !pending.is_live() {
+                return false;
+            }
+            (pending.key, grid, depth)
+        };
+        let fingerprints = if key.answers(request) && request.depth == depth {
+            readback_fingerprints(grid, result)
+        } else {
+            None
+        };
+        let raised = {
+            let mut session = lock(&self.session);
+            let Some((_, slot)) = session.readback_slot(monitor_id) else {
+                return false;
+            };
+            // Fingerprinting can race a reset or another compose.
+            if !slot.as_ref().is_some_and(|pending| pending.key == key) {
+                return false;
+            }
+            *slot = None;
+            fingerprints.is_some_and(|fingerprints| {
+                session.on_readback(monitor_id, key.level, key.fence, &fingerprints)
+            })
+        };
+        if raised {
+            self.wake();
+        }
+        raised
     }
 }
 
@@ -145,7 +226,7 @@ impl DeckRefineHub {
         let shared = Arc::new(Shared {
             session: Mutex::new(Self::fresh_session()),
             started: Instant::now(),
-            pending_readback: Mutex::new(None),
+            next_readback_id: AtomicU64::new(0),
             tagged: Mutex::new(std::collections::VecDeque::new()),
             waker: Mutex::new(None),
             accepting: std::sync::atomic::AtomicBool::new(false),
@@ -218,7 +299,6 @@ impl DeckRefineHub {
     /// Forgets everything: a new connection or a new hello.
     pub fn reset(&self) {
         *self.session() = Self::fresh_session();
-        *lock(&self.shared.pending_readback) = None;
         lock(&self.shared.tagged).clear();
     }
 
@@ -330,14 +410,74 @@ impl DeckRefineHub {
         monitor_id: u16,
         fence: u64,
     ) -> bool {
+        self.compose_inner(compositor, monitor_id, fence, false).0
+    }
+
+    /// Composes like [`Self::compose`] and returns a ticket for the one
+    /// newly requested readback, if any. Keep it with that GPU work.
+    #[must_use]
+    pub fn compose_tracked(
+        &self,
+        compositor: &mut impl RefineCompositor,
+        monitor_id: u16,
+        fence: u64,
+    ) -> (bool, Option<RefineReadbackTicket>) {
+        self.compose_inner(compositor, monitor_id, fence, true)
+    }
+
+    fn compose_inner(
+        &self,
+        compositor: &mut impl RefineCompositor,
+        monitor_id: u16,
+        fence: u64,
+        tracked: bool,
+    ) -> (bool, Option<RefineReadbackTicket>) {
         let (delta, grid, readback) = {
             let mut session = self.session();
             let delta = session.take_overlay_delta(monitor_id, fence);
             let grid = session.grid(monitor_id);
-            let readback = session.readback_due(monitor_id);
+            let readback = grid.and_then(|(_, depth)| {
+                let (level, fence, blocks) = session.readback_due(monitor_id)?;
+                let (scope, slot) = session.readback_slot(monitor_id)?;
+                if slot.as_ref().is_some_and(|pending| {
+                    pending.key.level == level && pending.key.fence == fence && pending.is_live()
+                }) {
+                    return None;
+                }
+                let id = self
+                    .shared
+                    .next_readback_id
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                    .ok()?;
+                let key = ReadbackKey {
+                    id,
+                    scope,
+                    level,
+                    fence,
+                };
+                let ticket = tracked.then(|| RefineReadbackTicket {
+                    shared: Arc::downgrade(&self.shared),
+                    key,
+                    live: Arc::new(AtomicBool::new(true)),
+                });
+                *slot = Some(PendingReadback {
+                    key,
+                    tracked_live: ticket.as_ref().map(|ticket| Arc::clone(&ticket.live)),
+                });
+                Some((
+                    ReadbackRequest {
+                        monitor_id,
+                        level,
+                        fence,
+                        blocks,
+                        depth,
+                    },
+                    ticket,
+                ))
+            });
             (delta, grid, readback)
         };
-        let Some((grid, depth)) = grid else {
+        let Some((grid, _)) = grid else {
             if delta.clear_all {
                 compositor.apply_overlay(
                     RefineGrid {
@@ -347,26 +487,16 @@ impl DeckRefineHub {
                     &delta,
                 );
             }
-            return false;
+            return (false, None);
         };
         if !delta.is_empty() {
             compositor.apply_overlay(grid, &delta);
         }
-        if let Some((level, verdict_fence, blocks)) = readback {
-            let mut pending = lock(&self.shared.pending_readback);
-            if *pending != Some((monitor_id, level, verdict_fence)) {
-                *pending = Some((monitor_id, level, verdict_fence));
-                drop(pending);
-                compositor.request_readback(ReadbackRequest {
-                    monitor_id,
-                    level,
-                    fence: verdict_fence,
-                    blocks,
-                    depth,
-                });
-            }
+        if let Some((request, ticket)) = readback {
+            compositor.request_readback(request);
+            return (true, ticket);
         }
-        true
+        (true, None)
     }
 
     /// The frame carrying `fence` for `monitor_id` is on screen.
@@ -388,40 +518,12 @@ impl DeckRefineHub {
         }
     }
 
-    /// A compositor's readback: fingerprints the blocks and raises the
-    /// verdict if every one matches. Returns whether it did.
+    /// Completes a legacy request queued by [`Self::compose`]. Unticketed
+    /// results cannot complete tracked work; use [`RefineReadbackTicket`]
+    /// to distinguish successive requests that reuse the same fence.
     #[allow(clippy::must_use_candidate, reason = "the outcome is informational")]
     pub fn complete_readback(&self, result: &ReadbackResult) -> bool {
-        let request = &result.request;
-        if result.blocks.len() != request.blocks.len() {
-            return false;
-        }
-        let Some((grid, _)) = self.session().grid(request.monitor_id) else {
-            return false;
-        };
-        let mut fingerprints = Vec::with_capacity(request.blocks.len());
-        for (rect, planar) in request.blocks.iter().zip(&result.blocks) {
-            let Some(index) = block_index(grid, *rect) else {
-                return false;
-            };
-            if planar.len() != rect.pixels() * 3 {
-                return false;
-            }
-            fingerprints.push((index, block_fingerprint(rect.width, rect.height, planar)));
-        }
-        let raised = self.session().on_readback(
-            request.monitor_id,
-            request.level,
-            request.fence,
-            &fingerprints,
-        );
-        if raised {
-            self.shared.wake();
-        } else {
-            // Let a later frame try again.
-            *lock(&self.shared.pending_readback) = None;
-        }
-        raised
+        self.shared.complete_readback(None, result)
     }
 
     /// Whether a still screen should re-present its last frame so overlay
@@ -474,7 +576,25 @@ impl DeckRefineHub {
     }
 }
 
+fn readback_fingerprints(grid: RefineGrid, result: &ReadbackResult) -> Option<Vec<(u32, u128)>> {
+    if result.blocks.len() != result.request.blocks.len() {
+        return None;
+    }
+    result
+        .request
+        .blocks
+        .iter()
+        .zip(&result.blocks)
+        .map(|(rect, planar)| {
+            let index = block_index(grid, *rect)?;
+            (planar.len() == rect.pixels() * 3)
+                .then(|| (index, block_fingerprint(rect.width, rect.height, planar)))
+        })
+        .collect()
+}
+
 fn block_index(grid: RefineGrid, rect: TileRect) -> Option<u32> {
+    grid.check(rect).ok()?;
     let blocks = grid.blocks_of(rect);
     match blocks.as_slice() {
         [index] if grid.block_rect(*index) == Some(rect) => Some(*index),

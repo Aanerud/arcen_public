@@ -15,15 +15,52 @@ use arcen_media::BitDepth;
 use arcen_media::ChromaSubsampling;
 #[cfg(test)]
 use arcen_media::{VideoCodec, VideoConfiguration};
-#[cfg(test)]
-use arcen_protocol::messages::REGION_INPUT_PROTOCOL_VERSION;
 use arcen_protocol::messages::{
-    InputCapabilitiesMsg, InputCapabilityAvailability, ServerColorCaps, ServerHelloMsg,
-    TabletModeCapabilitiesMsg, INPUT_PROTOCOL_VERSION, SERVER_HELLO,
+    GestureRouteMsg, GestureRoutesMsg, InputCapabilitiesMsg, InputCapabilityAvailability,
+    MouseButtonsMsg, ServerColorCaps, ServerHelloMsg, TabletModeCapabilitiesMsg,
+    INPUT_PROTOCOL_VERSION, SERVER_HELLO,
 };
-use arcen_protocol::{
-    negotiate_transport, sanitize_transport_capabilities, CAPABILITY_TRANSPORT_QUIC,
+
+/// Every button unavailable, until the attachment's injector says which it
+/// takes.
+const UNPROVEN_MOUSE_BUTTONS: MouseButtonsMsg = MouseButtonsMsg {
+    left: InputCapabilityAvailability::Unavailable,
+    middle: InputCapabilityAvailability::Unavailable,
+    right: InputCapabilityAvailability::Unavailable,
+    back: InputCapabilityAvailability::Unavailable,
+    forward: InputCapabilityAvailability::Unavailable,
 };
+
+/// Every gesture declined, until the attachment's injector exists.
+const NO_GESTURE_ROUTES: GestureRoutesMsg = GestureRoutesMsg {
+    magnify: GestureRouteMsg::Refused,
+    rotate: GestureRouteMsg::Refused,
+    smart_zoom: GestureRouteMsg::Refused,
+    swipe: GestureRouteMsg::Refused,
+};
+
+/// What the Pier offers a Deck once the attachment's injector (uinput or the
+/// Wayland session) exists, and only then: pointer, extended and PC keys,
+/// precise (wheel and pixel-fallback) scroll, the five mouse buttons, and a
+/// pinch as the emulated Control + wheel shortcut with the other gestures
+/// declined (never native). Each statement is the injector's own decision
+/// (`input::edges`), not a restatement of what a hello could say.
+pub fn offer_injected_input(hello: &mut ServerHelloMsg) {
+    let input = &mut hello.input_capabilities;
+    input.absolute_pointer = InputCapabilityAvailability::Available;
+    input.relative_pointer = InputCapabilityAvailability::Available;
+    input.gestures = InputCapabilityAvailability::Available;
+    input.gesture_routes = GestureRoutesMsg::shortcut_pinch_only();
+    input.mouse_buttons = crate::input::edges::accepted_mouse_buttons();
+    input.pixel_scroll = crate::input::edges::PIXEL_SCROLL_ROUTE;
+    input.extended_keys = InputCapabilityAvailability::Available;
+    // Insert, Print, Scroll Lock, Pause, Menu and F13-F24 by their evdev
+    // codes (input/keymap.rs, the shared PC-key table), on Xorg and Wayland.
+    input.pc_keys = arcen_input::keyboard::host_keys::advertised_pc_keys(
+        arcen_protocol::messages::HostPlatform::Linux,
+    );
+    hello.precise_scroll_v1 = true;
+}
 
 const fn input_availability(
     availability: arcen_input::CapabilityAvailability,
@@ -125,7 +162,9 @@ pub fn build_server_hello(
             },
         }
         .capabilities(),
-        supports_pen: false, // input arrives in Stage 4
+        // A historical broad hint: the typed `input_capabilities.pen` and
+        // its axes below are the truth, and this agrees with them.
+        supports_pen: input_availability(pen.pen) == InputCapabilityAvailability::Available,
         // SEC-raw-hid. Quarantined: true only when this host binary was built
         // with the default-off `experimental-raw-hid` Cargo feature AND an
         // operator explicitly opted in at runtime (see
@@ -203,8 +242,8 @@ pub fn build_server_hello(
         },
         input_protocol_version: INPUT_PROTOCOL_VERSION,
         input_capabilities: InputCapabilitiesMsg {
-            absolute_pointer: InputCapabilityAvailability::Available,
-            relative_pointer: InputCapabilityAvailability::Available,
+            absolute_pointer: InputCapabilityAvailability::Unavailable,
+            relative_pointer: InputCapabilityAvailability::Unavailable,
             host_cursor: if plan.backend == EncoderBackend::NativeNvenc {
                 InputCapabilityAvailability::Available
             } else {
@@ -215,8 +254,13 @@ pub fn build_server_hello(
             } else {
                 InputCapabilityAvailability::Unavailable
             },
-            // A pinch zooms as Control + wheel (shared `gesture_fallback`).
-            gestures: InputCapabilityAvailability::Available,
+            // No input is offered until the attachment's injector exists:
+            // `offer_injected_input` states it, so a Pier without a
+            // controller (input disabled) promises nothing here.
+            gestures: InputCapabilityAvailability::Unavailable,
+            gesture_routes: NO_GESTURE_ROUTES,
+            mouse_buttons: UNPROVEN_MOUSE_BUTTONS,
+            pixel_scroll: GestureRouteMsg::Refused,
             // Runtime-established truth only, axis by axis. On Xorg every
             // axis but rotation lives on the one tablet-tool uinput device
             // created before this hello (no target has proven the
@@ -237,15 +281,13 @@ pub fn build_server_hello(
             // session's uinput keyboard types key positions only.
             text_commit: InputCapabilityAvailability::Unavailable,
             text_commit_unicode: InputCapabilityAvailability::Unavailable,
-            // AltGr is KEY_RIGHTALT and the ISO key KEY_102ND (input/keymap.rs).
-            extended_keys: InputCapabilityAvailability::Available,
+            // AltGr is KEY_RIGHTALT and the ISO key KEY_102ND (input/keymap.rs);
+            // offered with the injector (`offer_injected_input`).
+            extended_keys: InputCapabilityAvailability::Unavailable,
             meta_pointer_mask: InputCapabilityAvailability::Unavailable,
-            // Insert, Print, Scroll Lock, Pause, Menu and F13-F24 by their
-            // evdev codes (input/keymap.rs, the shared PC-key table), on
-            // Xorg and Wayland alike.
-            pc_keys: arcen_input::keyboard::host_keys::advertised_pc_keys(
-                arcen_protocol::messages::HostPlatform::Linux,
-            ),
+            // The PC keys likewise (`offer_injected_input`); unknown makes
+            // no promise.
+            pc_keys: arcen_protocol::messages::PcKeysMsg::default(),
             // Set from the injector by the attachment: an Xorg session whose
             // Caps Lock key types Caps_Lock (input/mod.rs
             // `lock_states_capability`).
@@ -266,9 +308,14 @@ pub fn build_server_hello(
         lossless_refine: None,
         canvas: None,
         // This host emits REL_WHEEL_HI_RES/REL_HWHEEL_HI_RES (120 units per
-        // detent) plus compatible legacy detents, so trackpad point travel can
-        // stay precise when the Deck advertises it.
-        precise_scroll_v1: true,
+        // detent) plus compatible legacy detents, and Mutter's continuous
+        // scroll, once an injector exists (`offer_injected_input`). A Deck may
+        // send wheel travel (120ths of a notch) as it is.
+        // `pixel_scroll` separately states the pixel route (the wheel
+        // fallback, `input::edges::PIXEL_SCROLL_ROUTE`): no exact content
+        // pixels, and the application's scroll distance stays the OS wheel
+        // policy's.
+        precise_scroll_v1: false,
         login_window: false,
         desk_privacy: desk_privacy_status(cfg, session).map(|status| status.token().to_owned()),
     }
@@ -313,26 +360,6 @@ fn served_encoder_backend_label(
             .map_or("unknown", arcen_media::video::AcceleratorClass::token)
             .to_string()
     }
-}
-
-/// Validates that the client advertised the transport carrying this session.
-///
-/// Returns `Some(capability_string)` on success, `None` when there is no common
-/// transport (caller must disconnect the client).
-pub(crate) fn negotiate_client_transport(
-    client_capabilities: &[String],
-    active_transport: &'static str,
-) -> Option<String> {
-    let active_transport_known = active_transport == CAPABILITY_TRANSPORT_QUIC;
-    if !active_transport_known {
-        return None;
-    }
-    if client_capabilities.is_empty() {
-        return None;
-    }
-    let sanitized = sanitize_transport_capabilities(client_capabilities);
-    let server_caps = &[active_transport];
-    negotiate_transport(&sanitized, server_caps).map(str::to_string)
 }
 
 #[cfg(test)]
@@ -396,7 +423,8 @@ mod tests {
         assert_eq!(hello.input_protocol_version, INPUT_PROTOCOL_VERSION);
         assert_eq!(
             hello.input_capabilities.relative_pointer,
-            InputCapabilityAvailability::Available
+            InputCapabilityAvailability::Unavailable,
+            "no injector, no pointer offer"
         );
         assert_eq!(
             hello.input_capabilities.host_cursor,
@@ -418,6 +446,90 @@ mod tests {
             hello.input_capabilities.pen_rotation,
             InputCapabilityAvailability::Unavailable
         );
+        assert!(
+            !hello.supports_pen,
+            "the coarse hint agrees with the typed pen"
+        );
+    }
+
+    #[test]
+    fn hello_states_each_gesture_route_and_proves_no_button_before_the_injector_is_known() {
+        let plan = native_plan(VideoCodec::H264, false);
+        let hello = build_server_hello(
+            &Config::default(),
+            &plan,
+            Some(plan.backend.accelerator_class()),
+            None,
+            false,
+            false,
+            PenCapabilityTruth::UNAVAILABLE,
+            false,
+        );
+        let input = hello.input_capabilities;
+        // No injector yet: nothing is offered, and nothing is a promise.
+        assert_eq!(input.gestures, InputCapabilityAvailability::Unavailable);
+        for route in [
+            input.gesture_routes.magnify,
+            input.gesture_routes.rotate,
+            input.gesture_routes.smart_zoom,
+            input.gesture_routes.swipe,
+        ] {
+            assert_eq!(route, GestureRouteMsg::Refused);
+        }
+        assert!((1..=5).all(|button| !input.mouse_buttons.accepts(button)));
+        assert_eq!(
+            input.pixel_scroll,
+            GestureRouteMsg::Refused,
+            "no pixel route before an injector is known"
+        );
+        for unavailable in [
+            input.absolute_pointer,
+            input.relative_pointer,
+            input.extended_keys,
+        ] {
+            assert_eq!(unavailable, InputCapabilityAvailability::Unavailable);
+        }
+        assert!(input.pc_keys.is_unknown());
+        assert!(!hello.precise_scroll_v1);
+    }
+
+    #[test]
+    fn an_injector_brings_the_offer_a_pinch_shortcut_five_buttons_and_the_pixel_fallback() {
+        let plan = native_plan(VideoCodec::H264, false);
+        let mut hello = build_server_hello(
+            &Config::default(),
+            &plan,
+            Some(plan.backend.accelerator_class()),
+            None,
+            false,
+            false,
+            PenCapabilityTruth::UNAVAILABLE,
+            false,
+        );
+        offer_injected_input(&mut hello);
+        let input = hello.input_capabilities;
+        // A pinch is the Control + wheel shortcut: emulated, never native.
+        assert_eq!(input.gestures, InputCapabilityAvailability::Available);
+        assert_eq!(input.gesture_routes.magnify, GestureRouteMsg::Emulated);
+        for refused in [
+            input.gesture_routes.rotate,
+            input.gesture_routes.smart_zoom,
+            input.gesture_routes.swipe,
+        ] {
+            assert_eq!(refused, GestureRouteMsg::Refused);
+        }
+        assert!((1..=5).all(|button| input.mouse_buttons.accepts(button)));
+        assert!(!input.mouse_buttons.accepts(6));
+        assert_eq!(input.pixel_scroll, GestureRouteMsg::Emulated);
+        assert!(hello.precise_scroll_v1);
+        for available in [
+            input.absolute_pointer,
+            input.relative_pointer,
+            input.extended_keys,
+        ] {
+            assert_eq!(available, InputCapabilityAvailability::Available);
+        }
+        assert!(!input.pc_keys.is_unknown());
     }
 
     #[test]
@@ -496,19 +608,13 @@ mod tests {
             PenCapabilityTruth::UNAVAILABLE,
             true,
         );
-        assert_eq!(
-            available.input_protocol_version,
-            REGION_INPUT_PROTOCOL_VERSION
-        );
+        assert_eq!(available.input_protocol_version, INPUT_PROTOCOL_VERSION);
         assert_eq!(
             available.input_capabilities.region_input,
             InputCapabilityAvailability::Available
         );
         let json = serde_json::to_value(available).expect("ServerHello must serialize");
-        assert_eq!(
-            json["input_protocol_version"],
-            REGION_INPUT_PROTOCOL_VERSION
-        );
+        assert_eq!(json["input_protocol_version"], INPUT_PROTOCOL_VERSION);
         assert_eq!(json["input_capabilities"]["region_input"], "available");
     }
 
@@ -606,6 +712,10 @@ mod tests {
             false,
         );
         let input = hello.input_capabilities;
+        assert!(
+            hello.supports_pen,
+            "the coarse hint agrees with the typed pen"
+        );
         assert_eq!(input.pen, InputCapabilityAvailability::Available);
         assert_eq!(input.pen_rotation, InputCapabilityAvailability::Available);
         assert_eq!(input.pen_eraser, InputCapabilityAvailability::Unavailable);
@@ -900,17 +1010,5 @@ mod tests {
                 Some(status.token())
             );
         }
-    }
-
-    #[test]
-    fn quic_transport_requires_and_accepts_the_quic_capability() {
-        assert_eq!(
-            negotiate_client_transport(
-                &[CAPABILITY_TRANSPORT_QUIC.to_string()],
-                CAPABILITY_TRANSPORT_QUIC,
-            ),
-            Some(CAPABILITY_TRANSPORT_QUIC.to_string())
-        );
-        assert!(negotiate_client_transport(&[], CAPABILITY_TRANSPORT_QUIC).is_none());
     }
 }

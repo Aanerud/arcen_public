@@ -25,7 +25,7 @@ owner implements, versions, updates this file, and announces the diff.
   visibility, and `#[non_exhaustive]` coverage without changing the wire or
   bumping `PROTOCOL_VERSION`; those are crate-API breaks, not wire breaks.
 
-Current: `PROTOCOL_VERSION = 5`, `input_protocol_version = 4`, crate `0.1.0`.
+Current: `PROTOCOL_VERSION = 5`, `input_protocol_version = 5`, crate `0.1.0`.
 Version 5 moved the session onto isolated QUIC lanes (one stream per role,
 `arcen_protocol::lanes`, ADR 0014); the messages below are unchanged, only
 their envelope (`SessionRecord` on the control, input/cursor and bulk lanes;
@@ -268,7 +268,42 @@ primary-only path.
 - Match My Layout sessions use region-scoped pointer/pen wire vocabulary.
   Legacy single-monitor sessions retain the desktop-coordinate messages.
 
-### Region-scoped input v1 (input protocol v4)
+### Input revision 5: scroll, buttons and gesture routes
+
+Both hellos must report **exactly** `input_protocol_version = 5`. Missing,
+older or newer revisions fail setup before input is accepted. Update both
+ends together. The lower version numbers below identify when individual
+features first appeared, not which builds can connect today.
+
+Scroll direction is positive up and right in viewport coordinates. The
+Deck converts a rightward/downward content translation to `(-x, +y)` once;
+raw wheel messages already use the wheel convention. Decode the **declared**
+unit, not the size of the delta:
+
+| `unit` | Single-display `dx`, `dy` | Region `delta_x`, `delta_y` |
+| --- | --- | --- |
+| `line` (default) | Notches | 120 units per notch |
+| `wheel` | 120 units per notch | 120 units per notch |
+| `pixel` | Logical content pixels | 120 units per pixel |
+
+`point` is no longer a wire unit. `phase` defaults to `none`. `began`,
+`changed`, `ended` and `cancelled` describe a continuous gesture. A
+boundary may carry zero travel and must not add a synthetic step.
+`precise_scroll_v1` alone does not establish pixel injection: a Deck sends
+`pixel` only when precise scrolling and an accepted `input_capabilities.pixel_scroll`
+route are both offered. `native` delivers pixels; `emulated` uses one wheel
+unit per pixel, with the application deciding the final displacement.
+
+For gestures, `gestures = available` and an accepted per-gesture route
+are both required. `gesture_routes` names `magnify`, `rotate`, `smart_zoom`
+and `swipe` independently. `native` and `emulated` are distinct; `refused`
+and `unknown` do not authorize the gesture. `mouse_buttons` names `left`,
+`middle`, `right`, `back` and `forward` (ids 1 through 5). A new press
+needs `available`; an already-held button must still be released.
+For pen input the typed `pen` and axis capabilities are authoritative,
+not the coarse `supports_pen` hint.
+
+### Region-scoped input v1 (introduced in input protocol v4)
 
 The typed JSON DTOs are `RegionPointerMotionMsg`,
 `RegionPointerButtonMsg`, `RegionPointerScrollMsg`,
@@ -285,8 +320,8 @@ Every message carries:
 - a nonzero globally increasing `sequence`, `timestamp_ns`, and
   `coalescable`.
 
-Scroll deltas (`delta_x`, `delta_y`) use the same fixed-point logical units.
-Button zero is invalid. Pen pressure/tilt/rotation retain the validated ranges
+Scroll deltas use the unit-specific scale above, independently of position.
+Only button ids 1 through 5 are valid. Pen pressure/tilt/rotation retain the validated ranges
 of `PenEventMsg`. Golden JSON vectors live under
 `shared/protocol/tests/vectors/`.
 
@@ -295,7 +330,7 @@ The existing normalized `x`/`y` plus mapped `server_x`/`server_y` fields on
 `PenEventMsg` remain byte-compatible for deployed products but are **legacy
 desktop-coordinate forms**. They may be used only by non-region
 single-monitor sessions. A Match My Layout session requires both peers to
-advertise `input_protocol_version >= 4` and
+advertise `input_protocol_version = 5` and
 `input_capabilities.region_input = available`; Deck then sends only the
 Region* pointer/pen forms, and Pier maps the typed region generation/id and
 fixed-point logical position through its committed region adapter. Unknown,
@@ -673,7 +708,7 @@ These five contracts are additive to protocol v3:
 |---|---|---|
 | `RequestFullFrameMsg` | `request_full_frame` | no payload fields |
 | `HealthPingMsg` | `health_ping` | `timestamp_ms: u64 = 0`, `sequence: u64 = 0`, `client_state: String = ""` |
-| `MouseScrollMsg` | `mouse_scroll` | `x/y/dx/dy: f64 = 0.0`, `server_x/server_y: i32 = -1`, `sequence/timestamp_ns: u64 = 0`, `coalescable: bool = false` |
+| `MouseScrollMsg` | `mouse_scroll` | `x/y/dx/dy: f64 = 0.0`, `unit = line`, `phase = none`, `motion_mode = absolute`, `server_x/server_y: i32 = -1`, `sequence/timestamp_ns: u64 = 0`, `coalescable: bool = false` |
 | `KeyResetModifiersMsg` | `key_reset_modifiers` | `reason: String = "unknown"` |
 | `TextCommitMsg` | `text_commit` | `text: String = ""` |
 
@@ -843,8 +878,8 @@ motion transport during a connection.
   `ClientHelloMsg.cursor_preference` default to `local` and must agree.
 - Both hellos carry typed `input_capabilities` for `absolute_pointer`,
   `relative_pointer`, and `host_cursor`. Missing values are `unknown`.
-- New peers advertise `input_protocol_version = 2`. A Deck sends relative input
-  only when the server advertises v2 and `relative_pointer = available`.
+- Relative input was introduced in input v2. A Deck sends it only after
+  revision agreement and `relative_pointer = available`.
 - `MouseMoveRelativeMsg` has `type = "mouse_move_relative"`, signed `dx/dy`,
   and the existing sequence/timestamp/coalescing metadata.
 - `MouseButtonMsg.motion_mode` and `MouseScrollMsg.motion_mode` default to
@@ -859,7 +894,8 @@ motion, relative motion, button, and wheel event participates in one strictly
 increasing stream. Duplicate or out-of-order events are rejected before native
 input state changes.
 
-Compatibility remains additive:
+Historical compatibility at the introduction of input v3 (superseded by
+revision 5's exact version check):
 
 - old Deck to new Pier defaults to absolute motion and local cursor;
 - new Deck to old Pier sees no confirmed input-v2 capability, cannot lock, and
@@ -1433,6 +1469,10 @@ legacy `common/session_fsm.py` contract.
 ---
 
 ## Changelog
+
+- **2026-12-14 — input revision 5** — Distinguish pixels from wheel
+  fractions, negotiate gesture and button support, and require the same input
+  revision on both ends. The QUIC lane envelope is unchanged (ED-0007).
 
 - **2026-12-01 — lock states a host reconciles (additive)** — Add
   `InputCapabilitiesMsg.lock_states` (omitted while unknown) and

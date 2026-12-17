@@ -33,6 +33,7 @@ mod lab {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
+    use arcen_deck_core::input::HostInputRoutes;
     use arcen_deck_windows::input::{
         HostInputFacts, InputEvent, InputSink, LAB_KEY_MARK, WindowInput, attach, with_input,
     };
@@ -45,7 +46,10 @@ mod lab {
         KEY_ALT, KEY_ALTGR, KEY_CONTROL, KEY_META, KEY_SHIFT, MOD_ALT, MOD_CTRL, MOD_KEYPAD,
         MOD_META, MOD_SHIFT,
     };
-    use arcen_protocol::messages::{HostPlatform, ScrollUnitMsg};
+    use arcen_protocol::messages::{
+        GestureRouteMsg, GestureRoutesMsg, HostPlatform, InputCapabilityAvailability,
+        MouseButtonsMsg, ScrollUnitMsg,
+    };
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::System::Com::{
@@ -65,7 +69,8 @@ mod lab {
         HKL, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
         KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KLF_ACTIVATE,
         LoadKeyboardLayoutW, MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-        MOUSEEVENTF_MOVE, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, SetFocus, VIRTUAL_KEY,
+        MOUSEEVENTF_MOVE, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, MOUSEINPUT,
+        SendInput, SetFocus, VIRTUAL_KEY,
     };
     use windows::Win32::UI::Input::Pointer::{POINTER_FLAGS, POINTER_PEN_INFO};
     use windows::Win32::UI::TextServices::{
@@ -510,6 +515,11 @@ mod lab {
         send(&[input(false), input(true)]);
     }
 
+    /// `mouseData` of a side-button record (`XBUTTON1` back, `XBUTTON2`
+    /// forward).
+    const XBUTTON1: i32 = 1;
+    const XBUTTON2: i32 = 2;
+
     fn mouse(dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
         INPUT {
             r#type: INPUT_MOUSE,
@@ -684,6 +694,20 @@ mod lab {
             lock_states: false,
         };
         input.set_session(Some((facts, PcKeyboardSettings::default())));
+        // The routes a Windows Pier states in its v5 hello: a pinch as its
+        // shortcut (emulated), pixels as the wheel fallback, all five buttons.
+        let available = InputCapabilityAvailability::Available;
+        input.set_host_routes(HostInputRoutes {
+            pixel_scroll: GestureRouteMsg::Emulated,
+            gestures: GestureRoutesMsg::shortcut_pinch_only(),
+            mouse_buttons: MouseButtonsMsg {
+                left: available,
+                middle: available,
+                right: available,
+                back: available,
+                forward: available,
+            },
+        });
         input.set_typing(
             TypingMode::Auto,
             HostTextTruth {
@@ -868,6 +892,19 @@ mod lab {
         send(&[mouse(0, 0, 0, MOUSEEVENTF_LEFTUP)]);
         send(&[mouse(0, 0, 120, MOUSEEVENTF_WHEEL)]);
         send(&[mouse(0, 0, 30, MOUSEEVENTF_WHEEL)]);
+        // The side buttons: back (XBUTTON1) and forward (XBUTTON2).
+        for data in [XBUTTON1, XBUTTON2] {
+            send(&[mouse(0, 0, data, MOUSEEVENTF_XDOWN)]);
+            send(&[mouse(0, 0, data, MOUSEEVENTF_XUP)]);
+        }
+        // 22 A side button held while focus is lost is released on the host
+        // once (and its late release is not sent again).
+        post(window, MARK, 22);
+        send(&[mouse(0, 0, XBUTTON1, MOUSEEVENTF_XDOWN)]);
+        post(window, OTHER_WINDOW, 0);
+        send(&[mouse(0, 0, XBUTTON1, MOUSEEVENTF_XUP)]);
+        post(window, BACK, 0);
+        std::thread::sleep(Duration::from_millis(300));
         // 18 Ctrl+Alt+Home gives the keyboard to this PC: a letter stays
         // here, the click into the picture that gives it back is not sent,
         // then the Windows key reaches the host again.
@@ -1212,6 +1249,17 @@ mod lab {
             .iter()
             .filter(|event| matches!(event, InputEvent::Button { button: 1, .. }))
             .count();
+        let side: Vec<_> = s8
+            .iter()
+            .filter_map(|event| match event {
+                InputEvent::Button {
+                    button: button @ (4 | 5),
+                    pressed,
+                    ..
+                } => Some((*button, *pressed)),
+                _ => None,
+            })
+            .collect();
         let scrolls: Vec<_> = s8
             .iter()
             .filter_map(|event| match event {
@@ -1223,8 +1271,28 @@ mod lab {
             "mouse-move-click-wheel",
             moved
                 && clicks == 2
-                && scrolls == [(ScrollUnitMsg::Line, 1.0), (ScrollUnitMsg::Point, 30.0)],
+                && scrolls == [(ScrollUnitMsg::Line, 1.0), (ScrollUnitMsg::Wheel, 30.0)],
             &format!("{s8:?}"),
+        );
+        report.check(
+            "side-buttons-back-and-forward-reach-the-host",
+            side == [(4, true), (4, false), (5, true), (5, false)],
+            &format!("{side:?}"),
+        );
+        let held: Vec<_> = log
+            .segment(22)
+            .into_iter()
+            .filter_map(|event| match event {
+                InputEvent::Button {
+                    button, pressed, ..
+                } => Some((button, pressed)),
+                _ => None,
+            })
+            .collect();
+        report.check(
+            "side-button-held-at-focus-loss-is-released-once",
+            held == [(4, true), (4, false)],
+            &format!("{held:?}"),
         );
         let s9 = log.segment(9);
         report.check(

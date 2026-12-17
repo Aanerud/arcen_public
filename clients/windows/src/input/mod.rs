@@ -39,6 +39,7 @@ use arcen_input::keyboard::{
 };
 use arcen_input::text::{HostTextTruth, TypingMode};
 use arcen_input::touchpad::TouchpadOutput;
+use arcen_protocol::messages::{GestureRouteMsg, MouseButtonsMsg};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 
 pub use arcen_input::deck_events::{
@@ -47,6 +48,7 @@ pub use arcen_input::deck_events::{
 pub use cursor::HostCursorImage;
 #[cfg(feature = "dev-tools")]
 pub use hook::LAB_KEY_MARK;
+pub use keyboard::modifiers_held;
 pub use subclass::{attach, detach, with_input};
 
 /// The session window's input: one per window, owned by its subclass.
@@ -86,7 +88,7 @@ pub struct WindowInput {
     /// window closes before it is let go).
     modal_keys: ModalKeys,
     /// Buttons whose press went to the Deck's UI (bit per left, middle,
-    /// right), released there too.
+    /// right, back, forward), released there too.
     ui_buttons: u8,
     /// This input decides the window's input method (a session is on screen
     /// and the connection bar does not have the keyboard); otherwise winit
@@ -95,6 +97,25 @@ pub struct WindowInput {
     host_cursor: Option<arcen_input::cursor::DeckCursor>,
     bridged_pen: bool,
     cursor_scale: f32,
+    /// A Paste as Keystrokes owns the keyboard (typing): this window's own
+    /// keys and text stay off the host, so nothing lands in the middle of the
+    /// pasted text. The Deck's own gestures still work (the keyboard switch,
+    /// a held Alt+F4, Esc, losing focus).
+    paste_capture: bool,
+    /// Why the owned keyboard ended the paste, until the shell has taken it.
+    paste_cancel: Option<PasteCancel>,
+}
+
+/// What ended a Paste as Keystrokes from the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteCancel {
+    /// Esc.
+    Escape,
+    /// The keyboard switch chord gave the keyboard to this PC.
+    KeyboardSwitch,
+    /// The window lost the keyboard focus: typing goes to nowhere the user
+    /// is looking, so it stops.
+    FocusLost,
 }
 
 impl std::fmt::Debug for WindowInput {
@@ -135,6 +156,8 @@ impl WindowInput {
             host_cursor: None,
             bridged_pen: false,
             cursor_scale: 1.0,
+            paste_capture: false,
+            paste_cancel: None,
         }
     }
 
@@ -185,8 +208,12 @@ impl WindowInput {
                     .ok();
             }
         } else {
-            self.close_touchpad();
+            // Releasing first: it cancels a touchpad scroll still open.
             self.release_all("session_teardown");
+            self.close_touchpad();
+            self.mouse.set_host_buttons(MouseButtonsMsg::default());
+            self.mouse
+                .set_pixel_scroll_route(GestureRouteMsg::default());
             self.keyboard.set_host_keymap(None);
             self.led.reset();
             self.sink.led_cursor(None);
@@ -196,6 +223,14 @@ impl WindowInput {
             let _ = self.keyboard.set_released(false);
         }
         self.apply_grab();
+    }
+
+    /// The host's proved routes (its hello): the side buttons go only to a
+    /// host that said so, and a touchpad is sent pixels only on a native or
+    /// emulated pixel route.
+    pub fn set_host_routes(&mut self, routes: arcen_deck_core::input::HostInputRoutes) {
+        self.mouse.set_host_buttons(routes.mouse_buttons);
+        self.mouse.set_pixel_scroll_route(routes.pixel_scroll);
     }
 
     /// The session's pen-button mapping (its host's layout, this Deck's
@@ -436,8 +471,75 @@ impl WindowInput {
         }
     }
 
+    /// A paste takes the keyboard (typing) or gives it back. While it has
+    /// it, no key or text of this window reaches the host, and Esc, the
+    /// keyboard switch and a lost focus are reported through
+    /// [`Self::take_paste_cancel`]. The Deck's own chords (the keyboard
+    /// switch, a held Alt+F4) and the focus-loss release still work.
+    pub fn set_paste_capture(&mut self, on: bool) {
+        self.paste_capture = on;
+        if !on {
+            self.paste_cancel = None;
+        }
+    }
+
+    /// Why the paste that owns the keyboard should end, once.
+    pub fn take_paste_cancel(&mut self) -> Option<PasteCancel> {
+        self.paste_cancel.take()
+    }
+
+    /// The window has the keyboard focus.
+    #[must_use]
+    pub const fn has_focus(&self) -> bool {
+        self.focused
+    }
+
+    /// The host, not this PC, has the keyboard.
+    #[must_use]
+    pub fn keyboard_with_host(&self) -> bool {
+        !self.keyboard_released()
+    }
+
+    /// Releases every key the host holds (not buttons, a pen or the pointer
+    /// lock), before a paste types: the shortcut that started it has its
+    /// release kept from the host, and a held modifier would turn the typed
+    /// characters into shortcuts.
+    pub fn release_keys_for_paste(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.end_composition();
+        let edges = self.keyboard.release_all();
+        self.send_keys(edges);
+    }
+
+    /// While a paste owns the keyboard: Esc is the paste's stop. The key
+    /// still goes on through the keyboard path, which keeps it from the host.
+    fn note_paste_escape(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+        use windows::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WM_SYSKEYDOWN};
+        let (down, key, repeat) = if msg == hook::WM_HOOK_KEY {
+            #[allow(clippy::cast_possible_truncation, reason = "packed by the hook")]
+            let (vk, flags) = (wparam.0 as u16, (wparam.0 >> 16) as u32);
+            (flags & hook::LLKHF_UP == 0, vk, false)
+        } else {
+            (
+                matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN),
+                u16::try_from(wparam.0).unwrap_or_default(),
+                // Bit 30: the key was down before this message.
+                lparam.0 & (1 << 30) != 0,
+            )
+        };
+        if down && key == VK_ESCAPE.0 && !repeat {
+            self.paste_cancel.get_or_insert(PasteCancel::Escape);
+        }
+    }
+
     /// Sends Ctrl+Alt+Del to the host (the menu item).
     pub fn send_secure_attention(&mut self) {
+        if self.paste_capture {
+            return;
+        }
         let edges = self.keyboard.secure_attention();
         self.send_keys(edges);
     }
@@ -445,7 +547,7 @@ impl WindowInput {
     /// Connection ▸ Send Key: one key, after everything held on the host is
     /// released (whoever has the keyboard: the menu was chosen on purpose).
     pub fn send_key(&mut self, key: SendKey) {
-        if !self.active {
+        if !self.active || self.paste_capture {
             return;
         }
         let edges = self.keyboard.send_key(key);
@@ -454,6 +556,10 @@ impl WindowInput {
 
     /// Sends a tapped Alt+F4 to the host (Quit was not held long enough).
     pub fn tap_on_host(&mut self, qt_key: u32) {
+        // A paste owns the keyboard: a tapped Alt+F4 does not land in it.
+        if self.paste_capture {
+            return;
+        }
         let edges = self.keyboard.tap(qt_key);
         self.send_keys(edges);
     }
@@ -497,6 +603,9 @@ impl WindowInput {
             }
             WM_KILLFOCUS => {
                 self.focused = false;
+                if self.paste_capture {
+                    self.paste_cancel.get_or_insert(PasteCancel::FocusLost);
+                }
                 self.modal_keys = ModalKeys::default();
                 self.capture.set_focused(false);
                 self.release_all("focus_out");
@@ -523,6 +632,9 @@ impl WindowInput {
             // a modal window opened or the keyboard went to this PC: a press
             // sent now would stay held on the host.
             return Some(LRESULT(0));
+        }
+        if self.paste_capture {
+            self.note_paste_escape(msg, wparam, lparam);
         }
         if let Some(result) = self.modal_key(msg, wparam, lparam) {
             return Some(result);
@@ -666,6 +778,13 @@ impl WindowInput {
                 // At once, not on the next UI pass: no further key may
                 // reach the host.
                 self.toggle_keyboard();
+                if self.paste_capture {
+                    self.paste_cancel.get_or_insert(PasteCancel::KeyboardSwitch);
+                }
+            }
+            // A paste owns the keyboard: only the Deck's own gestures go on.
+            if self.paste_capture && !matches!(action, InputEvent::Shortcut(_)) {
+                continue;
             }
             self.sink.input(action);
         }
@@ -689,29 +808,34 @@ impl WindowInput {
             }
             WM_TIMER if wparam.0 == touchpad::TIMER_ID => {
                 let outputs = self.touchpad.as_mut()?.tick(self.hwnd);
-                let scale = f64::from(self.cursor_scale);
-                for output in outputs {
-                    match output {
-                        TouchpadOutput::Scroll { dx, dy, phase } => {
-                            // Window pixels to the host's, as the macOS Deck
-                            // scales a trackpad's points.
-                            let sink = &self.sink;
-                            self.mouse.touchpad_scroll(
-                                self.hwnd,
-                                image,
-                                (dx / scale, dy / scale),
-                                phase,
-                                |event| sink.input(event),
-                            );
-                        }
-                        TouchpadOutput::Gesture(sample) => {
-                            self.sink.input(InputEvent::Gesture(sample));
-                        }
-                    }
-                }
+                self.send_touchpad(outputs, Some(image));
                 Some(LRESULT(0))
             }
             _ => None,
+        }
+    }
+
+    /// What the touchpad produced, to the host in order.
+    fn send_touchpad(&mut self, outputs: Vec<TouchpadOutput>, image: Option<ImageRect>) {
+        let scale = f64::from(self.cursor_scale);
+        for output in outputs {
+            match output {
+                TouchpadOutput::Scroll { dx, dy, phase } => {
+                    // Window pixels to the host's, as the macOS Deck scales a
+                    // trackpad's points. The sign is already canonical.
+                    let sink = &self.sink;
+                    self.mouse.touchpad_scroll(
+                        self.hwnd,
+                        image,
+                        (dx / scale, dy / scale),
+                        phase,
+                        |event| sink.input(event),
+                    );
+                }
+                TouchpadOutput::Gesture(sample) => {
+                    self.sink.input(InputEvent::Gesture(sample));
+                }
+            }
         }
     }
 
@@ -726,13 +850,16 @@ impl WindowInput {
     fn handle_mouse(&mut self, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
         use windows::Win32::UI::WindowsAndMessaging::{
             WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE,
-            WM_RBUTTONDOWN, WM_RBUTTONUP,
+            WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONUP,
         };
         // A release always reaches the button its press went to; the
         // release of a click that gave the keyboard back goes nowhere,
         // wherever the pointer is now.
-        let release = matches!(msg, WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP);
-        if let Some((bit, false)) = ui_button(msg)
+        let release = matches!(
+            msg,
+            WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP | WM_XBUTTONUP
+        );
+        if let Some((bit, false)) = ui_button(msg, wparam)
             && self.consumed_buttons & bit != 0
         {
             self.consumed_buttons &= !bit;
@@ -757,23 +884,28 @@ impl WindowInput {
                 self.ui_pointer = on_ui;
             }
             if !route.host {
-                if let Some((bit, pressed)) = ui_button(msg) {
+                if let Some((bit, pressed)) = ui_button(msg, wparam) {
                     if pressed {
                         self.ui_buttons |= bit;
                     } else {
                         self.ui_buttons &= !bit;
                     }
                 }
-                // The Deck's own UI (winit, egui) takes it.
-                return None;
+                // The Deck's own UI (winit, egui) takes it; a side button is
+                // neither: the system must not turn it into a browser command.
+                return is_side_button_message(msg).then_some(LRESULT(1));
             }
             if route.ui {
                 // The host takes it, and the UI sees where the pointer is.
-                let _ = self.send_mouse(msg, wparam, lparam, image);
-                return None;
+                let handled = self.send_mouse(msg, wparam, lparam, image);
+                return if is_side_button_message(msg) {
+                    handled
+                } else {
+                    None
+                };
             }
         }
-        if let Some((bit, true)) = ui_button(msg)
+        if let Some((bit, true)) = ui_button(msg, wparam)
             && matches!(msg, WM_LBUTTONDOWN | WM_MBUTTONDOWN | WM_RBUTTONDOWN)
             && mouse::Mouse::over(self.hwnd, image)
             && self.capture.click_in_picture() == ClickRoute::Consume
@@ -834,7 +966,7 @@ impl WindowInput {
         use windows::Win32::UI::WindowsAndMessaging::{
             WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN,
             WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDBLCLK,
-            WM_RBUTTONDOWN, WM_RBUTTONUP,
+            WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WM_XBUTTONUP,
         };
         if self.overlay == OverlayPointerRegions::default()
             && !self.ui_pointer
@@ -848,8 +980,10 @@ impl WindowInput {
         let message = match msg {
             WM_MOUSEMOVE => PointerMessage::Move,
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK | WM_MBUTTONDOWN | WM_MBUTTONDBLCLK
-            | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => PointerMessage::Press,
-            WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP => PointerMessage::Release,
+            | WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_XBUTTONDOWN | WM_XBUTTONDBLCLK => {
+                PointerMessage::Press
+            }
+            WM_LBUTTONUP | WM_MBUTTONUP | WM_RBUTTONUP | WM_XBUTTONUP => PointerMessage::Release,
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => PointerMessage::Wheel,
             _ => return None,
         };
@@ -892,6 +1026,10 @@ impl WindowInput {
         self.mouse.release_buttons(|event| sink.input(event));
         self.ui_buttons = 0;
         self.consumed_buttons = 0;
+        if let Some(touchpad) = self.touchpad.as_mut() {
+            let outputs = touchpad.cancel(self.hwnd);
+            self.send_touchpad(outputs, self.image);
+        }
         if let Some(event) = self.pen.leave() {
             self.sink.input(InputEvent::Pen(event));
         }
@@ -986,7 +1124,9 @@ impl WindowInput {
             }
         }
         for event in self.keyboard.end_composition() {
-            self.sink.input(event);
+            if !self.paste_capture {
+                self.sink.input(event);
+            }
         }
     }
 
@@ -1060,14 +1200,28 @@ fn forget_released_dismiss_keys() {
     }
 }
 
-/// The UI-held button bit a button message is about, and whether it is a
-/// press.
-fn ui_button(msg: u32) -> Option<(u8, bool)> {
+/// Whether a message is a side button's (back or forward).
+fn is_side_button_message(msg: u32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WM_XBUTTONUP};
+    matches!(msg, WM_XBUTTONDOWN | WM_XBUTTONDBLCLK | WM_XBUTTONUP)
+}
+
+/// The UI-held button bit a button message is about (1 left, 2 middle, 4
+/// right, 8 back, 16 forward), and whether it is a press.
+fn ui_button(msg: u32, wparam: WPARAM) -> Option<(u8, bool)> {
     use windows::Win32::UI::WindowsAndMessaging::{
         WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN,
-        WM_MBUTTONUP, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP,
+        WM_MBUTTONUP, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDBLCLK,
+        WM_XBUTTONDOWN, WM_XBUTTONUP,
     };
     Some(match msg {
+        WM_XBUTTONDOWN | WM_XBUTTONDBLCLK | WM_XBUTTONUP => {
+            let bit = match mouse::side_button(wparam)? {
+                4 => 8,
+                _ => 16,
+            };
+            (bit, msg != WM_XBUTTONUP)
+        }
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => (1, true),
         WM_LBUTTONUP => (1, false),
         WM_MBUTTONDOWN | WM_MBUTTONDBLCLK => (2, true),
@@ -1435,6 +1589,78 @@ mod modal_tests {
             )),
             "{host:?}"
         );
+        input.set_session(None);
+    }
+
+    #[test]
+    fn a_paste_owns_the_keyboard_until_esc_or_a_lost_focus_ends_it() {
+        use super::PasteCancel;
+        let (_window, mut input, sent) = session_input();
+        let _ = input.handle(WM_SETFOCUS, WPARAM(0), LPARAM(0));
+        let _ = sent.take();
+        input.set_paste_capture(true);
+        // A letter goes nowhere, so nothing lands inside the pasted text.
+        let _ = input.handle(WM_KEYDOWN, WPARAM(0x41), LPARAM(0x001E_0001));
+        let _ = input.handle(WM_KEYUP, WPARAM(0x41), LPARAM(0xC01E_0001_u32 as isize));
+        assert_eq!(sent.take(), Vec::new());
+        assert_eq!(input.take_paste_cancel(), None);
+        // Esc is the paste's stop, once, and a repeat is not another; it
+        // does not reach the host either.
+        let _ = input.handle(WM_KEYDOWN, WPARAM(0x1B), LPARAM(0x0001_0001));
+        assert_eq!(input.take_paste_cancel(), Some(PasteCancel::Escape));
+        let _ = input.handle(WM_KEYDOWN, WPARAM(0x1B), LPARAM(0x4001_0001));
+        assert_eq!(input.take_paste_cancel(), None);
+        assert_eq!(sent.take(), Vec::new());
+        // Losing the window's focus ends it too.
+        assert!(input.has_focus());
+        let _ = input.handle(WM_KILLFOCUS, WPARAM(0), LPARAM(0));
+        assert!(!input.has_focus());
+        assert_eq!(input.take_paste_cancel(), Some(PasteCancel::FocusLost));
+        // Given back, keys reach the host again and nothing is pending.
+        input.set_paste_capture(false);
+        let _ = input.handle(WM_SETFOCUS, WPARAM(0), LPARAM(0));
+        let _ = sent.take();
+        let _ = input.handle(WM_KEYDOWN, WPARAM(0x41), LPARAM(0x001E_0001));
+        assert!(
+            sent.take()
+                .iter()
+                .any(|event| matches!(event, InputEvent::Keys(edges) if !edges.is_empty())),
+            "the host has the keyboard again"
+        );
+        assert_eq!(input.take_paste_cancel(), None);
+        input.set_session(None);
+    }
+
+    #[test]
+    fn the_keyboard_switch_and_a_tapped_alt_f4_still_work_while_a_paste_types_and_leak_nothing() {
+        use super::PasteCancel;
+        let (_window, mut input, sent) = session_input();
+        let _ = input.handle(WM_SETFOCUS, WPARAM(0), LPARAM(0));
+        let _ = sent.take();
+        input.set_paste_capture(true);
+        assert!(input.keyboard_with_host());
+        // Ctrl+Alt+Home: the keyboard goes to this PC, the paste is told,
+        // and the Deck's own shortcut reaches the UI; no key reaches the host.
+        let _ = input.handle(WM_KEYDOWN, WPARAM(0x11), LPARAM(0x001D_0001));
+        let _ = input.handle(WM_SYSKEYDOWN, WPARAM(0x12), LPARAM(0x2038_0001));
+        let _ = input.handle(WM_SYSKEYDOWN, WPARAM(0x24), LPARAM(0x2147_0001));
+        assert!(!input.keyboard_with_host());
+        assert_eq!(input.take_paste_cancel(), Some(PasteCancel::KeyboardSwitch));
+        let events = sent.take();
+        assert!(
+            events.contains(&InputEvent::Shortcut(DeckShortcut::ReleaseKeyboard)),
+            "{events:?}"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, InputEvent::Keys(_))),
+            "{events:?}"
+        );
+        // A tapped Alt+F4 and the menu's Send Key never type into the paste.
+        input.tap_on_host(KEY_F4);
+        input.send_secure_attention();
+        assert_eq!(sent.take(), Vec::new());
         input.set_session(None);
     }
 

@@ -25,7 +25,8 @@ use arcen_input::{
 use arcen_media::{AppliedPoint, AppliedRegionSet, RegionContractError, RegionSet};
 use arcen_protocol::messages::{
     RegionInputValidationError, RegionPenEventMsg, RegionPointerButtonMsg, RegionPointerEnterMsg,
-    RegionPointerLeaveMsg, RegionPointerMotionMsg, RegionPointerScrollMsg, ScrollUnitMsg,
+    RegionPointerLeaveMsg, RegionPointerMotionMsg, RegionPointerScrollMsg, ScrollPhaseMsg,
+    ScrollUnitMsg,
 };
 
 use crate::display::DesktopRect;
@@ -61,6 +62,10 @@ pub enum WindowsMouseButton {
     Left,
     Middle,
     Right,
+    /// `XBUTTON1`.
+    Back,
+    /// `XBUTTON2`.
+    Forward,
 }
 
 impl WindowsMouseButton {
@@ -70,6 +75,8 @@ impl WindowsMouseButton {
             Self::Left => 1,
             Self::Middle => 2,
             Self::Right => 3,
+            Self::Back => 4,
+            Self::Forward => 5,
         }
     }
 }
@@ -82,6 +89,8 @@ impl TryFrom<u8> for WindowsMouseButton {
             1 => Ok(Self::Left),
             2 => Ok(Self::Middle),
             3 => Ok(Self::Right),
+            4 => Ok(Self::Back),
+            5 => Ok(Self::Forward),
             _ => Err(RegionAdapterError::UnsupportedButton(value)),
         }
     }
@@ -96,12 +105,17 @@ pub struct MappedRegionButton {
     pub pressed: bool,
 }
 
-/// Checked region-scoped wheel sample ready for `SendInput`.
+/// Checked region-scoped scroll sample at its latest pointer position. The
+/// travel stays in the region's fixed-point `unit` (see
+/// `RegionPointerScrollMsg`): the injector turns it into wheel units once,
+/// with the remainder it owns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MappedRegionScroll {
     pub position: MappedRegionPoint,
-    pub horizontal: i32,
-    pub vertical: i32,
+    pub delta_x: i64,
+    pub delta_y: i64,
+    pub unit: ScrollUnitMsg,
+    pub phase: ScrollPhaseMsg,
 }
 
 /// Checked region-scoped pen sample ready for `PT_PEN`.
@@ -256,13 +270,26 @@ impl RegionInputAdapter {
         message: &RegionPointerScrollMsg,
     ) -> Result<MappedRegionScroll, RegionAdapterError> {
         message.validate()?;
-        let horizontal = region_scroll_to_windows_wheel(message.delta_x, message.unit)?;
-        let vertical = region_scroll_to_windows_wheel(message.delta_y, message.unit)?;
+        // Refused before any state moves: an axis the injector could not send
+        // as one Windows wheel delta (a signed 16-bit word; a Pixel unit is
+        // 120 region units, a wheel unit one).
+        let limit = i64::from(i16::MAX)
+            * match message.unit {
+                ScrollUnitMsg::Pixel => 120,
+                ScrollUnitMsg::Line | ScrollUnitMsg::Wheel => 1,
+            };
+        for delta in [message.delta_x, message.delta_y] {
+            if delta.unsigned_abs() > limit.unsigned_abs() {
+                return Err(RegionAdapterError::WheelDeltaOverflow(delta));
+            }
+        }
         let mapped = self.pipeline.pointer_scroll(message)?;
         Ok(MappedRegionScroll {
             position: mapped.position,
-            horizontal,
-            vertical,
+            delta_x: message.delta_x,
+            delta_y: message.delta_y,
+            unit: message.unit,
+            phase: message.phase,
         })
     }
 
@@ -277,29 +304,6 @@ impl RegionInputAdapter {
     ) -> Result<MappedRegionPen, RegionAdapterError> {
         Ok(self.pipeline.pen(message)?)
     }
-}
-
-fn region_scroll_to_windows_wheel(
-    delta: i64,
-    unit: ScrollUnitMsg,
-) -> Result<i32, RegionAdapterError> {
-    let value = match unit {
-        ScrollUnitMsg::Line => delta,
-        ScrollUnitMsg::Point => {
-            if delta == 0 {
-                return Ok(0);
-            }
-            let magnitude = u128::from(delta.unsigned_abs());
-            let rounded = ((magnitude + 60) / 120).max(1);
-            let bounded = rounded.min(i32::MAX as u128) as i64;
-            if delta.is_negative() {
-                -bounded
-            } else {
-                bounded
-            }
-        }
-    };
-    i32::try_from(value).map_err(|_| RegionAdapterError::WheelDeltaOverflow(delta))
 }
 
 fn validate_desktop(
@@ -541,6 +545,7 @@ impl From<RegionInputPipelineError<WindowsAxisError>> for RegionAdapterError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arcen_input::host_scroll::HostScrollTranslator;
     use arcen_input::{PenTool, RegionLogicalPosition};
     use arcen_media::{
         AppliedRect, AppliedRegionDescriptor, LogicalPoint, LogicalRect, LogicalSize,
@@ -799,7 +804,10 @@ mod tests {
                         serde_json::from_value(event.clone()).unwrap();
                     let mapped = adapter.pointer_scroll(&message).unwrap();
                     assert_eq!(mapped.position, pointer_endpoint);
-                    assert_eq!((mapped.horizontal, mapped.vertical), (1, -2));
+                    assert_eq!(
+                        (mapped.delta_x, mapped.delta_y, mapped.unit, mapped.phase),
+                        (120, -240, ScrollUnitMsg::Pixel, ScrollPhaseMsg::Changed)
+                    );
                 }
                 "region_pen_event" => {
                     let message: RegionPenEventMsg = serde_json::from_value(event.clone()).unwrap();
@@ -1081,28 +1089,120 @@ mod tests {
             })
             .expect("scroll");
         assert_eq!(scroll.position, entered);
-        assert_eq!(scroll.horizontal, -120);
-        assert_eq!(scroll.vertical, 240);
+        assert_eq!(
+            (scroll.delta_x, scroll.delta_y, scroll.unit),
+            (-120, 240, ScrollUnitMsg::Line)
+        );
+    }
+
+    /// The wheel units the injector sends for a mapped region scroll.
+    fn wheel_units(host: &mut HostScrollTranslator, scroll: MappedRegionScroll) -> (i32, i32) {
+        let translated = host
+            .region(
+                scroll.unit.into(),
+                scroll.phase.into(),
+                scroll.delta_x,
+                scroll.delta_y,
+                crate::input::PIXEL_SCROLL_ROUTE,
+            )
+            .expect("accepted");
+        crate::input::host_wheel_units(translated).expect("an emulated wheel")
     }
 
     #[test]
-    fn point_scroll_uses_fractional_windows_wheel_delta_units() {
-        assert_eq!(
-            region_scroll_to_windows_wheel(30, ScrollUnitMsg::Point).expect("small point"),
-            1
-        );
-        assert_eq!(
-            region_scroll_to_windows_wheel(60, ScrollUnitMsg::Point).expect("half point"),
-            1
-        );
-        assert_eq!(
-            region_scroll_to_windows_wheel(-180, ScrollUnitMsg::Point).expect("negative point"),
-            -2
-        );
-        assert_eq!(
-            region_scroll_to_windows_wheel(120, ScrollUnitMsg::Line).expect("line"),
-            120
-        );
+    fn region_units_become_windows_wheel_units_once_and_keep_fractions() {
+        let mut adapter = RegionInputAdapter::from_plan(&plan()).expect("adapter");
+        adapter
+            .pointer_enter(&enter(7, 2, 12_000, 24_000, 1))
+            .expect("enter");
+        let mut sequence = 1;
+        let mut scroll = |delta_x, delta_y, unit, phase| {
+            sequence += 1;
+            adapter
+                .pointer_scroll(&RegionPointerScrollMsg {
+                    msg_type: REGION_POINTER_SCROLL.to_owned(),
+                    position: position(7, 2, 12_000, 24_000),
+                    delta_x,
+                    delta_y,
+                    unit,
+                    phase,
+                    metadata: metadata(sequence),
+                })
+                .expect("scroll")
+        };
+        let mut wheel = HostScrollTranslator::new();
+        let none = ScrollPhaseMsg::None;
+        // A notch is 120 wheel units, a high-resolution step is itself, and a
+        // content pixel (120 region units) is one wheel unit.
+        let line = scroll(-120, 240, ScrollUnitMsg::Line, none);
+        assert_eq!(wheel_units(&mut wheel, line), (-120, 240));
+        let step = scroll(30, -45, ScrollUnitMsg::Wheel, none);
+        assert_eq!(wheel_units(&mut wheel, step), (30, -45));
+        let pixels = scroll(120, -360, ScrollUnitMsg::Pixel, none);
+        assert_eq!(wheel_units(&mut wheel, pixels), (1, -3));
+        // A quarter pixel is kept, not rounded up to a unit.
+        let quarter = scroll(30, 30, ScrollUnitMsg::Pixel, none);
+        let sent: Vec<_> = (0..4).map(|_| wheel_units(&mut wheel, quarter)).collect();
+        assert_eq!(sent, [(0, 0), (0, 0), (0, 0), (1, 1)]);
+        // Begin/end markers carry no travel and move nothing.
+        let began = scroll(0, 0, ScrollUnitMsg::Pixel, ScrollPhaseMsg::Began);
+        assert_eq!(wheel_units(&mut wheel, began), (0, 0));
+        let ended = scroll(0, 0, ScrollUnitMsg::Pixel, ScrollPhaseMsg::Ended);
+        assert_eq!(wheel_units(&mut wheel, ended), (0, 0));
+    }
+
+    #[test]
+    fn a_region_delta_beyond_a_windows_wheel_delta_is_refused() {
+        let mut adapter = RegionInputAdapter::from_plan(&plan()).expect("adapter");
+        adapter
+            .pointer_enter(&enter(7, 2, 12_000, 24_000, 1))
+            .expect("enter");
+        let mut sequence = 1;
+        let mut scroll = |delta_x: i64, unit| {
+            sequence += 1;
+            adapter.pointer_scroll(&RegionPointerScrollMsg {
+                msg_type: REGION_POINTER_SCROLL.to_owned(),
+                position: position(7, 2, 12_000, 24_000),
+                delta_x,
+                delta_y: 0,
+                unit,
+                phase: ScrollPhaseMsg::None,
+                metadata: metadata(sequence),
+            })
+        };
+        let wheel_limit = i64::from(i16::MAX);
+        // The limit is a signed 16-bit wheel delta; a pixel is 120 units.
+        assert!(scroll(wheel_limit, ScrollUnitMsg::Wheel).is_ok());
+        assert!(scroll(-wheel_limit, ScrollUnitMsg::Line).is_ok());
+        assert!(scroll(wheel_limit * 120, ScrollUnitMsg::Pixel).is_ok());
+        for (delta, unit) in [
+            (wheel_limit + 1, ScrollUnitMsg::Wheel),
+            (-wheel_limit - 1, ScrollUnitMsg::Line),
+            (wheel_limit * 120 + 1, ScrollUnitMsg::Pixel),
+        ] {
+            assert!(matches!(
+                scroll(delta, unit),
+                Err(RegionAdapterError::WheelDeltaOverflow(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn side_buttons_are_windows_buttons_four_and_five() {
+        for (wire, button) in [
+            (4, WindowsMouseButton::Back),
+            (5, WindowsMouseButton::Forward),
+        ] {
+            assert_eq!(
+                WindowsMouseButton::try_from(wire).expect("side button"),
+                button
+            );
+            assert_eq!(button.protocol_code(), wire);
+        }
+        assert!(matches!(
+            WindowsMouseButton::try_from(6),
+            Err(RegionAdapterError::UnsupportedButton(6))
+        ));
     }
 
     #[test]

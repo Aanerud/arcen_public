@@ -66,6 +66,9 @@ use arcen_deck_core::connect_plan::{
 use arcen_deck_core::input::pointer_drag::{
     DragGeometry, DragRoute, PictureSurface, PointerDragCapture,
 };
+use arcen_deck_core::input::window_scroll::{
+    host_picture_scale, RegionScroll, WindowScroll, WindowWheelEvent, WindowWheelUnit,
+};
 use arcen_deck_core::reconnect_flow::ResumeLaunch;
 use arcen_deck_core::screens::certificate::{
     certificate_retry_auth, render_certificate_changed, render_certificate_warning,
@@ -90,10 +93,9 @@ use arcen_deck_core::screens::statistics::{
 };
 use arcen_deck_core::sign_in::{SignInFailure, SignInStage, SignInState};
 use arcen_input::deck_pen::ImageRect;
-use arcen_input::deck_wheel::{WheelAccumulator, WheelAxis};
 #[cfg(test)]
 use arcen_input::PenTool;
-use arcen_input::{FractionalMotionAccumulator, RegionInputWireMessage};
+use arcen_input::{FractionalMotionAccumulator, RegionInputWireMessage, ScrollPhase};
 use arcen_telemetry::{rate_per_second, rounded_percentiles_ms};
 use arcen_transport::tls::TlsPin;
 #[cfg(target_os = "macos")]
@@ -418,13 +420,17 @@ fn should_schedule_session_poll(
 /// The one authoritative egui pointer button -> wire mouse button mapping,
 /// shared verbatim by the root viewport's pointer dispatch and every
 /// secondary viewport's (`dispatch_secondary_pointer`) so both can never
-/// drift apart: primary=1, middle=2, secondary=3. Never index a button
-/// array positionally against this mapping -- always pair each egui button
-/// (or its already-resolved wire code) explicitly, as this list does.
-const POINTER_BUTTON_WIRE_MAPPING: [(egui::PointerButton, u8); 3] = [
+/// drift apart: primary=1, middle=2, secondary=3, back (`Extra1`)=4,
+/// forward (`Extra2`)=5. Never index a button array positionally against
+/// this mapping -- always pair each egui button (or its already-resolved
+/// wire code) explicitly, as this list does. A side button goes only to a
+/// host that advertised it (`ArcenApp::host_takes_button`).
+const POINTER_BUTTON_WIRE_MAPPING: [(egui::PointerButton, u8); 5] = [
     (egui::PointerButton::Primary, 1),
     (egui::PointerButton::Middle, 2),
     (egui::PointerButton::Secondary, 3),
+    (egui::PointerButton::Extra1, 4),
+    (egui::PointerButton::Extra2, 5),
 ];
 type ProcessTlsPins = Arc<Mutex<HashMap<String, TlsPin>>>;
 
@@ -466,8 +472,8 @@ struct DeferredSecondaryViewportState {
     pending_frame: Option<DecodedVideoFrame>,
     texture: Option<egui::TextureHandle>,
     frame_size: Option<[usize; 2]>,
-    accepted_pointer_buttons: [bool; 3],
-    ignored_pointer_buttons: [bool; 3],
+    accepted_pointer_buttons: [bool; 5],
+    ignored_pointer_buttons: [bool; 5],
     /// Where this viewport showed its picture on its last paint, in its own
     /// points: its pointer events are placed against it the moment they
     /// arrive (`forward_secondary_pointer_events`).
@@ -583,7 +589,9 @@ struct DeferredSecondaryOutput {
     focused: bool,
     keyboard_events: Vec<egui::Event>,
     tablet_target: Option<(isize, ViewSize)>,
-    scroll: egui::Vec2,
+    /// This viewport's raw wheel and trackpad events since root last read
+    /// them, in the order they arrived.
+    wheel: Vec<WindowWheelEvent>,
     /// Whether keys or scroll gathered since root last read this output
     /// are still to be dispatched. A deferred viewport paints on its own
     /// schedule (egui runs two more passes after every input pass), so keys
@@ -1241,8 +1249,21 @@ pub struct ArcenApp {
     dedicated_eight_bit_presentation: DedicatedEightBitPresentationStatus,
     dedicated_eight_bit_layer_has_picture: bool,
     remote_frame_size: Option<[usize; 2]>,
-    /// The host injects native gesture-v1 messages.
-    host_gestures_v1: bool,
+    /// What each gesture does on the host (`gesture_routes`), once it takes
+    /// gesture messages at all: a gesture whose route is not native or
+    /// emulated is not sent. Nothing is sent before the hello.
+    host_gesture_routes: arcen_protocol::messages::GestureRoutesMsg,
+    /// The mouse buttons the host says it injects (`mouse_buttons`): a button
+    /// is pressed only if it is offered here, the same rule as the shared
+    /// `SessionInput`; a held one is always released.
+    host_mouse_buttons: arcen_protocol::messages::MouseButtonsMsg,
+    /// The input notes this host's offer produces (shared wording), built
+    /// once when the offer arrives and cleared on detach.
+    input_notices: Vec<String>,
+    /// The menu has not yet been given `input_notices`.
+    input_notices_dirty: bool,
+    /// The menu currently shows `input_notices`.
+    input_notices_visible: bool,
     /// Everything this session's `server_hello` says is actually happening,
     /// versus what `color_fidelity` asked for (w5-negotiated-truth).
     /// Computed once at hello arrival (`sync_media_state`) and cached: the
@@ -1418,22 +1439,23 @@ pub struct ArcenApp {
     last_keyboard_timestamp_ns: u64,
     last_input_sent_type: String,
     last_input_sent_at: Option<Instant>,
-    /// Root viewport's own wheel: the shared accumulator
-    /// (`arcen_input::deck_wheel`), built for whether the host took precise
-    /// scroll (`precise_scroll_v1`). Its partial notch is root's alone,
-    /// never shared with a secondary viewport's (`secondary_wheels`).
+    /// Root viewport's own scroll state (`WindowScroll`): the shared wheel
+    /// accumulator (`arcen_input::deck_wheel`), built for whether the host
+    /// took precise scroll (`precise_scroll_v1`), and the region
+    /// fixed-point fraction. Its partial notch and pixel are root's alone,
+    /// never shared with a secondary viewport's (`secondary_scrolls`).
     /// Replaced on every (re)attach and hello, cleared on focus loss and
     /// multi-window teardown (the module's remainder policy).
-    root_wheel: WheelAccumulator,
-    /// Each secondary monitor's own wheel, keyed by the negotiated
+    root_scroll: WindowScroll,
+    /// Each secondary monitor's own scroll state, keyed by the negotiated
     /// `SessionMonitorId` that owns it, so a scroll crossing from root to a
-    /// secondary, or between secondaries, never carries a partial notch
-    /// into the new owner's count. Always gathers whole notches: secondary
-    /// viewports do not yet send precise scroll (GAP-054). Cleared on
-    /// multi-window teardown (`close_multi_window_session`), so a stale
-    /// monitor id from a prior committed roster never lingers into a later
-    /// one, and on focus loss.
-    secondary_wheels: BTreeMap<arcen_media::SessionMonitorId, WheelAccumulator>,
+    /// secondary, or between secondaries, never carries a partial notch or
+    /// pixel into the new owner's count. It takes the host's precise scroll
+    /// answer like root's, and converts with the same `WindowScroll` code.
+    /// Cleared on multi-window teardown (`close_multi_window_session`), so
+    /// a stale monitor id from a prior committed roster never lingers into
+    /// a later one, and on focus loss.
+    secondary_scrolls: BTreeMap<arcen_media::SessionMonitorId, WindowScroll>,
     /// Newest decoded frame retained per secondary monitor so a viewport
     /// that binds/resizes after decode can replay the current desktop even
     /// when Keel sends no new damage.
@@ -1535,7 +1557,7 @@ pub struct ArcenApp {
     /// multi-window teardown alongside the fraction cache above.
     secondary_pointer_contained: BTreeMap<arcen_media::SessionMonitorId, bool>,
     relative_pointer_confirmed: bool,
-    /// Mutual input-v4 Region* capability for this session. Match My Layout
+    /// Mutual Region* capability for this session. Match My Layout
     /// fails closed when this is false; it never falls back to legacy
     /// desktop-coordinate messages.
     region_input_confirmed: bool,
@@ -1584,7 +1606,7 @@ pub struct ArcenApp {
         u32,
         Option<super::sharp_cursor::SharpCursor>,
     )>,
-    remote_pointer_buttons: [bool; 3],
+    remote_pointer_buttons: [bool; 5],
     viewport_context: Option<egui::Context>,
     last_decode_at: Option<Instant>,
     last_presented_at: Option<Instant>,
@@ -2305,7 +2327,11 @@ impl ArcenApp {
             dedicated_eight_bit_presentation: DedicatedEightBitPresentationStatus::Inactive,
             dedicated_eight_bit_layer_has_picture: false,
             remote_frame_size: None,
-            host_gestures_v1: false,
+            host_gesture_routes: arcen_protocol::messages::GestureRoutesMsg::default(),
+            host_mouse_buttons: arcen_protocol::messages::MouseButtonsMsg::default(),
+            input_notices: Vec::new(),
+            input_notices_dirty: false,
+            input_notices_visible: false,
             negotiated_truth: None,
             requested_video_variant: None,
             requested_video_selection: arcen_protocol::messages::VideoSelectionIntent::Exact,
@@ -2379,8 +2405,8 @@ impl ArcenApp {
             last_keyboard_timestamp_ns: 0,
             last_input_sent_type: String::new(),
             last_input_sent_at: None,
-            root_wheel: WheelAccumulator::new(false),
-            secondary_wheels: BTreeMap::new(),
+            root_scroll: WindowScroll::default(),
+            secondary_scrolls: BTreeMap::new(),
             secondary_retained_frames: BTreeMap::new(),
             secondary_full_frame_refresh_needed: BTreeSet::new(),
             secondary_full_frame_refresh_sent: BTreeSet::new(),
@@ -2421,7 +2447,7 @@ impl ArcenApp {
             host_pointer_texture: None,
             presented_host_cursor: None,
             sharp_host_cursor: None,
-            remote_pointer_buttons: [false; 3],
+            remote_pointer_buttons: [false; 5],
             viewport_context: None,
             last_decode_at: None,
             last_presented_at: None,
@@ -2581,6 +2607,9 @@ impl ArcenApp {
             option_key_mode: settings.option_key_mode,
             paste_keys: {
                 let mut paste_keys = crate::ui::paste_keys::PasteKeys::default();
+                paste_keys.set_clipboard_owner(
+                    arcen_deck_core::screens::wording::DeckPlatform::Mac.this_machines(),
+                );
                 paste_keys.configure(settings.paste);
                 paste_keys
             },
@@ -3085,27 +3114,17 @@ impl eframe::App for ArcenApp {
                                     ));
                                 }
                                 HomeEffect::ConnectionTest(panel) => {
-                                    use crate::ui::connection_test::ConnectionTestAction;
-                                    match panel {
-                                        ConnectionTestAction::Close => self.connection_test = None,
-                                        ConnectionTestAction::Copy => {
-                                            if let Some(test) = &mut self.connection_test {
-                                                if let Some(text) = test.report_text() {
-                                                    ui.ctx().copy_text(text);
-                                                    test.copied = true;
-                                                }
-                                            }
-                                        }
-                                        ConnectionTestAction::RunAgain => {
-                                            if let Some(previous) = self.connection_test.take() {
-                                                self.connection_test =
-                                                    Some(crate::ui::connection_test::start(
-                                                        &previous.target_label,
-                                                        "",
-                                                        ui.ctx(),
-                                                    ));
-                                            }
-                                        }
+                                    if let Some(target) = crate::ui::connection_test::ConnectionTest::apply(
+                                        &mut self.connection_test,
+                                        panel,
+                                        |text| ui.ctx().copy_text(text),
+                                    ) {
+                                        self.connection_test =
+                                            Some(crate::ui::connection_test::start(
+                                                &target,
+                                                "",
+                                                ui.ctx(),
+                                            ));
                                     }
                                 }
                                 HomeEffect::Connect(mut draft) => {
@@ -3610,11 +3629,21 @@ impl ArcenApp {
                 )
             });
             self.display_follow_polled = None;
-            self.root_wheel = WheelAccumulator::new(hello.precise_scroll_v1);
-            self.host_gestures_v1 = arcen_protocol::messages::supports_gestures_v1(
-                hello.input_protocol_version,
+            // The host's independently proved routes (one shared gate): a
+            // `Pixel` sample needs its own native or emulated route, never
+            // just `precise_scroll_v1`, and the coarse gesture offer
+            // overrides contradictory per-gesture claims.
+            let routes = arcen_deck_core::input::host_input_routes(&hello);
+            self.root_scroll = WindowScroll::for_host(hello.precise_scroll_v1, routes.pixel_scroll);
+            self.secondary_scrolls.clear();
+            self.host_gesture_routes = routes.gestures;
+            self.host_mouse_buttons = routes.mouse_buttons;
+            // The menu's input notes, built once for this offer.
+            self.input_notices = arcen_deck_core::screens::keyboard_help::input_route_notices(
                 hello.input_capabilities,
+                routes,
             );
+            self.input_notices_dirty = true;
             self.text_input
                 .set_host(hello.input_capabilities, hello.host_platform());
             self.host_clipboard_policy = hello.clipboard;
@@ -4417,7 +4446,10 @@ impl ArcenApp {
         self.host_supports_display_update = false;
         self.display_follow = None;
         self.display_follow_polled = None;
-        self.host_gestures_v1 = false;
+        self.host_gesture_routes = arcen_protocol::messages::GestureRoutesMsg::default();
+        self.host_mouse_buttons = arcen_protocol::messages::MouseButtonsMsg::default();
+        // Detached: the notes go with the offer and the menu drops them.
+        self.clear_input_notices();
         self.text_input.reset();
         self.display_fit.reset();
         self.active_cursor_mode = CursorMode::Local;
@@ -4440,17 +4472,17 @@ impl ArcenApp {
         }
         self.presented_host_cursor = None;
         self.sharp_host_cursor = None;
-        self.remote_pointer_buttons = [false; 3];
+        self.remote_pointer_buttons = [false; 5];
         self.relative_motion.clear();
         // Item 3 (enablement audit): a fresh attach or a reconnect/resume
         // must never inherit a leftover partial notch from a prior
-        // connection generation. `secondary_wheels` is already cleared by
-        // `close_multi_window_session` just above; root's own wheel is
+        // connection generation. `secondary_scrolls` is already cleared by
+        // `close_multi_window_session` just above; root's own scroll state is
         // replaced here, exactly at this single "session (re)attach"
         // chokepoint every fresh connect and every resume/reconnect both
         // funnel through, and again by the new hello with its precise
         // scroll answer.
-        self.root_wheel = WheelAccumulator::new(false);
+        self.root_scroll = WindowScroll::default();
         self.media = Some(shared);
         self.session_hello_handled = false;
         self.video_frames_seen = 0;
@@ -4557,7 +4589,7 @@ impl ArcenApp {
         self.secondary_refresh_superseded_pending.clear();
         self.secondary_worker_superseded_seen.clear();
         self.secondary_tablet_targets.clear();
-        self.secondary_wheels.clear();
+        self.secondary_scrolls.clear();
         self.secondary_retained_frames.clear();
         self.secondary_full_frame_refresh_needed.clear();
         self.secondary_full_frame_refresh_sent.clear();
@@ -4587,7 +4619,7 @@ impl ArcenApp {
         // (a later commit reusing the same negotiated ids, or root's own
         // plain single-monitor scrolling once no multi-window session
         // remains at all).
-        self.root_wheel.clear();
+        self.root_scroll.clear();
         self.pen.borrow_mut().last_region_viewport = None;
         self.active_secondary_keyboard_focus = None;
         self.active_keyboard_viewport = None;
@@ -5055,7 +5087,7 @@ impl ArcenApp {
             if !self.region_input_confirmed {
                 tracing::error!(
                     target: crate::logging::target::INPUT,
-                    "region input send blocked because input-v4 capability was not negotiated",
+                    "region input send blocked because the region-input capability was not negotiated",
                 );
                 return false;
             }
@@ -5074,9 +5106,6 @@ impl ArcenApp {
     }
 
     fn send_gesture_value(&mut self, value: serde_json::Value, input_type: &'static str) {
-        if !self.host_gestures_v1 {
-            return;
-        }
         self.settle_command_for_pointer();
         if self.send_session_json(value) {
             self.record_input_sent(input_type);
@@ -5084,8 +5113,13 @@ impl ArcenApp {
     }
 
     /// One trackpad gesture step, as the shared model sends it (the
-    /// Windows Deck sends the same messages for a touchpad pinch).
+    /// Windows Deck sends the same messages for a touchpad pinch). Only a
+    /// gesture the host says it carries out, natively or as a shortcut, is
+    /// sent: a refused or unstated one sends nothing and takes no sequence.
     fn send_gesture_sample(&mut self, sample: arcen_input::GestureSample) {
+        if !sample.route(self.host_gesture_routes).accepted() {
+            return;
+        }
         let wire = sample.wire(self.next_input_sequence(), Self::now_epoch_ns());
         let Ok(value) = wire.to_value() else {
             return;
@@ -5105,7 +5139,7 @@ impl ArcenApp {
         if !samples.is_empty() {
             self.last_local_input = Some(Instant::now());
         }
-        if !focused || !self.host_gestures_v1 {
+        if !focused {
             return;
         }
         #[cfg(target_os = "macos")]
@@ -5227,13 +5261,15 @@ impl ArcenApp {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Sends one converted scroll for `viewport` through the region runtime.
+    /// A phase with no travel is sent as such: the end of a gesture is what
+    /// lets the host start its own momentum, and no unit of travel is
+    /// invented for it.
     fn dispatch_region_pointer_scroll(
         &mut self,
         viewport: RegionViewport,
         local_fraction: (f64, f64),
-        dx: i32,
-        dy: i32,
+        scroll: RegionScroll,
         motion_mode: PointerMotionMode,
     ) {
         self.settle_command_for_pointer();
@@ -5245,11 +5281,13 @@ impl ArcenApp {
             };
             {
                 let mut sequence = self.input_sequence.get();
-                let result = runtime.pointer_scroll(
+                let result = runtime.pointer_scroll_units_with_details(
                     viewport,
                     local_fraction,
-                    dx,
-                    dy,
+                    scroll.dx,
+                    scroll.dy,
+                    scroll.unit,
+                    scroll.phase,
                     &mut sequence,
                     timestamp_ns,
                 );
@@ -5299,7 +5337,7 @@ impl ArcenApp {
         validated: &ValidatedAppliedTopology,
         monitor_id: arcen_media::SessionMonitorId,
         local_fraction: (f64, f64),
-        buttons: [(u8, bool); 3],
+        buttons: impl AsRef<[(u8, bool)]>,
     ) {
         if secondary_pointer_dispatch_suppressed_by_other_owner(
             self.pointer_lock,
@@ -5308,6 +5346,13 @@ impl ArcenApp {
         ) {
             return;
         }
+        // A side button the host did not advertise is never held here, so it
+        // neither starts a drag nor reaches the host.
+        let buttons: Vec<(u8, bool)> = buttons
+            .as_ref()
+            .iter()
+            .map(|&(button, pressed)| (button, pressed && self.host_takes_button(button)))
+            .collect();
         if !self.ensure_region_runtime_for_validated(validated) {
             return;
         }
@@ -5367,7 +5412,7 @@ impl ArcenApp {
         validated: &ValidatedAppliedTopology,
         monitor_id: arcen_media::SessionMonitorId,
         local_fraction: (f64, f64),
-        scroll: egui::Vec2,
+        wheel_events: &[WindowWheelEvent],
     ) {
         if secondary_pointer_dispatch_suppressed_by_other_owner(
             self.pointer_lock,
@@ -5376,16 +5421,16 @@ impl ArcenApp {
         ) {
             return;
         }
-        let (travel_x, travel_y) = deck_wheel_travel(scroll);
-        let Some((dx, dy)) = self
-            .secondary_wheels
+        let template = self.root_scroll;
+        let scale = self.secondary_picture_scale(validated, monitor_id);
+        let scrolls = self
+            .secondary_scrolls
             .entry(monitor_id)
-            .or_insert_with(|| WheelAccumulator::new(false))
-            .travel_xy(travel_x, travel_y)
-            .and_then(|scroll| scroll.whole_lines())
-        else {
+            .or_insert_with(|| template.fresh())
+            .scrolls(wheel_events, scale);
+        if scrolls.is_empty() {
             return;
-        };
+        }
         if !self.ensure_region_runtime_for_validated(validated) {
             return;
         }
@@ -5406,7 +5451,29 @@ impl ArcenApp {
         let Some(viewport) = self.region_viewport_for_monitor(target) else {
             return;
         };
-        self.dispatch_region_pointer_scroll(viewport, fraction, dx, dy, motion_mode);
+        for scroll in scrolls {
+            self.dispatch_region_pointer_scroll(viewport, fraction, scroll, motion_mode);
+        }
+    }
+
+    /// Host pixels per point of this secondary window's own picture, so a
+    /// finger's travel moves the host's content by the distance it moves
+    /// on screen here, whatever size the window and the monitor have.
+    fn secondary_picture_scale(
+        &self,
+        validated: &ValidatedAppliedTopology,
+        monitor_id: arcen_media::SessionMonitorId,
+    ) -> f64 {
+        let width = validated
+            .monitor_rect(monitor_id)
+            .map(|rect| f64::from(rect.width_px));
+        let image = self
+            .secondary_deferred_viewports
+            .get(&monitor_id)
+            .and_then(|state| state.lock().ok().and_then(|state| state.image_rect));
+        image.map_or(1.0, |image| {
+            host_picture_scale(width, f64::from(image.width()))
+        })
     }
 
     /// One `drive_multi_window` frame's entire button/scroll dispatch for
@@ -5433,8 +5500,8 @@ impl ArcenApp {
         validated: &ValidatedAppliedTopology,
         monitor_id: arcen_media::SessionMonitorId,
         live_local_fraction: Option<(f64, f64)>,
-        buttons: [(u8, bool); 3],
-        scroll: egui::Vec2,
+        buttons: impl AsRef<[(u8, bool)]>,
+        wheel_events: &[WindowWheelEvent],
     ) {
         if let Some(fraction) = live_local_fraction {
             self.secondary_last_known_local_fraction
@@ -5475,8 +5542,8 @@ impl ArcenApp {
             return;
         };
         self.dispatch_secondary_pointer(validated, monitor_id, local_fraction, buttons);
-        if scroll != egui::Vec2::ZERO {
-            self.dispatch_secondary_scroll(validated, monitor_id, local_fraction, scroll);
+        if !wheel_events.is_empty() {
+            self.dispatch_secondary_scroll(validated, monitor_id, local_fraction, wheel_events);
         }
     }
 
@@ -5621,7 +5688,7 @@ impl ArcenApp {
                         monitor_id,
                         sample.fraction,
                         buttons,
-                        egui::Vec2::ZERO,
+                        &[],
                     );
                 }
                 SecondaryPointerStep::Motion(motion) => {
@@ -5832,10 +5899,10 @@ impl ArcenApp {
             /// simply absent from this frame's routing table rather than
             /// present with a guessed target.
             tablet_target: Option<(isize, ViewSize)>,
-            /// Raw per-frame scroll delta observed on this viewport, mapped
-            /// through the same discrete-wheel-tick bucketing as root's own
-            /// scroll handling and forwarded via `dispatch_secondary_scroll`.
-            scroll: egui::Vec2,
+            /// Raw wheel and trackpad events observed on this viewport, in
+            /// order, converted by the same `WindowScroll` code as root's
+            /// own scroll and forwarded via `dispatch_secondary_scroll`.
+            wheel: Vec<WindowWheelEvent>,
             /// Whether this result carries input not yet dispatched; see
             /// `DeferredSecondaryOutput::input_fresh`.
             input_fresh: bool,
@@ -5961,7 +6028,7 @@ impl ArcenApp {
                                 focused: false,
                                 keyboard_events: Vec::new(),
                                 tablet_target: None,
-                                scroll: egui::Vec2::ZERO,
+                                wheel: Vec::new(),
                                 input_fresh: false,
                             });
                             continue;
@@ -5983,7 +6050,7 @@ impl ArcenApp {
                                 focused: false,
                                 keyboard_events: Vec::new(),
                                 tablet_target: None,
-                                scroll: egui::Vec2::ZERO,
+                                wheel: Vec::new(),
                                 input_fresh: false,
                             });
                             continue;
@@ -6256,7 +6323,7 @@ impl ArcenApp {
                 });
                 let local_fraction =
                     secondary_local_fraction(image_rect, pointer_pos, capture.pointer_in_use);
-                let scroll = ui.input(|input| input.smooth_scroll_delta());
+                let wheel = wheel_events_of(&keyboard_events);
                 let window_height = f64::from(ui.ctx().content_rect().height());
                 let tablet_target = window_number_for_title(&title).map(|window_number| {
                     (
@@ -6294,15 +6361,17 @@ impl ArcenApp {
                     .into_iter()
                     .filter(|event| !is_pointer_event(event))
                     .collect();
-                let has_new_input = !new_keys.is_empty() || scroll != egui::Vec2::ZERO;
-                let (mut pending_keys, pending_scroll, pending) = state
+                let has_new_input = !new_keys.is_empty() || !wheel.is_empty();
+                let (mut pending_keys, mut pending_wheel, pending) = state
                     .output
                     .take()
                     .filter(|output| output.input_fresh)
-                    .map_or((Vec::new(), egui::Vec2::ZERO, false), |output| {
-                        (output.keyboard_events, output.scroll, true)
+                    .map_or((Vec::new(), Vec::new(), false), |output| {
+                        (output.keyboard_events, output.wheel, true)
                     });
                 pending_keys.extend(new_keys);
+                // In the order the events arrived, across passes.
+                pending_wheel.extend(wheel);
                 if has_new_input {
                     ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
                 }
@@ -6315,7 +6384,7 @@ impl ArcenApp {
                     focused,
                     keyboard_events: pending_keys,
                     tablet_target,
-                    scroll: pending_scroll + scroll,
+                    wheel: pending_wheel,
                     input_fresh: pending || has_new_input,
                 });
                 state.viewport_paint_ms.push(viewport_paint_ms);
@@ -6335,7 +6404,7 @@ impl ArcenApp {
                 if let Some(pending) = state.output.as_mut() {
                     pending.input_fresh = false;
                     pending.keyboard_events.clear();
-                    pending.scroll = egui::Vec2::ZERO;
+                    pending.wheel.clear();
                 }
                 (output, state.texture.clone(), state.drain_timings())
             };
@@ -6353,7 +6422,7 @@ impl ArcenApp {
                     focused: false,
                     keyboard_events: Vec::new(),
                     tablet_target: None,
-                    scroll: egui::Vec2::ZERO,
+                    wheel: Vec::new(),
                     input_fresh: false,
                 });
                 continue;
@@ -6368,7 +6437,7 @@ impl ArcenApp {
                 focused: output.focused,
                 keyboard_events: output.keyboard_events,
                 tablet_target: output.tablet_target,
-                scroll: output.scroll,
+                wheel: output.wheel,
                 input_fresh: output.input_fresh,
             });
         }
@@ -6631,10 +6700,10 @@ impl ArcenApp {
                     self.dispatch_keyboard_events(&result.keyboard_events);
                 }
                 // Pointer moves, buttons and relative motion already left
-                // from `raw_input_hook`, event by event; only scroll (egui
-                // smooths it over the viewport's passes) leaves here, at the
+                // from `raw_input_hook`, event by event; only scroll leaves
+                // here, as the viewport's raw events in arrival order, at the
                 // pointer's position in this viewport.
-                if result.scroll != egui::Vec2::ZERO {
+                if !result.wheel.is_empty() {
                     let lock_owner = self.secondary_pointer_lock == Some(result.monitor_id);
                     let contained = self
                         .secondary_pointer_contained
@@ -6653,7 +6722,7 @@ impl ArcenApp {
                             &validated,
                             result.monitor_id,
                             fraction,
-                            result.scroll,
+                            &result.wheel,
                         );
                     }
                 }
@@ -6701,8 +6770,35 @@ impl ArcenApp {
         self.reconnect = None;
         self.reconnect_options = None;
         self.active_connection = None;
+        // The host is gone with its offer: its input notes go too.
+        self.clear_input_notices();
         self.end_devices();
         self.drop_session_handles();
+    }
+
+    /// Drops the input notes of a host that is no longer attached; the menu
+    /// is told once, on the next sync.
+    fn clear_input_notices(&mut self) {
+        self.input_notices.clear();
+        self.input_notices_dirty = true;
+    }
+
+    /// Hands the menu the input notes only when something changed: a new
+    /// offer, a detach, or the session starting or ending. Nothing is built
+    /// or compared per frame.
+    fn publish_input_notices(&mut self) {
+        let wanted = self.keyboard_owner_session && !self.input_notices.is_empty();
+        if !self.input_notices_dirty && wanted == self.input_notices_visible {
+            return;
+        }
+        let shown: &[String] = if self.keyboard_owner_session {
+            &self.input_notices
+        } else {
+            &[]
+        };
+        macos_menu::set_input_notices(shown);
+        self.input_notices_visible = wanted;
+        self.input_notices_dirty = false;
     }
 
     /// The session is over: its devices go back to this Mac, and the
@@ -7555,7 +7651,7 @@ impl ArcenApp {
                     if !self.remote_pointer_buttons[index] {
                         continue;
                     }
-                    let button = u8::try_from(index + 1).expect("three pointer buttons fit in u8");
+                    let button = u8::try_from(index + 1).expect("five pointer buttons fit in u8");
                     let mut sequence = self.input_sequence.get();
                     let result = runtime.pointer_button_at_latest(
                         button,
@@ -7605,7 +7701,7 @@ impl ArcenApp {
                 if !self.remote_pointer_buttons[index] {
                     continue;
                 }
-                let button = u8::try_from(index + 1).expect("three pointer buttons fit in u8");
+                let button = u8::try_from(index + 1).expect("five pointer buttons fit in u8");
                 self.send_mouse_button_wire(button, false, motion_mode);
                 tracing::debug!(
                     target: crate::logging::target::INPUT,
@@ -7615,7 +7711,7 @@ impl ArcenApp {
                 );
             }
         }
-        self.remote_pointer_buttons = [false; 3];
+        self.remote_pointer_buttons = [false; 5];
         if let Some(runtime) = self.region_runtime.borrow_mut().as_mut() {
             runtime.release_all();
         }
@@ -9750,8 +9846,14 @@ impl ArcenApp {
     /// Holds the last frame while the host's sign-in screen gives way to the
     /// signed-in desktop.
     fn signing_in_screen(&mut self, ui: &mut egui::Ui) {
+        let title = self
+            .login_window_handover
+            .as_ref()
+            .map_or("Signing in…", |handover| {
+                arcen_deck_core::reconnect_flow::handover_status(&handover.schedule)
+            });
         let held = self.held_frame();
-        if render_signing_in(ui, held) == HeldFrameAction::Disconnect {
+        if render_signing_in(ui, held, title) == HeldFrameAction::Disconnect {
             self.disconnect();
             self.status = "Disconnected".to_string();
             self.screen = AppScreen::Home;
@@ -9830,8 +9932,16 @@ impl ArcenApp {
             None
         };
         let Some(due) = due else {
+            let gave_up = arcen_deck_core::reconnect_flow::handover_gave_up(&handover.schedule)
+                .filter(|_| followable);
             self.login_window_handover = None;
-            return false;
+            let Some(reason) = gave_up else {
+                return false;
+            };
+            reason.clone_into(&mut self.status);
+            self.return_home(SignInFailure::SessionEnded, Some(reason.to_owned()));
+            ctx.request_repaint();
+            return true;
         };
         tracing::info!(
             target: crate::logging::target::SESSION,
@@ -9840,7 +9950,8 @@ impl ArcenApp {
             reconnect_in_ms = due.saturating_sub(self.reconnect_clock.now()).as_millis(),
             "sign-in screen closed; reconnecting to the desktop that replaces it",
         );
-        self.status = "Signing in…".to_string();
+        self.status =
+            arcen_deck_core::reconnect_flow::handover_status(&handover.schedule).to_owned();
         self.screen = AppScreen::SigningIn;
         ctx.request_repaint();
         true
@@ -10361,52 +10472,32 @@ impl ArcenApp {
                 modifiers: ui.input(|input| input.modifiers),
             });
 
-        let smooth_scroll = ui.input(egui::InputState::smooth_scroll_delta);
-        let wheel_events: Vec<(egui::MouseWheelUnit, egui::Vec2, egui::TouchPhase)> =
-            ui.input(|input| {
-                input
-                    .events
-                    .iter()
-                    .filter_map(|event| match event {
-                        egui::Event::MouseWheel {
-                            unit, delta, phase, ..
-                        } => Some((*unit, *delta, *phase)),
-                        _ => None,
-                    })
-                    .collect()
-            });
-        if !wheel_events.is_empty() || smooth_scroll != egui::Vec2::ZERO {
-            // What the platform actually hands the Deck for a scroll, recorded
-            // because a trackpad session once delivered hundreds of pointer
-            // events and not one scroll, and nothing said why. Trace, not
-            // debug: it fires on every scroll frame of every gesture.
+        let wheel_events = ui.input(|input| wheel_events_of(&input.events));
+        if !wheel_events.is_empty() {
+            // Counts and the gesture's phase only: never the travel itself.
+            // Trace, not debug: it fires on every scroll frame of every
+            // gesture.
             tracing::trace!(
                 target: crate::logging::target::INPUT,
-                wheel = ?wheel_events,
-                smooth_x = smooth_scroll.x,
-                smooth_y = smooth_scroll.y,
+                events = wheel_events.len(),
+                last_phase = ?wheel_events.last().map(|event| event.phase),
                 hovered = response.hovered(),
                 pointer_lock = self.pointer_lock,
-                remainder_x = self.root_wheel.remainder(WheelAxis::Horizontal),
-                remainder_y = self.root_wheel.remainder(WheelAxis::Vertical),
                 "scroll input"
             );
         }
-        // A trackpad on a host that takes it: forward each event's own travel
-        // and phase, so the host's applications run their own momentum and
-        // elastic edges. The notch path below quantised a trackpad to 120-point
-        // ticks and dropped its phase, which is why scrolling felt like a
-        // wheel, and a gentle drag could produce nothing at all.
+        // The raw events, never egui's smoothed delta (which spreads one event
+        // over later passes and swaps axes for a modifier): each goes through
+        // the one conversion every window shares, so a trackpad host keeps its
+        // travel and phase and a wheel stays whole notches.
         self.dispatch_root_scroll(
             image_rect,
             pointer_pos.or(self.last_pointer_view_pos),
             response.hovered() || self.pointer_lock,
-            smooth_scroll,
             &wheel_events,
         );
-        // Gestures are independent of how scrolling is carried; every current
-        // host takes precise scroll, so gating them on the notch path meant
-        // they were never sent.
+        // Gestures are independent of how scrolling is carried; each goes
+        // only where the host's route for it says it will be carried out.
         self.process_gesture_samples(response.hovered() || self.pointer_lock);
         // Keys, buttons and scrolling for this pass have been sent: pen
         // samples held behind them may go now.
@@ -10449,7 +10540,33 @@ impl ArcenApp {
                 canvas,
                 self.desk_note.map(str::to_owned),
                 self.host_note.map(str::to_owned),
+                self.output_depth_row(),
             ],
+        )
+    }
+
+    /// The Stream Statistics row for what a wide stream shows at the
+    /// glass: the dedicated layer is evidence of the presenter only
+    /// (`video_layer_status::output_depth_verdict`), so a working ten-bit
+    /// layer reads as unverified, not as proven.
+    fn output_depth_row(&self) -> Option<String> {
+        let ten_bit_stream = self
+            .negotiated_truth
+            .as_ref()?
+            .active
+            .bit_depth
+            .is_some_and(|depth| depth >= arcen_media::BitDepth::Ten);
+        let contract = if ten_bit_stream {
+            arcen_deck_core::present::PresenterPipeline::TenBit
+        } else {
+            arcen_deck_core::present::PresenterPipeline::EightBit
+        };
+        arcen_deck_core::screens::statistics::output_depth_row(
+            crate::ui::video_layer_status::output_depth_verdict(
+                contract,
+                self.dedicated_video_presentation,
+                self.dedicated_video_layer_has_picture,
+            ),
         )
     }
 
@@ -11725,24 +11842,20 @@ impl ArcenApp {
             .is_some()
             .then(|| self.active_connection.clone())
             .flatten();
+        use arcen_deck_core::screens::colour_check::{
+            next_connection_notice, reconnected_notice, reconnecting_status,
+        };
         match draft {
             Some(draft) => {
-                self.colour_check.notice =
-                    Some(format!("{what}. Reconnected: check the new session below."));
+                self.colour_check.notice = Some(reconnected_notice(what));
                 // Step aside for sign-in; the hello brings the panel back.
                 self.colour_check.open = false;
                 self.colour_check.reopen_on_session = true;
-                self.status = format!(
-                    "{what}. Sign in again to reconnect; your remote desktop and its \
-                     applications stay open."
-                );
+                self.status = reconnecting_status(what);
                 self.disconnect();
                 self.begin_connection_flow(draft, None, ctx);
             }
-            None => {
-                self.colour_check.notice =
-                    Some(format!("{what}. It applies to the next connection."));
-            }
+            None => self.colour_check.notice = Some(next_connection_notice(what)),
         }
     }
 
@@ -12194,9 +12307,9 @@ impl ArcenApp {
     /// Every window's partial notch is forgotten when focus leaves the
     /// Deck: travel gathered before belongs to a scroll that has ended.
     fn forget_partial_notches(&mut self) {
-        self.root_wheel.clear();
-        for wheel in self.secondary_wheels.values_mut() {
-            wheel.clear();
+        self.root_scroll.clear();
+        for scroll in self.secondary_scrolls.values_mut() {
+            scroll.clear();
         }
     }
 
@@ -13195,6 +13308,8 @@ impl ArcenApp {
             macos_menu::set_clipboard_notice(clipboard_notice);
             self.clipboard_notice_shown = clipboard_notice;
         }
+        // Only on a change; see `publish_input_notices`.
+        self.publish_input_notices();
     }
 
     /// "Clipboard is turned off by this host." while a session's host
@@ -13631,7 +13746,35 @@ impl ArcenApp {
         }
     }
 
+    /// Whether a button may be pressed on the host: only one it offers
+    /// (`mouse_buttons`, the shared rule `SessionInput` applies); nothing is
+    /// pressed before a hello. A button that is held is released whatever
+    /// the offer says, so this is asked of presses only.
+    fn host_takes_button(&self, wire_button: u8) -> bool {
+        self.host_mouse_buttons.accepts(wire_button)
+    }
+
+    /// Whether the host holds this wire button down because this Deck pressed
+    /// it.
+    fn host_holds_button(&self, wire_button: u8) -> bool {
+        wire_button
+            .checked_sub(1)
+            .and_then(|index| self.remote_pointer_buttons.get(usize::from(index)))
+            .copied()
+            .unwrap_or(false)
+    }
+
     fn send_mouse_button(&mut self, rect: egui::Rect, pos: egui::Pos2, button: u8, pressed: bool) {
+        // A press the host did not offer is never sent, and neither is the
+        // release of that press; the release of a held button always is.
+        let allowed = if pressed {
+            self.host_takes_button(button)
+        } else {
+            self.host_holds_button(button)
+        };
+        if !allowed {
+            return;
+        }
         let motion_mode = if self.pointer_lock {
             PointerMotionMode::Relative
         } else {
@@ -13731,98 +13874,35 @@ impl ArcenApp {
     }
 
     /// One root pass's scroll, while the pointer is over the picture or
-    /// locked to it.
+    /// locked to it. The raw events go through the same conversion a
+    /// secondary window uses (`WindowScroll`), with root's own state and
+    /// this picture's scale.
     fn dispatch_root_scroll(
         &mut self,
         image_rect: egui::Rect,
         pos: Option<egui::Pos2>,
         over_picture: bool,
-        smooth_scroll: egui::Vec2,
-        wheel_events: &[(egui::MouseWheelUnit, egui::Vec2, egui::TouchPhase)],
+        wheel_events: &[WindowWheelEvent],
     ) {
         if !over_picture {
             return;
         }
-        if self.root_wheel.precise_host() {
-            if let Some(pos) = pos {
-                self.send_wheel_events_precisely(image_rect, pos, wheel_events);
-            }
-            return;
-        }
-        let (dx, dy) = deck_wheel_travel(smooth_scroll);
-        let Some(scroll) = self.root_wheel.travel_xy(dx, dy) else {
+        let Some(pos) = pos else {
             return;
         };
-        if let (Some(pos), Some((dx, dy))) = (pos, scroll.whole_lines()) {
-            self.send_mouse_scroll(image_rect, pos, dx, dy);
+        let scale = host_picture_scale(
+            self.remote_frame_size.map(|[width, _]| width as f64),
+            f64::from(image_rect.width()),
+        );
+        for scroll in self.root_scroll.scrolls(wheel_events, scale) {
+            self.send_scroll(image_rect, pos, scroll);
         }
     }
 
-    /// Sends one frame's wheel events to a host that takes precise scroll.
-    ///
-    /// Point events keep their fractional travel and phase. Line events — a
-    /// physical wheel — go as whole lines through the shared accumulator
-    /// (`WheelAccumulator::notches`), which keeps a smooth wheel's fraction
-    /// of a line until it completes one instead of truncating it away.
-    fn send_wheel_events_precisely(
-        &mut self,
-        rect: egui::Rect,
-        pos: egui::Pos2,
-        events: &[(egui::MouseWheelUnit, egui::Vec2, egui::TouchPhase)],
-    ) {
-        // Deck points to host pixels, so a finger's travel moves the host's
-        // content by the distance it moves on screen here.
-        let scale = self
-            .remote_frame_size
-            .filter(|_| rect.width() > 0.0)
-            .map_or(1.0, |[width, _]| width as f64 / f64::from(rect.width()));
-        for &(unit, delta, phase) in events {
-            match unit {
-                egui::MouseWheelUnit::Point => {
-                    let phase = match phase {
-                        egui::TouchPhase::Start => arcen_protocol::messages::ScrollPhaseMsg::Began,
-                        egui::TouchPhase::Move => arcen_protocol::messages::ScrollPhaseMsg::Changed,
-                        egui::TouchPhase::End => arcen_protocol::messages::ScrollPhaseMsg::Ended,
-                        egui::TouchPhase::Cancel => {
-                            arcen_protocol::messages::ScrollPhaseMsg::Cancelled
-                        }
-                    };
-                    let (dx, dy) = deck_wheel_travel(delta);
-                    self.send_precise_scroll(rect, pos, dx * scale, dy * scale, phase);
-                }
-                egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => {
-                    let lines = if unit == egui::MouseWheelUnit::Page {
-                        delta * 10.0
-                    } else {
-                        delta
-                    };
-                    // Whole lines on every host; the fraction waits in
-                    // root's wheel until it completes one.
-                    let (dx, dy) = deck_wheel_travel(lines);
-                    let notch = f64::from(arcen_input::deck_wheel::WHEEL_DELTA);
-                    if let Some((dx, dy)) = self
-                        .root_wheel
-                        .notches_xy(dx * notch, dy * notch)
-                        .and_then(|scroll| scroll.whole_lines())
-                    {
-                        self.send_mouse_scroll(rect, pos, dx, dy);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Sends one point-unit scroll with its phase through the region runtime,
-    /// so it takes the session's input sequence and pointer position like any
-    /// other pointer event.
-    fn send_precise_scroll(
-        &mut self,
-        rect: egui::Rect,
-        pos: egui::Pos2,
-        dx: f64,
-        dy: f64,
-        phase: arcen_protocol::messages::ScrollPhaseMsg,
-    ) {
+    /// Sends one converted scroll through the region runtime, so it takes
+    /// the session's input sequence and pointer position like any other
+    /// pointer event.
+    fn send_scroll(&mut self, rect: egui::Rect, pos: egui::Pos2, scroll: RegionScroll) {
         let motion_mode = if self.pointer_lock {
             PointerMotionMode::Relative
         } else {
@@ -13837,80 +13917,7 @@ impl ArcenApp {
         if motion_mode == PointerMotionMode::Absolute {
             self.last_pointer_view_pos = Some(Self::clamp_to_rect(rect, pos));
         }
-        let units =
-            |value: f64| (value * arcen_media::LOGICAL_UNITS_PER_PIXEL as f64).round() as i64;
-        // A zero-travel event still matters when it carries a phase: the end
-        // of a gesture is what lets the host start its own momentum.
-        let (ux, uy) = (units(dx), units(dy));
-        let (ux, uy) =
-            if ux == 0 && uy == 0 && phase != arcen_protocol::messages::ScrollPhaseMsg::Changed {
-                (0, 1)
-            } else {
-                (ux, uy)
-            };
-        if ux == 0 && uy == 0 {
-            return;
-        }
-        self.settle_command_for_pointer();
-        let scroll_phase = match phase {
-            arcen_protocol::messages::ScrollPhaseMsg::None => arcen_input::ScrollPhase::None,
-            arcen_protocol::messages::ScrollPhaseMsg::Began => arcen_input::ScrollPhase::Began,
-            arcen_protocol::messages::ScrollPhaseMsg::Changed => arcen_input::ScrollPhase::Changed,
-            arcen_protocol::messages::ScrollPhaseMsg::Ended => arcen_input::ScrollPhase::Ended,
-            arcen_protocol::messages::ScrollPhaseMsg::Cancelled => {
-                arcen_input::ScrollPhase::Cancelled
-            }
-        };
-        let timestamp_ns = Self::now_epoch_ns();
-        let result = {
-            let mut region_runtime = self.region_runtime.borrow_mut();
-            let Some(runtime) = region_runtime.as_mut() else {
-                return;
-            };
-            {
-                let mut sequence = self.input_sequence.get();
-                let result = runtime.pointer_scroll_units_with_details(
-                    viewport,
-                    local_fraction,
-                    ux,
-                    uy,
-                    arcen_input::ScrollUnit::Point,
-                    scroll_phase,
-                    &mut sequence,
-                    timestamp_ns,
-                );
-                self.input_sequence.set(sequence);
-                result
-            }
-        };
-        let Ok(messages) = result else {
-            return;
-        };
-        if self.uses_region_input_wire() {
-            self.send_region_messages(messages, motion_mode);
-        } else {
-            for message in self.adapt_region_messages(&messages, motion_mode) {
-                self.send_legacy_region_message(message);
-            }
-        }
-    }
-
-    fn send_mouse_scroll(&mut self, rect: egui::Rect, pos: egui::Pos2, dx: i32, dy: i32) {
-        let motion_mode = if self.pointer_lock {
-            PointerMotionMode::Relative
-        } else {
-            PointerMotionMode::Absolute
-        };
-        let Some(local_fraction) = Self::viewport_local_fraction(rect, pos) else {
-            return;
-        };
-        let Some(viewport) = self.primary_region_viewport() else {
-            return;
-        };
-        if motion_mode == PointerMotionMode::Absolute {
-            self.last_pointer_view_pos = Some(Self::clamp_to_rect(rect, pos));
-        }
-        self.dispatch_region_pointer_scroll(viewport, local_fraction, dx, dy, motion_mode);
+        self.dispatch_region_pointer_scroll(viewport, local_fraction, scroll, motion_mode);
     }
 
     /// Whether the tablet pipeline currently holds pen authority: the
@@ -14296,12 +14303,37 @@ impl ArcenApp {
     }
 }
 
-/// egui's scroll delta in `arcen_input::deck_wheel`'s sign: x as egui
-/// delivers it, y negated. This is the macOS Deck's one sign conversion;
-/// the notch, smooth-wheel and trackpad paths all go through it.
-#[must_use]
-fn deck_wheel_travel(delta: egui::Vec2) -> (f64, f64) {
-    (f64::from(delta.x), -f64::from(delta.y))
+/// Every raw wheel event of a pass, in arrival order, as the shared window
+/// scroll takes them: egui's content translation in picture points, with no
+/// sign change here (the one conversion is shared).
+fn wheel_events_of(events: &[egui::Event]) -> Vec<WindowWheelEvent> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            egui::Event::MouseWheel {
+                unit, delta, phase, ..
+            } => Some(WindowWheelEvent {
+                unit: match unit {
+                    egui::MouseWheelUnit::Point => WindowWheelUnit::Point,
+                    egui::MouseWheelUnit::Line => WindowWheelUnit::Line,
+                    egui::MouseWheelUnit::Page => WindowWheelUnit::Page,
+                },
+                content_x: f64::from(delta.x),
+                content_y: f64::from(delta.y),
+                phase: scroll_phase(*phase),
+            }),
+            _ => None,
+        })
+        .collect()
+}
+
+const fn scroll_phase(phase: egui::TouchPhase) -> ScrollPhase {
+    match phase {
+        egui::TouchPhase::Start => ScrollPhase::Began,
+        egui::TouchPhase::Move => ScrollPhase::Changed,
+        egui::TouchPhase::End => ScrollPhase::Ended,
+        egui::TouchPhase::Cancel => ScrollPhase::Cancelled,
+    }
 }
 
 /// Resolves this frame's secondary keyboard-focus *winner* from the raw
@@ -14624,23 +14656,26 @@ fn secondary_pointer_position(
 
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SecondaryPointerCapture {
-    accepted_buttons: [bool; 3],
-    ignored_buttons: [bool; 3],
-    buttons: [(u8, bool); 3],
+struct SecondaryPointerCapture<const N: usize> {
+    accepted_buttons: [bool; N],
+    ignored_buttons: [bool; N],
+    buttons: [(u8, bool); N],
     pointer_in_use: bool,
 }
 
-fn secondary_pointer_capture_for_frame(
+/// Which presses a secondary viewport owns this frame. `N` is how many
+/// buttons the caller tracks (the five of `POINTER_BUTTON_WIRE_MAPPING`);
+/// an event for a button beyond them is not tracked at all.
+fn secondary_pointer_capture_for_frame<const N: usize>(
     image_rect: egui::Rect,
     events: &[egui::Event],
-    accepted_active: [bool; 3],
-    ignored_active: [bool; 3],
-    raw_buttons: [(u8, bool); 3],
-) -> SecondaryPointerCapture {
+    accepted_active: [bool; N],
+    ignored_active: [bool; N],
+    raw_buttons: [(u8, bool); N],
+) -> SecondaryPointerCapture<N> {
     let mut accepted_buttons = accepted_active;
     let mut ignored_buttons = ignored_active;
-    let mut accepted_release_seen = [false; 3];
+    let mut accepted_release_seen = [false; N];
 
     for event in events {
         let egui::Event::PointerButton {
@@ -14655,6 +14690,7 @@ fn secondary_pointer_capture_for_frame(
         let Some(index) = POINTER_BUTTON_WIRE_MAPPING
             .iter()
             .position(|(mapped, _)| mapped == button)
+            .filter(|index| *index < N)
         else {
             continue;
         };
@@ -15896,6 +15932,11 @@ mod tests {
                     pressed: false,
                 },
                 OrderedPointerEvent::Button {
+                    pos: egui::pos2(3.0, 3.0),
+                    wire_button: 4,
+                    pressed: true,
+                },
+                OrderedPointerEvent::Button {
                     pos: egui::pos2(4.0, 4.0),
                     wire_button: 3,
                     pressed: true,
@@ -17123,8 +17164,23 @@ mod tests {
         assert_eq!(app.devices_menu_shown, Some(None));
     }
 
+    /// The buttons a v5 Pier states it injects: all five.
+    fn v5_mouse_buttons() -> arcen_protocol::messages::MouseButtonsMsg {
+        use arcen_protocol::messages::InputCapabilityAvailability::Available;
+        arcen_protocol::messages::MouseButtonsMsg {
+            left: Available,
+            middle: Available,
+            right: Available,
+            back: Available,
+            forward: Available,
+        }
+    }
+
     fn app_with_command_channel() -> (ArcenApp, mpsc::UnboundedReceiver<SessionCommand>) {
         let mut app = ArcenApp::default();
+        // A connected host: what a v5 hello says about its buttons (nothing
+        // is pressed before a hello).
+        app.host_mouse_buttons = v5_mouse_buttons();
         let (commands, receiver) = mpsc::unbounded_channel();
         app.session_commands = Some(SessionCommandSender::for_test(commands));
         let (events, _events_rx) = mpsc::unbounded_channel();
@@ -18587,7 +18643,7 @@ mod tests {
         let (mut app, mut receiver) = app_with_command_channel();
         let monitor_id = arcen_media::SessionMonitorId::new(2).expect("valid id");
         app.secondary_pointer_lock = Some(monitor_id);
-        app.remote_pointer_buttons = [true, false, false];
+        app.remote_pointer_buttons = [true, false, false, false, false];
         app.secondary_relative_motion
             .entry(monitor_id)
             .or_default()
@@ -18620,7 +18676,7 @@ mod tests {
             "F9 must clear the secondary's own lock"
         );
         assert!(!app.secondary_relative_motion.contains_key(&monitor_id));
-        assert_eq!(app.remote_pointer_buttons, [false; 3]);
+        assert_eq!(app.remote_pointer_buttons, [false; 5]);
         // Root's own state must be untouched by a secondary-owned release.
         assert!(!app.pointer_lock, "root never held a lock here");
         assert_eq!(
@@ -18637,7 +18693,7 @@ mod tests {
         let (mut app, mut receiver) = app_with_command_channel();
         assert!(app.secondary_pointer_lock.is_none());
         app.pointer_lock = true;
-        app.remote_pointer_buttons = [true, false, false];
+        app.remote_pointer_buttons = [true, false, false, false, false];
         app.relative_motion.accumulate(0.5, -0.5).unwrap();
 
         app.process_keyboard_event(&key_event(egui::Key::Home, true, control_option()));
@@ -18651,7 +18707,220 @@ mod tests {
         assert!(receiver.try_recv().is_err());
         assert!(!app.pointer_lock);
         assert_eq!(app.relative_motion.residual(), (0.0, 0.0));
-        assert_eq!(app.remote_pointer_buttons, [false; 3]);
+        assert_eq!(app.remote_pointer_buttons, [false; 5]);
+    }
+
+    /// Every `(button, pressed)` of the `mouse_button` messages sent so far.
+    fn drain_mouse_buttons(
+        receiver: &mut mpsc::UnboundedReceiver<SessionCommand>,
+    ) -> Vec<(u64, bool)> {
+        let mut buttons = Vec::new();
+        while let Ok(command) = receiver.try_recv() {
+            if let SessionCommand::Json(value) = command {
+                if value["type"] == "mouse_button" {
+                    buttons.push((
+                        value["button"].as_u64().expect("button"),
+                        value["pressed"].as_bool().expect("pressed"),
+                    ));
+                }
+            }
+        }
+        buttons
+    }
+
+    #[test]
+    fn a_side_button_goes_only_to_a_host_that_advertised_it_and_is_released_with_the_rest() {
+        use arcen_protocol::messages::{InputCapabilityAvailability::Available, MouseButtonsMsg};
+        let (mut app, mut receiver) = app_with_command_channel();
+        app.remote_frame_size = Some([1920, 1080]);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 540.0));
+        let pos = egui::pos2(480.0, 270.0);
+        let three = MouseButtonsMsg {
+            left: Available,
+            middle: Available,
+            right: Available,
+            ..MouseButtonsMsg::default()
+        };
+
+        // A host that offers three: the side buttons neither press nor leave
+        // a held state or a stray release behind; the three go.
+        app.host_mouse_buttons = three;
+        app.send_mouse_button(rect, pos, 4, true);
+        app.send_mouse_button(rect, pos, 4, false);
+        assert!(drain_mouse_buttons(&mut receiver).is_empty());
+        app.send_mouse_button(rect, pos, 3, true);
+        assert_eq!(drain_mouse_buttons(&mut receiver), vec![(3, true)]);
+        app.send_mouse_button(rect, pos, 3, false);
+        assert_eq!(drain_mouse_buttons(&mut receiver), vec![(3, false)]);
+
+        // The same rule for every button, the three included: before a hello
+        // (nothing offered) nothing is pressed.
+        app.host_mouse_buttons = MouseButtonsMsg::default();
+        app.send_mouse_button(rect, pos, 1, true);
+        assert!(drain_mouse_buttons(&mut receiver).is_empty());
+
+        app.host_mouse_buttons = v5_mouse_buttons();
+        app.send_mouse_button(rect, pos, 4, true);
+        app.send_mouse_button(rect, pos, 5, true);
+        assert_eq!(
+            drain_mouse_buttons(&mut receiver),
+            vec![(4, true), (5, true)]
+        );
+        assert_eq!(
+            app.remote_pointer_buttons,
+            [false, false, false, true, true],
+            "both side buttons are held on the host"
+        );
+
+        // The offer changes under a held button: its release still goes, and
+        // a press of what is no longer offered does not.
+        app.host_mouse_buttons = three;
+        app.send_mouse_button(rect, pos, 5, true);
+        assert!(drain_mouse_buttons(&mut receiver).is_empty());
+        app.send_mouse_button(rect, pos, 4, false);
+        assert_eq!(drain_mouse_buttons(&mut receiver), vec![(4, false)]);
+
+        // Losing the pointer lock, or focus, lets go of every held button,
+        // whatever the offer says now.
+        app.release_remote_pointer_buttons("focus_lost", PointerMotionMode::Absolute);
+        assert_eq!(drain_mouse_buttons(&mut receiver), vec![(5, false)]);
+        assert_eq!(app.remote_pointer_buttons, [false; 5]);
+    }
+
+    #[test]
+    fn egui_side_buttons_map_to_the_wire_back_and_forward() {
+        let events = [
+            pointer_button_event_for(egui::PointerButton::Extra1, egui::pos2(1.0, 1.0), true),
+            pointer_button_event_for(egui::PointerButton::Extra2, egui::pos2(1.0, 1.0), true),
+        ];
+        let wire: Vec<u8> = ordered_pointer_events(&events)
+            .into_iter()
+            .filter_map(|event| match event {
+                OrderedPointerEvent::Button { wire_button, .. } => Some(wire_button),
+                OrderedPointerEvent::Moved(_) => None,
+            })
+            .collect();
+        assert_eq!(wire, vec![4, 5]);
+        // A secondary window holds them through a drag that leaves its picture,
+        // the same as the three, and lets go on the release.
+        let picture = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0));
+        let down = [(1, false), (2, false), (3, false), (4, true), (5, false)];
+        let capture = secondary_pointer_capture_for_frame(
+            picture,
+            &[pointer_button_event_for(
+                egui::PointerButton::Extra1,
+                egui::pos2(50.0, 50.0),
+                true,
+            )],
+            [false; 5],
+            [false; 5],
+            down,
+        );
+        assert_eq!(capture.accepted_buttons, [false, false, false, true, false]);
+        assert_eq!(capture.buttons, down);
+        let released = secondary_pointer_capture_for_frame(
+            picture,
+            &[pointer_button_event_for(
+                egui::PointerButton::Extra1,
+                egui::pos2(500.0, 500.0),
+                false,
+            )],
+            capture.accepted_buttons,
+            capture.ignored_buttons,
+            [(1, false), (2, false), (3, false), (4, false), (5, false)],
+        );
+        assert_eq!(released.accepted_buttons, [false; 5]);
+        assert!(released.pointer_in_use, "the release itself is still ours");
+    }
+
+    #[test]
+    fn a_gesture_goes_only_where_the_host_carries_it_out() {
+        use arcen_input::GestureSample;
+        use arcen_protocol::messages::{GestureRouteMsg, GestureRoutesMsg};
+        let (mut app, mut receiver) = app_with_command_channel();
+        let pinch = GestureSample::Magnify {
+            scale_delta: 0.1,
+            phase: ScrollPhaseMsg::Began,
+        };
+        // Before any hello, or against a host that states no route, nothing is
+        // sent and no input sequence is spent.
+        let before = app.input_sequence.get();
+        app.send_gesture_sample(pinch);
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(app.input_sequence.get(), before);
+        // Only the pinch, as a shortcut: the rotation and the swipe are
+        // refused on this host and are not sent.
+        app.host_gesture_routes = GestureRoutesMsg::shortcut_pinch_only();
+        app.send_gesture_sample(pinch);
+        assert_eq!(receive_json(&mut receiver)["type"], "gesture_magnify");
+        app.send_gesture_sample(GestureSample::Rotate {
+            degrees_delta: 5.0,
+            phase: ScrollPhaseMsg::Changed,
+        });
+        app.send_gesture_sample(GestureSample::SmartZoom);
+        assert!(receiver.try_recv().is_err());
+        app.host_gesture_routes.rotate = GestureRouteMsg::Native;
+        app.send_gesture_sample(GestureSample::Rotate {
+            degrees_delta: 5.0,
+            phase: ScrollPhaseMsg::Changed,
+        });
+        assert_eq!(receive_json(&mut receiver)["type"], "gesture_rotate");
+    }
+
+    #[test]
+    fn a_pixel_goes_only_to_a_host_with_a_pixel_route() {
+        use arcen_protocol::messages::GestureRouteMsg::{Emulated, Refused, Unknown};
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 540.0));
+        let pos = Some(egui::pos2(480.0, 270.0));
+        let sent = |precise: bool, route| {
+            let (mut app, mut receiver) = app_with_command_channel();
+            assert!(app.ensure_region_runtime_for_validated(&two_monitor_validated_topology()));
+            app.root_scroll = WindowScroll::for_host(precise, route);
+            app.dispatch_root_scroll(rect, pos, true, &pad(3.0));
+            drain_root_scrolls(&mut receiver)
+        };
+        // `precise_scroll_v1` alone takes high-resolution wheel travel, in
+        // 120ths of a notch, never pixels.
+        assert_eq!(sent(true, Unknown), vec![("wheel".to_owned(), 0, 3)]);
+        assert_eq!(sent(true, Refused), vec![("wheel".to_owned(), 0, 3)]);
+        // A native or emulated route takes the pixels, the host chooses how.
+        assert_eq!(sent(true, Emulated), vec![("pixel".to_owned(), 0, 360)]);
+        // A host with no continuous scroll gathers notches: 3 points is not one.
+        assert!(sent(false, Refused).is_empty());
+    }
+
+    #[test]
+    fn input_notes_are_built_per_offer_published_on_change_and_cleared_on_detach() {
+        use arcen_protocol::messages::{InputCapabilitiesMsg, ServerHelloMsg, SERVER_HELLO};
+        let hello: ServerHelloMsg =
+            serde_json::from_value(serde_json::json!({"type": SERVER_HELLO})).unwrap();
+        let notes = arcen_deck_core::screens::keyboard_help::input_route_notices(
+            InputCapabilitiesMsg::default(),
+            arcen_deck_core::input::host_input_routes(&hello),
+        );
+        // The shared wording: text, pixel, four gestures and the buttons the
+        // host does not offer, never a line the Deck builds itself.
+        assert!(notes.len() > 6, "{notes:?}");
+
+        let mut app = ArcenApp::default();
+        app.keyboard_owner_session = true;
+        app.input_notices = notes;
+        app.input_notices_dirty = true;
+        app.publish_input_notices();
+        assert!(app.input_notices_visible && !app.input_notices_dirty);
+        // A frame later with nothing changed does no menu work: still clean.
+        app.publish_input_notices();
+        assert!(app.input_notices_visible && !app.input_notices_dirty);
+        // The session ending hides the lines, once, without losing them.
+        app.keyboard_owner_session = false;
+        app.publish_input_notices();
+        assert!(!app.input_notices_visible && !app.input_notices.is_empty());
+        // A detach drops the offer's notes and tells the menu on the next sync.
+        app.keyboard_owner_session = true;
+        app.clear_input_notices();
+        assert!(app.input_notices.is_empty() && app.input_notices_dirty);
+        app.publish_input_notices();
+        assert!(!app.input_notices_visible && !app.input_notices_dirty);
     }
 
     /// An app in a focused session, as `sync_keyboard_capture` leaves it.
@@ -19170,7 +19439,7 @@ mod tests {
     fn a_gesture_then_command_v_on_a_windows_host_never_opens_start() {
         let (mut app, mut receiver) = app_with_command_channel();
         app.screen = AppScreen::InSession;
-        app.host_gestures_v1 = true;
+        app.host_gesture_routes = arcen_protocol::messages::GestureRoutesMsg::shortcut_pinch_only();
         app.apply_host_keyboard_policy(
             &serde_json::from_str::<ServerHelloMsg>(
                 r#"{"type":"server_hello","platform":"windows",
@@ -19438,7 +19707,7 @@ mod tests {
         assert!(release.get("motion_mode").is_none());
         let reset = receive_json(&mut receiver);
         assert_eq!(reset["type"], "key_reset_modifiers");
-        assert_eq!(app.remote_pointer_buttons, [false; 3]);
+        assert_eq!(app.remote_pointer_buttons, [false; 5]);
     }
 
     #[test]
@@ -19949,7 +20218,7 @@ mod tests {
     fn release_pointer_lock_if_secondary_focused_releases_lock_and_held_buttons() {
         let (mut app, mut receiver) = app_with_command_channel();
         app.pointer_lock = true;
-        app.remote_pointer_buttons = [true, false, false];
+        app.remote_pointer_buttons = [true, false, false, false, false];
 
         app.release_pointer_lock_if_secondary_focused(true);
 
@@ -19958,7 +20227,7 @@ mod tests {
             "a focused secondary must force root's stale pointer lock off",
         );
         assert_eq!(
-            app.remote_pointer_buttons, [false; 3],
+            app.remote_pointer_buttons, [false; 5],
             "any held remote pointer button must be released alongside the lock",
         );
         let release_msg = receive_json(&mut receiver);
@@ -20151,7 +20420,7 @@ mod tests {
             live,
             live_fraction,
             no_buttons,
-            egui::Vec2::ZERO,
+            &[],
         );
         let enter = receive_json(&mut receiver);
         assert_eq!(enter["type"], "region_pointer_enter");
@@ -20162,7 +20431,7 @@ mod tests {
             departed,
             departed_fraction,
             no_buttons,
-            egui::Vec2::ZERO,
+            &[],
         );
         assert!(
             receiver.try_recv().is_err(),
@@ -20177,7 +20446,7 @@ mod tests {
             live,
             live_fraction,
             [(1, true), (2, false), (3, false)],
-            egui::Vec2::ZERO,
+            &[],
         );
         let button = receive_region_json(&mut receiver, "region_pointer_button");
         assert_eq!(button["button"], 1);
@@ -20201,7 +20470,7 @@ mod tests {
                 monitor_id,
                 Some((0.5, 0.5)),
                 no_buttons,
-                egui::Vec2::ZERO,
+                &[],
             );
         }
         assert_eq!(
@@ -20215,7 +20484,7 @@ mod tests {
                 monitor_id,
                 None,
                 no_buttons,
-                egui::Vec2::ZERO,
+                &[],
             );
         }
         assert_eq!(
@@ -20292,7 +20561,7 @@ mod tests {
         let other_owner = arcen_media::SessionMonitorId::new(3).expect("valid id");
         app.secondary_pointer_lock = Some(other_owner);
 
-        app.dispatch_secondary_scroll(&validated, monitor_id, (0.5, 0.5), egui::vec2(0.0, 500.0));
+        app.dispatch_secondary_scroll(&validated, monitor_id, (0.5, 0.5), &pad(500.0));
 
         assert!(
             receiver.try_recv().is_err(),
@@ -20307,7 +20576,7 @@ mod tests {
         let monitor_id = arcen_media::SessionMonitorId::new(2).expect("valid id");
         app.secondary_pointer_lock = Some(monitor_id);
 
-        app.dispatch_secondary_scroll(&validated, monitor_id, (0.5, 0.5), egui::vec2(0.0, 500.0));
+        app.dispatch_secondary_scroll(&validated, monitor_id, (0.5, 0.5), &pad(500.0));
 
         let scroll_msg = receive_region_json(&mut receiver, "region_pointer_scroll");
         assert_eq!(
@@ -20329,7 +20598,7 @@ mod tests {
         let monitor_id = arcen_media::SessionMonitorId::new(2).expect("valid id");
         assert!(app.secondary_pointer_lock.is_none());
 
-        app.dispatch_secondary_scroll(&validated, monitor_id, (0.5, 0.5), egui::vec2(0.0, 500.0));
+        app.dispatch_secondary_scroll(&validated, monitor_id, (0.5, 0.5), &pad(500.0));
 
         let scroll_msg = receive_region_json(&mut receiver, "region_pointer_scroll");
         assert!(
@@ -20352,12 +20621,7 @@ mod tests {
         app.secondary_pointer_lock = Some(monitor_id);
         let cached_local_fraction = (1.0, 1.0);
 
-        app.dispatch_secondary_scroll(
-            &validated,
-            monitor_id,
-            cached_local_fraction,
-            egui::vec2(0.0, 500.0),
-        );
+        app.dispatch_secondary_scroll(&validated, monitor_id, cached_local_fraction, &pad(500.0));
 
         let scroll_msg = receive_region_json(&mut receiver, "region_pointer_scroll");
         assert!(scroll_msg.get("motion_mode").is_none());
@@ -20474,7 +20738,7 @@ mod tests {
             monitor_id,
             Some((0.5, 0.5)),
             [(1, false), (2, false), (3, false)],
-            egui::Vec2::ZERO,
+            &[],
         );
         let enter = receive_json(&mut receiver);
         assert_eq!(enter["type"], "region_pointer_enter");
@@ -20494,7 +20758,7 @@ mod tests {
             monitor_id,
             None,
             [(1, true), (2, false), (3, false)],
-            egui::vec2(0.0, 500.0),
+            &pad(500.0),
         );
 
         let button_msg = receive_region_json(&mut receiver, "region_pointer_button");
@@ -20516,7 +20780,7 @@ mod tests {
             monitor_id,
             None,
             [(1, false), (2, false), (3, false)],
-            egui::vec2(0.0, 500.0),
+            &pad(500.0),
         );
         let release_msg = receive_region_json(&mut receiver, "region_pointer_button");
         assert_eq!(release_msg["type"], "region_pointer_button");
@@ -20539,7 +20803,7 @@ mod tests {
             monitor_id,
             Some((0.5, 0.5)),
             [(1, true), (2, false), (3, false)],
-            egui::Vec2::ZERO,
+            &[],
         );
         app.release_pointer_lock("focus_out");
         app.dispatch_secondary_pointer_and_scroll_for_frame(
@@ -20547,14 +20811,14 @@ mod tests {
             monitor_id,
             Some((0.6, 0.6)),
             [(1, true), (2, false), (3, false)],
-            egui::Vec2::ZERO,
+            &[],
         );
         app.dispatch_secondary_pointer_and_scroll_for_frame(
             &validated,
             monitor_id,
             Some((0.6, 0.6)),
             [(1, false), (2, false), (3, false)],
-            egui::Vec2::ZERO,
+            &[],
         );
         let mut sent = Vec::new();
         while let Ok(command) = receiver.try_recv() {
@@ -20629,7 +20893,7 @@ mod tests {
             monitor_id,
             None,
             [(1, true), (2, false), (3, false)],
-            egui::vec2(0.0, 500.0),
+            &pad(500.0),
         );
 
         assert!(
@@ -20657,7 +20921,7 @@ mod tests {
             monitor_id,
             None,
             [(1, true), (2, false), (3, false)],
-            egui::vec2(0.0, 500.0),
+            &pad(500.0),
         );
 
         assert!(
@@ -23248,7 +23512,7 @@ mod tests {
             secondary,
             secondary_local_fraction(main, Some(egui::pos2(1280.0, 720.0)), false),
             held,
-            egui::Vec2::ZERO,
+            &[],
         );
         let pressed = drain_region_json(&mut receiver);
         assert_eq!(
@@ -23265,7 +23529,7 @@ mod tests {
             secondary,
             crossing,
             held,
-            egui::Vec2::ZERO,
+            &[],
         );
         let crossed = drain_region_json(&mut receiver);
         assert_eq!(
@@ -23286,7 +23550,7 @@ mod tests {
             secondary,
             crossing,
             free,
-            egui::Vec2::ZERO,
+            &[],
         );
         let released = drain_region_json(&mut receiver);
         assert_eq!(
@@ -30478,7 +30742,7 @@ mod tests {
             (0.5, 0.5),
             [(1, true), (2, false), (3, false)],
         );
-        app.dispatch_secondary_scroll(&validated, monitor_id, (0.5, 0.5), egui::vec2(0.0, 120.0));
+        app.dispatch_secondary_scroll(&validated, monitor_id, (0.5, 0.5), &pad(120.0));
 
         let mut types = Vec::new();
         while let Ok(command) = receiver.try_recv() {
@@ -30657,20 +30921,64 @@ mod tests {
     fn drain_root_scrolls(
         receiver: &mut mpsc::UnboundedReceiver<SessionCommand>,
     ) -> Vec<(String, i64, i64)> {
+        drain_root_scroll_messages(receiver)
+            .into_iter()
+            .map(|value| {
+                (
+                    value["unit"].as_str().unwrap_or("line").to_owned(),
+                    value["delta_x"].as_i64().expect("delta_x"),
+                    value["delta_y"].as_i64().expect("delta_y"),
+                )
+            })
+            .collect()
+    }
+
+    /// Every `region_pointer_scroll` the host was sent, whole.
+    fn drain_root_scroll_messages(
+        receiver: &mut mpsc::UnboundedReceiver<SessionCommand>,
+    ) -> Vec<serde_json::Value> {
         let mut scrolls = Vec::new();
         while let Ok(command) = receiver.try_recv() {
             let SessionCommand::Json(value) = command else {
                 continue;
             };
             if value["type"] == "region_pointer_scroll" {
-                scrolls.push((
-                    value["unit"].as_str().unwrap_or("line").to_owned(),
-                    value["delta_x"].as_i64().expect("delta_x"),
-                    value["delta_y"].as_i64().expect("delta_y"),
-                ));
+                scrolls.push(value);
             }
         }
         scrolls
+    }
+
+    /// One trackpad event: `(x, y)` points of content movement as egui
+    /// reports it, positive y when the content moves down.
+    fn trackpad(x: f32, y: f32, phase: egui::TouchPhase) -> WindowWheelEvent {
+        WindowWheelEvent {
+            unit: WindowWheelUnit::Point,
+            content_x: f64::from(x),
+            content_y: f64::from(y),
+            phase: scroll_phase(phase),
+        }
+    }
+
+    /// One trackpad frame of `dy` points of content movement down.
+    fn pad(dy: f32) -> [WindowWheelEvent; 1] {
+        [trackpad(0.0, dy, egui::TouchPhase::Move)]
+    }
+
+    /// A physical wheel's lines of content movement.
+    fn wheel_lines(x: f32, y: f32) -> [WindowWheelEvent; 1] {
+        [WindowWheelEvent {
+            unit: WindowWheelUnit::Line,
+            content_x: f64::from(x),
+            content_y: f64::from(y),
+            phase: ScrollPhase::Changed,
+        }]
+    }
+
+    /// A host's scroll facts: continuous scroll with native pixels, or neither.
+    fn window_scroll(precise_host: bool) -> WindowScroll {
+        use arcen_protocol::messages::GestureRouteMsg::{Native, Refused};
+        WindowScroll::for_host(precise_host, if precise_host { Native } else { Refused })
     }
 
     #[test]
@@ -30678,58 +30986,127 @@ mod tests {
         // A Mac wheel with smooth scrolling reports fractions of a line. They
         // were truncated per event and the rest dropped at the end of every
         // pass, so a slow wheel did nothing at all. They add up to whole
-        // lines on every host: a Pier reads `Point` as its own pixels (the
-        // macOS Pier) or 120ths, never as a wheel's lines.
+        // lines on every host: a Pier reads `Pixel` as continuous content
+        // pixels, never as a wheel's lines.
         let (mut app, mut receiver) = app_with_command_channel();
         assert!(app.ensure_region_runtime_for_validated(&two_monitor_validated_topology()));
-        app.root_wheel = WheelAccumulator::new(true);
+        app.root_scroll = window_scroll(true);
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 540.0));
         let pos = Some(egui::pos2(480.0, 270.0));
-        let wheel = |x: f32, y: f32| {
-            [(
-                egui::MouseWheelUnit::Line,
-                egui::vec2(x, y),
-                egui::TouchPhase::Move,
-            )]
-        };
-        // A quarter line four times is exactly one line (y negated, as the
-        // Mac's notch path always did) and no `Point` travel.
+        // A quarter line of content moving down, four times, is exactly one
+        // line of scroll up (the wheel's positive) and no pixel travel.
         for _ in 0..4 {
-            app.dispatch_root_scroll(rect, pos, true, egui::Vec2::ZERO, &wheel(0.0, 0.25));
+            app.dispatch_root_scroll(rect, pos, true, &wheel_lines(0.0, 0.25));
         }
         assert_eq!(
             drain_root_scrolls(&mut receiver),
-            vec![("line".to_owned(), 0, -120)]
+            vec![("line".to_owned(), 0, 120)]
         );
-        // 2.3 lines: two now, the 0.3 kept until it completes a line.
-        app.dispatch_root_scroll(rect, pos, true, egui::Vec2::ZERO, &wheel(0.0, 2.3));
+        // 2.3 lines: two now, the 0.3 kept until it completes a line (the
+        // next sample proves it: 0.3 + 0.7 is one).
+        app.dispatch_root_scroll(rect, pos, true, &wheel_lines(0.0, 2.3));
         assert_eq!(
             drain_root_scrolls(&mut receiver),
-            vec![("line".to_owned(), 0, -240)]
+            vec![("line".to_owned(), 0, 240)]
         );
-        assert!((app.root_wheel.remainder(WheelAxis::Vertical) + 36.0).abs() < 1e-3);
-        app.dispatch_root_scroll(rect, pos, true, egui::Vec2::ZERO, &wheel(0.0, 0.7));
+        app.dispatch_root_scroll(rect, pos, true, &wheel_lines(0.0, 0.7));
         assert_eq!(
             drain_root_scrolls(&mut receiver),
-            vec![("line".to_owned(), 0, -120)]
+            vec![("line".to_owned(), 0, 120)]
         );
-        // Whole lines on both axes go as one scroll.
-        app.dispatch_root_scroll(rect, pos, true, egui::Vec2::ZERO, &wheel(-1.0, 2.0));
+        // Content moving left (-1) is a scroll right (+1); whole lines on
+        // both axes go as one scroll.
+        app.dispatch_root_scroll(rect, pos, true, &wheel_lines(-1.0, 2.0));
         assert_eq!(
             drain_root_scrolls(&mut receiver),
-            vec![("line".to_owned(), -120, -240)]
+            vec![("line".to_owned(), 120, 240)]
         );
-        // A trackpad's own travel is untouched: host pixels, 120 logical
-        // units each.
-        let pad = [(
-            egui::MouseWheelUnit::Point,
-            egui::vec2(0.0, 3.0),
-            egui::TouchPhase::Move,
-        )];
-        app.dispatch_root_scroll(rect, pos, true, egui::Vec2::ZERO, &pad);
+        // A trackpad's own travel is continuous content pixels, 120 logical
+        // units each, and never the wheel's: content moving down 3 points
+        // is a scroll up of 3 pixels.
+        app.dispatch_root_scroll(rect, pos, true, &pad(3.0));
         assert_eq!(
             drain_root_scrolls(&mut receiver),
-            vec![("point".to_owned(), 0, -360)]
+            vec![("pixel".to_owned(), 0, 360)]
+        );
+    }
+
+    #[test]
+    fn content_translation_becomes_the_canonical_scroll_direction_once() {
+        // Content moving right and down by (2, 3) is a scroll left and up:
+        // the wire's (-2, +3), 120 units a pixel. The Windows Deck's
+        // DirectManipulation path takes the same map.
+        let (mut app, mut receiver) = app_with_command_channel();
+        assert!(app.ensure_region_runtime_for_validated(&two_monitor_validated_topology()));
+        app.root_scroll = window_scroll(true);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 540.0));
+        let pos = Some(egui::pos2(480.0, 270.0));
+        let event = trackpad(2.0, 3.0, egui::TouchPhase::Move);
+        app.dispatch_root_scroll(rect, pos, true, &[event]);
+        assert_eq!(
+            drain_root_scrolls(&mut receiver),
+            vec![("pixel".to_owned(), -240, 360)]
+        );
+        // The opposite translation is the opposite scroll, exactly.
+        let event = trackpad(-2.0, -3.0, egui::TouchPhase::Move);
+        app.dispatch_root_scroll(rect, pos, true, &[event]);
+        assert_eq!(
+            drain_root_scrolls(&mut receiver),
+            vec![("pixel".to_owned(), 240, -360)]
+        );
+    }
+
+    #[test]
+    fn a_gesture_s_boundaries_carry_a_phase_and_no_travel() {
+        let (mut app, mut receiver) = app_with_command_channel();
+        assert!(app.ensure_region_runtime_for_validated(&two_monitor_validated_topology()));
+        app.root_scroll = window_scroll(true);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 540.0));
+        let pos = Some(egui::pos2(480.0, 270.0));
+        let events = [
+            trackpad(0.0, 0.0, egui::TouchPhase::Start),
+            trackpad(0.0, 0.0, egui::TouchPhase::Move),
+            trackpad(0.0, 1.0, egui::TouchPhase::Move),
+            trackpad(0.0, 0.0, egui::TouchPhase::End),
+            trackpad(0.0, 0.0, egui::TouchPhase::Cancel),
+        ];
+        app.dispatch_root_scroll(rect, pos, true, &events);
+        let sent: Vec<_> = drain_root_scroll_messages(&mut receiver)
+            .into_iter()
+            .map(|value| {
+                (
+                    value["phase"].as_str().unwrap_or_default().to_owned(),
+                    value["delta_x"].as_i64().expect("delta_x"),
+                    value["delta_y"].as_i64().expect("delta_y"),
+                )
+            })
+            .collect();
+        // No synthetic distance for the boundaries, and a still sample in the
+        // middle moves nothing and is not sent.
+        assert_eq!(
+            sent,
+            vec![
+                ("began".to_owned(), 0, 0),
+                ("changed".to_owned(), 0, 120),
+                ("ended".to_owned(), 0, 0),
+                ("cancelled".to_owned(), 0, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_picture_s_scale_turns_points_into_host_pixels_for_root() {
+        let (mut app, mut receiver) = app_with_command_channel();
+        assert!(app.ensure_region_runtime_for_validated(&two_monitor_validated_topology()));
+        app.root_scroll = window_scroll(true);
+        // A 1920-wide picture drawn 960 points wide: two host pixels a point.
+        app.remote_frame_size = Some([1920, 1080]);
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 540.0));
+        let pos = Some(egui::pos2(480.0, 270.0));
+        app.dispatch_root_scroll(rect, pos, true, &pad(3.0));
+        assert_eq!(
+            drain_root_scrolls(&mut receiver),
+            vec![("pixel".to_owned(), 0, 720)]
         );
     }
 
@@ -30741,15 +31118,15 @@ mod tests {
         let pos = Some(egui::pos2(480.0, 270.0));
         // 0.1 points a pass: 1,200 passes are exactly one notch.
         for _ in 0..1_200 {
-            app.dispatch_root_scroll(rect, pos, true, egui::vec2(0.0, -0.1), &[]);
+            app.dispatch_root_scroll(rect, pos, true, &pad(0.1));
         }
         assert_eq!(
             drain_root_scrolls(&mut receiver),
             vec![("line".to_owned(), 0, 120)]
         );
         // Off the picture nothing is gathered.
-        app.dispatch_root_scroll(rect, pos, false, egui::vec2(0.0, -119.0), &[]);
-        app.dispatch_root_scroll(rect, pos, true, egui::vec2(0.0, -2.0), &[]);
+        app.dispatch_root_scroll(rect, pos, false, &pad(119.0));
+        app.dispatch_root_scroll(rect, pos, true, &pad(2.0));
         assert!(drain_root_scrolls(&mut receiver).is_empty());
     }
 
@@ -30761,16 +31138,77 @@ mod tests {
         let monitor_id = arcen_media::SessionMonitorId::new(2).expect("valid id");
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 540.0));
         let pos = Some(egui::pos2(480.0, 270.0));
-        app.dispatch_root_scroll(rect, pos, true, egui::vec2(0.0, 100.0), &[]);
-        app.dispatch_secondary_scroll(&validated, monitor_id, (0.5, 0.5), egui::vec2(0.0, 100.0));
+        app.dispatch_root_scroll(rect, pos, true, &pad(100.0));
+        app.dispatch_secondary_scroll(&validated, monitor_id, (0.5, 0.5), &pad(100.0));
 
         app.update_viewer_keyboard_focus(false);
         app.update_viewer_keyboard_focus(true);
         while receiver.try_recv().is_ok() {}
 
         // 100 + 30 would have crossed a notch in either window.
-        app.dispatch_root_scroll(rect, pos, true, egui::vec2(0.0, 30.0), &[]);
-        app.dispatch_secondary_scroll(&validated, monitor_id, (0.5, 0.5), egui::vec2(0.0, 30.0));
+        app.dispatch_root_scroll(rect, pos, true, &pad(30.0));
+        app.dispatch_secondary_scroll(&validated, monitor_id, (0.5, 0.5), &pad(30.0));
+        assert!(drain_root_scrolls(&mut receiver).is_empty());
+    }
+
+    #[test]
+    fn a_secondary_window_converts_exactly_as_root_does_with_its_own_state_and_scale() {
+        let (mut app, mut receiver) = app_with_command_channel();
+        let validated = two_monitor_validated_topology();
+        let monitor_id = arcen_media::SessionMonitorId::new(2).expect("valid id");
+        assert!(app.ensure_region_runtime_for_validated(&validated));
+        // The host takes precise scroll: the secondary asks it the same way.
+        app.root_scroll = window_scroll(true);
+        // The secondary's 1920-pixel monitor is drawn 960 points wide.
+        let state = Arc::new(Mutex::new(DeferredSecondaryViewportState {
+            image_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(960.0, 540.0),
+            )),
+            ..Default::default()
+        }));
+        app.secondary_deferred_viewports.insert(monitor_id, state);
+
+        let events = [
+            trackpad(0.0, 0.0, egui::TouchPhase::Start),
+            trackpad(2.0, 3.0, egui::TouchPhase::Move),
+            trackpad(0.0, 0.0, egui::TouchPhase::End),
+        ];
+        app.dispatch_secondary_scroll(&validated, monitor_id, (0.5, 0.5), &events);
+        let sent: Vec<_> = drain_root_scroll_messages(&mut receiver)
+            .into_iter()
+            .map(|value| {
+                (
+                    value["unit"].as_str().unwrap_or("line").to_owned(),
+                    value["phase"].as_str().unwrap_or_default().to_owned(),
+                    value["delta_x"].as_i64().expect("delta_x"),
+                    value["delta_y"].as_i64().expect("delta_y"),
+                )
+            })
+            .collect();
+        // Content (2, 3) is a scroll (-2, +3) points, 2 host pixels each.
+        assert_eq!(
+            sent,
+            vec![
+                ("pixel".to_owned(), "began".to_owned(), 0, 0),
+                ("pixel".to_owned(), "changed".to_owned(), -480, 720),
+                ("pixel".to_owned(), "ended".to_owned(), 0, 0),
+            ]
+        );
+        // A physical wheel stays whole notches there too, and its fraction is
+        // this window's own.
+        app.dispatch_secondary_scroll(&validated, monitor_id, (0.5, 0.5), &wheel_lines(0.0, 0.5));
+        assert!(drain_root_scrolls(&mut receiver).is_empty());
+        app.dispatch_secondary_scroll(&validated, monitor_id, (0.5, 0.5), &wheel_lines(0.0, 0.5));
+        assert_eq!(
+            drain_root_scrolls(&mut receiver),
+            vec![("line".to_owned(), 0, 120)]
+        );
+        // Root's own state is untouched by the secondary's: it starts from
+        // nothing, so half a line is not yet a line.
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 540.0));
+        let pos = Some(egui::pos2(480.0, 270.0));
+        app.dispatch_root_scroll(rect, pos, true, &wheel_lines(0.0, 0.5));
         assert!(drain_root_scrolls(&mut receiver).is_empty());
     }
 
@@ -30781,16 +31219,16 @@ mod tests {
         let monitor_id = arcen_media::SessionMonitorId::new(2).expect("valid id");
 
         // Less than one full wheel tick (120 units): must accumulate, not send.
-        app.dispatch_secondary_scroll(&validated, monitor_id, (0.5, 0.5), egui::vec2(0.0, 50.0));
+        app.dispatch_secondary_scroll(&validated, monitor_id, (0.5, 0.5), &pad(50.0));
         assert!(
             receiver.try_recv().is_err(),
             "a sub-tick scroll delta must never be forwarded on its own"
         );
 
         // The remainder plus this delta crosses one full tick (50 + 80 = 130).
-        app.dispatch_secondary_scroll(&validated, monitor_id, (0.5, 0.5), egui::vec2(0.0, 80.0));
+        app.dispatch_secondary_scroll(&validated, monitor_id, (0.5, 0.5), &pad(80.0));
         let scroll_msg = receive_region_json(&mut receiver, "region_pointer_scroll");
-        assert_eq!(scroll_msg["delta_y"], -120);
+        assert_eq!(scroll_msg["delta_y"], 120);
         assert_eq!(scroll_msg["delta_x"], 0);
         assert!(receiver.try_recv().is_err(), "only one tick was crossed");
     }
@@ -30801,7 +31239,7 @@ mod tests {
         let validated = two_monitor_validated_topology();
         let monitor_id = arcen_media::SessionMonitorId::new(2).expect("valid id");
 
-        app.dispatch_secondary_scroll(&validated, monitor_id, (0.0, 0.0), egui::vec2(0.0, 120.0));
+        app.dispatch_secondary_scroll(&validated, monitor_id, (0.0, 0.0), &pad(120.0));
 
         let scroll_msg = receive_region_json(&mut receiver, "region_pointer_scroll");
         assert_eq!(scroll_msg["region_id"], 2);
@@ -30817,7 +31255,7 @@ mod tests {
 
         // Bottom-right corner of the rotated (1440x2560) secondary, which
         // sits at desktop offset (1920, 0) within a 3360x2560 desktop.
-        app.dispatch_secondary_scroll(&validated, monitor_id, (1.0, 1.0), egui::vec2(0.0, 120.0));
+        app.dispatch_secondary_scroll(&validated, monitor_id, (1.0, 1.0), &pad(120.0));
 
         let scroll_msg = receive_region_json(&mut receiver, "region_pointer_scroll");
         assert_eq!(scroll_msg["region_id"], 2);
@@ -30831,12 +31269,7 @@ mod tests {
         let validated = single_monitor_validated_topology();
         let unknown_monitor_id = arcen_media::SessionMonitorId::new(9).expect("valid id");
 
-        app.dispatch_secondary_scroll(
-            &validated,
-            unknown_monitor_id,
-            (0.5, 0.5),
-            egui::vec2(0.0, 500.0),
-        );
+        app.dispatch_secondary_scroll(&validated, unknown_monitor_id, (0.5, 0.5), &pad(500.0));
 
         assert!(receiver.try_recv().is_err());
     }
@@ -30848,7 +31281,7 @@ mod tests {
         let monitor_id = arcen_media::SessionMonitorId::new(2).expect("valid id");
         app.pointer_lock = true;
 
-        app.dispatch_secondary_scroll(&validated, monitor_id, (0.5, 0.5), egui::vec2(0.0, 500.0));
+        app.dispatch_secondary_scroll(&validated, monitor_id, (0.5, 0.5), &pad(500.0));
 
         assert!(
             receiver.try_recv().is_err(),
@@ -30859,42 +31292,43 @@ mod tests {
 
     #[test]
     fn scroll_accumulation_never_leaks_a_sub_tick_remainder_from_root_to_a_secondary_viewport() {
-        // Final gate audit finding #3: root's own scroll accumulator
-        // (`root_wheel`) and a secondary's own accumulator
-        // (`secondary_wheels`) must be entirely separate storage, so
+        // Final gate audit finding #3: root's own scroll state
+        // (`root_scroll`) and a secondary's own (`secondary_scrolls`) must be
+        // entirely separate storage, so
         // a scroll gesture crossing from root to a secondary never lets a
         // leftover root sub-tick remainder push the secondary across a
         // tick boundary it would not otherwise have crossed on its own.
         let (mut app, mut receiver) = app_with_command_channel();
         let validated = two_monitor_validated_topology();
+        assert!(app.ensure_region_runtime_for_validated(&validated));
         let monitor_id = arcen_media::SessionMonitorId::new(2).expect("valid id");
+        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, 540.0));
+        let pos = Some(egui::pos2(480.0, 270.0));
 
         // Root already holds a large leftover sub-tick remainder from
         // earlier root-focused scrolling (just under one tick).
-        let _ = app.root_wheel.travel(WheelAxis::Vertical, -119.0);
+        app.dispatch_root_scroll(rect, pos, true, &pad(119.0));
+        assert!(drain_root_scrolls(&mut receiver).is_empty());
 
         // Focus now switches to the secondary; its own delta alone (50
         // units) must not inherit root's leftover remainder -- 119 + 50 =
         // 169 would wrongly cross a full tick if the accumulator were
         // shared.
-        app.dispatch_secondary_scroll(&validated, monitor_id, (0.0, 0.0), egui::vec2(0.0, 50.0));
-
+        app.dispatch_secondary_scroll(&validated, monitor_id, (0.0, 0.0), &pad(50.0));
         assert!(
             receiver.try_recv().is_err(),
             "a secondary's own scroll accumulation must never be seeded by root's leftover \
              sub-tick remainder",
         );
+        // It holds only its own 50: 80 more is its first tick, not a second.
+        app.dispatch_secondary_scroll(&validated, monitor_id, (0.0, 0.0), &pad(80.0));
+        assert_eq!(drain_root_scrolls(&mut receiver).len(), 1);
+        // And root's own 119 is intact: one more unit completes its tick.
+        app.dispatch_root_scroll(rect, pos, true, &pad(1.0));
         assert_eq!(
-            app.root_wheel.remainder(WheelAxis::Vertical),
-            -119.0,
+            drain_root_scrolls(&mut receiver),
+            vec![("line".to_owned(), 0, 120)],
             "root's own accumulator must be untouched by a secondary's own dispatch",
-        );
-        assert_eq!(
-            app.secondary_wheels
-                .get(&monitor_id)
-                .map(|wheel| wheel.remainder(WheelAxis::Vertical)),
-            Some(-50.0),
-            "the secondary's own accumulator must hold only its own delta",
         );
     }
 
@@ -30956,34 +31390,29 @@ mod tests {
 
         // Monitor A accumulates a large sub-tick remainder just under one
         // tick.
-        app.dispatch_secondary_scroll(&validated, monitor_a, (0.0, 0.0), egui::vec2(0.0, 119.0));
+        app.dispatch_secondary_scroll(&validated, monitor_a, (0.0, 0.0), &pad(119.0));
         assert!(receiver.try_recv().is_err());
 
         // Monitor B's own, separate delta is small -- must not inherit
         // monitor A's remainder.
-        app.dispatch_secondary_scroll(&validated, monitor_b, (0.0, 0.0), egui::vec2(0.0, 50.0));
+        app.dispatch_secondary_scroll(&validated, monitor_b, (0.0, 0.0), &pad(50.0));
         assert!(
             receiver.try_recv().is_err(),
             "monitor B's own scroll accumulation must never be seeded by monitor A's leftover \
              sub-tick remainder",
         );
 
-        // Confirm each monitor's own accumulator independently still holds
-        // exactly its own expected remainder -- proving they really are
-        // separate slots, not merely "didn't happen to cross a tick yet"
-        // by coincidence.
-        assert_eq!(
-            app.secondary_wheels
-                .get(&monitor_a)
-                .map(|wheel| wheel.remainder(WheelAxis::Vertical)),
-            Some(-119.0),
-        );
-        assert_eq!(
-            app.secondary_wheels
-                .get(&monitor_b)
-                .map(|wheel| wheel.remainder(WheelAxis::Vertical)),
-            Some(-50.0),
-        );
+        // Each monitor's own state still holds exactly its own travel,
+        // proving they are separate slots and not merely "did not happen to
+        // cross a tick yet": B's 50 needs 70 more, A's 119 needs only 1. A
+        // copy of each state is asked, so the answer does not depend on
+        // routing the result to a viewport.
+        let mut b = app.secondary_scrolls[&monitor_b];
+        assert_eq!(b.scrolls(&pad(70.0), 1.0).len(), 1);
+        let mut a = app.secondary_scrolls[&monitor_a];
+        assert_eq!(a.scrolls(&pad(1.0), 1.0).len(), 1);
+        let mut b = app.secondary_scrolls[&monitor_b];
+        assert!(b.scrolls(&pad(69.0), 1.0).is_empty());
     }
 
     #[test]
@@ -30994,17 +31423,17 @@ mod tests {
         // negotiated `SessionMonitorId` for a physically different
         // monitor).
         let mut app = ArcenApp::default();
-        let mut wheel = WheelAccumulator::new(false);
-        let _ = wheel.travel(WheelAxis::Vertical, -90.0);
-        app.secondary_wheels.insert(
+        let mut scroll = window_scroll(false);
+        let _ = scroll.scrolls(&pad(90.0), 1.0);
+        app.secondary_scrolls.insert(
             arcen_media::SessionMonitorId::new(2).expect("valid id"),
-            wheel,
+            scroll,
         );
 
         app.close_multi_window_session();
 
         assert!(
-            app.secondary_wheels.is_empty(),
+            app.secondary_scrolls.is_empty(),
             "a torn-down multi-window session must clear every secondary's own scroll \
              accumulator",
         );
@@ -31017,7 +31446,7 @@ mod tests {
         // lock ownership/relative-motion accumulator state -- none of it
         // may survive into whatever comes next.
         let mut app = ArcenApp::default();
-        let _ = app.root_wheel.travel(WheelAxis::Vertical, -77.0);
+        let _ = app.root_scroll.scrolls(&pad(77.0), 1.0);
         let monitor_id = arcen_media::SessionMonitorId::new(2).expect("valid id");
         app.secondary_pointer_lock = Some(monitor_id);
         app.secondary_relative_motion
@@ -31025,10 +31454,10 @@ mod tests {
 
         app.close_multi_window_session();
 
-        assert_eq!(
-            app.root_wheel.remainder(WheelAxis::Vertical),
-            0.0,
-            "root's own scroll accumulator must never leak a sub-tick remainder past teardown",
+        assert!(
+            app.root_scroll.scrolls(&pad(50.0), 1.0).is_empty(),
+            "root's own scroll accumulator must never leak a sub-tick remainder past teardown \
+             (77 + 50 would be a tick)",
         );
         assert!(
             app.secondary_pointer_lock.is_none(),
@@ -31048,23 +31477,22 @@ mod tests {
         // leftover scroll remainder from whatever came before must never
         // survive into the freshly (re)installed session.
         let mut app = ArcenApp::default();
-        let _ = app.root_wheel.travel(WheelAxis::Vertical, -42.0);
+        let _ = app.root_scroll.scrolls(&pad(42.0), 1.0);
         let handle = test_session_handle();
         let ctx = egui::Context::default();
 
         app.install_session_handle(handle, false, &ctx);
 
-        assert_eq!(
-            app.root_wheel.remainder(WheelAxis::Vertical),
-            0.0,
-            "a fresh session attach must reset root's own scroll accumulator",
+        assert!(
+            app.root_scroll.scrolls(&pad(100.0), 1.0).is_empty(),
+            "a fresh session attach must reset root's own scroll accumulator (42 + 100 is a tick)",
         );
 
         // The previous host's precise scroll does not outlive it either:
         // only the new hello says what this host takes.
-        app.root_wheel = WheelAccumulator::new(true);
+        app.root_scroll = window_scroll(true);
         app.install_session_handle(test_session_handle(), false, &ctx);
-        assert!(!app.root_wheel.precise_host());
+        assert!(!app.root_scroll.precise_host());
     }
 
     #[test]
@@ -31192,7 +31620,7 @@ mod tests {
             "OS focus reported on a secondary this frame must force root's stale pointer lock \
              off via the real drive_multi_window wiring",
         );
-        assert_eq!(app.remote_pointer_buttons, [false; 3]);
+        assert_eq!(app.remote_pointer_buttons, [false; 5]);
         let release_msg = receive_region_json(&mut receiver, "region_pointer_button");
         assert_eq!(release_msg["pressed"], false);
 

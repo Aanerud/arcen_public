@@ -16,6 +16,7 @@
 )]
 
 mod backdrop;
+mod colour_check;
 mod displays;
 /// Developer-only (`doc-shots`): the manual's screenshots in this Deck's
 /// setup and root frame.
@@ -24,6 +25,7 @@ pub mod doc_shots;
 mod launcher;
 mod menu_bar;
 mod modal_loop;
+mod output_depth;
 mod overlay;
 mod secondary;
 mod session;

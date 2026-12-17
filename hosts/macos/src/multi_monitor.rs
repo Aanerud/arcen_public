@@ -12,9 +12,9 @@
 use arcen_outputs::admission::{AdmissionGates, OfferEncoder, OfferPolicy, offer_max_monitors};
 use arcen_protocol::messages::{
     AppliedMonitorDescriptorMsg, AppliedMonitorMediaPlanMsg, AppliedMonitorTopologyMsg,
-    AuthMultiMonitorOfferMsg, AuthMultiMonitorRequestMsg, ClientDisplayId, MultiMonitorCarrierMsg,
-    MultiMonitorValidationError, RequestedMonitorDescriptorMsg, RotationMsg, ServerMultiMonitorMsg,
-    TopologyBackendKindMsg,
+    AuthMultiMonitorOfferMsg, AuthMultiMonitorRequestMsg, ClientDisplayId, CursorMode,
+    MonitorQualityIntentMsg, MultiMonitorCarrierMsg, MultiMonitorValidationError,
+    RequestedMonitorDescriptorMsg, RotationMsg, ServerMultiMonitorMsg, TopologyBackendKindMsg,
 };
 
 use crate::displays::DisplaySnapshot;
@@ -53,6 +53,8 @@ pub struct MacOsMonitorPlan {
     /// The rate this monitor is served at: its own Deck display's, within
     /// the session's.
     pub fps: u32,
+    /// What the Deck asked of this monitor's colour, as it asked it.
+    pub quality_intent: MonitorQualityIntentMsg,
 }
 
 /// The live virtual displays created for one multi-monitor session.
@@ -80,6 +82,18 @@ impl MacOsVirtualDisplays {
     }
 }
 
+/// The session's resolved video plan and what the Deck's preset asked for.
+///
+/// Both are needed to tell a preset served as another preset (its preset-wide
+/// full-colour marks went with it) from a plan that merely carries an
+/// unrelated degradation (shared `preset_served_quality_intent`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServedVideo {
+    pub plan: arcen_media::session_plan::ResolvedVideoPlan,
+    /// The chroma the request asked for; 4:2:0 when it asked nothing.
+    pub requested_chroma: arcen_media::ChromaSubsampling,
+}
+
 /// The committed multi-monitor topology and media roster for one session.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MacOsMultiMonitorPlan {
@@ -88,6 +102,10 @@ pub struct MacOsMultiMonitorPlan {
     pub monitors: Vec<MacOsMonitorPlan>,
     pub media_roster: arcen_media::RegionMediaRoster,
     pub server_capability: ServerMultiMonitorMsg,
+    /// Who draws the pointer on every monitor, settled once at sign-in and
+    /// published on each applied media plan; the stream and the input result
+    /// read the same decision.
+    pub cursor_mode: CursorMode,
     pub desktop_x: i32,
     pub desktop_y: i32,
     pub desktop_width_px: u32,
@@ -158,6 +176,13 @@ pub enum MacOsMultiMonitorError {
     /// A display made for the layout stayed another display's mirror
     /// (#842); refused, never fitted.
     DisplayMirrored(arcen_outputs::display_mirror::MirroredDisplay),
+    /// The video this session is served cannot satisfy this monitor's own
+    /// colour request: refused whole rather than served in less colour than
+    /// the display was told it would get. The error names the monitor by its
+    /// session id, never by what the Deck called it.
+    ServedColour(arcen_media::RegionChromaAdmissionError),
+    /// A monitor admitted to the layout has no media plan in the roster.
+    MissingMediaPlan(arcen_media::SessionMonitorId),
 }
 
 /// Why this host did not publish a pre-auth `multi_monitor_v1` offer.
@@ -229,6 +254,15 @@ impl std::fmt::Display for MacOsMultiMonitorError {
                 "HDR requested for {client_display_id}, but virtual display {display_id} did not prove HDR headroom"
             ),
             Self::DisplayMirrored(mirrored) => formatter.write_str(&mirrored.message()),
+            Self::ServedColour(refusal) => write!(
+                formatter,
+                "monitor {} cannot be served its colour: {}",
+                refusal.monitor_id().get(),
+                refusal.token()
+            ),
+            Self::MissingMediaPlan(monitor) => {
+                write!(formatter, "monitor {} has no media plan", monitor.get())
+            }
         }
     }
 }
@@ -356,12 +390,13 @@ pub fn build_offer_for_count(
 pub fn admit_virtual_request(
     offer: Option<&AuthMultiMonitorOfferMsg>,
     request: Option<&AuthMultiMonitorRequestMsg>,
-    video: arcen_media::session_plan::ResolvedVideoPlan,
+    video: ServedVideo,
     codec: crate::encode::EncoderCodec,
     monitor_fps: &dyn Fn(&str) -> u32,
     pq_requested: bool,
     force_sdr_panel: bool,
     desk: arcen_session::console_session::attached_desk::DeskDisplays,
+    cursor_mode: CursorMode,
 ) -> Result<Option<(MacOsMultiMonitorPlan, MacOsVirtualDisplays)>, MacOsMultiMonitorError> {
     let Some(request) = request else {
         return Ok(None);
@@ -371,6 +406,10 @@ pub fn admit_virtual_request(
     };
     let carrier = validate_request(offer, request)?;
     let specs = planned_virtual_specs(request, monitor_fps, pq_requested, force_sdr_panel)?;
+    // Before any display is made: a colour request the session's video cannot
+    // serve is refused with nothing to unwind. Every requested monitor counts,
+    // including one a closest fit would later leave out.
+    admit_served_colour(&specs, video, codec)?;
     let before = crate::display_truth::RestoreCheck::capture();
     let (specs, (lease, displays)) = match create_virtual_displays(&specs, desk) {
         Ok(created) => (specs, created),
@@ -410,7 +449,8 @@ pub fn admit_virtual_request(
             (alternative, created)
         }
     };
-    let plan = plan_from_virtual_displays(&specs, &displays, offer, carrier, video, codec)?;
+    let plan =
+        plan_from_virtual_displays(&specs, &displays, offer, carrier, video, codec, cursor_mode)?;
     Ok(Some((plan, lease)))
 }
 
@@ -469,10 +509,11 @@ fn alternative_after_failed_exact(
 pub fn admit_on_existing_display(
     offer: Option<&AuthMultiMonitorOfferMsg>,
     request: Option<&AuthMultiMonitorRequestMsg>,
-    video: arcen_media::session_plan::ResolvedVideoPlan,
+    video: ServedVideo,
     codec: crate::encode::EncoderCodec,
     monitor_fps: &dyn Fn(&str) -> u32,
     main: DisplaySnapshot,
+    cursor_mode: CursorMode,
 ) -> Result<Option<MacOsMultiMonitorPlan>, MacOsMultiMonitorError> {
     let Some(request) = request else {
         return Ok(None);
@@ -501,6 +542,7 @@ pub fn admit_on_existing_display(
         video,
         codec,
         TopologyBackendKindMsg::PhysicalOutputs,
+        cursor_mode,
     )
     .map(Some)
 }
@@ -1102,8 +1144,9 @@ fn plan_from_virtual_displays(
     displays: &[DisplaySnapshot],
     offer: &AuthMultiMonitorOfferMsg,
     carrier: MultiMonitorCarrierMsg,
-    video: arcen_media::session_plan::ResolvedVideoPlan,
+    video: ServedVideo,
     codec: crate::encode::EncoderCodec,
+    cursor_mode: CursorMode,
 ) -> Result<MacOsMultiMonitorPlan, MacOsMultiMonitorError> {
     plan_from_displays(
         specs,
@@ -1113,20 +1156,23 @@ fn plan_from_virtual_displays(
         video,
         codec,
         TopologyBackendKindMsg::VirtualOutputs,
+        cursor_mode,
     )
 }
 
 /// The plan for `specs` laid on `displays`. `backend` is what the displays
 /// are: this session's own virtual displays, or the session's existing
 /// display at a lock screen, which is a physical output.
+#[allow(clippy::too_many_arguments)]
 fn plan_from_displays(
     specs: &[PlannedVirtualMonitor],
     displays: &[DisplaySnapshot],
     offer: &AuthMultiMonitorOfferMsg,
     carrier: MultiMonitorCarrierMsg,
-    video: arcen_media::session_plan::ResolvedVideoPlan,
+    video: ServedVideo,
     codec: crate::encode::EncoderCodec,
     backend: TopologyBackendKindMsg,
+    cursor_mode: CursorMode,
 ) -> Result<MacOsMultiMonitorPlan, MacOsMultiMonitorError> {
     if displays.len() != specs.len() {
         return Err(MacOsMultiMonitorError::Arrangement(format!(
@@ -1159,12 +1205,27 @@ fn plan_from_displays(
                 refresh_hz: spec.refresh_hz,
                 is_primary: spec.requested_wire.is_primary,
                 fps: spec.fps,
+                quality_intent: spec.requested_wire.quality_intent,
             })
         })
         .collect::<Result<Vec<_>, MacOsMultiMonitorError>>()?;
     let media_roster = media_roster(
-        &monitors,
+        &monitors
+            .iter()
+            .map(MediaSlot::of_monitor)
+            .collect::<Vec<_>>(),
         arcen_media::TopologyGeneration::FIRST,
+        video.plan,
+        codec,
+    )?;
+    // Each display against the plan it will actually be served, never the
+    // session's plan or the first display's.
+    let reasons = served_colour(
+        monitors.iter().map(|monitor| ColourAsk {
+            session_monitor_id: monitor.session_monitor_id,
+            intent: monitor.quality_intent,
+        }),
+        &media_roster,
         video,
         codec,
     )?;
@@ -1175,7 +1236,11 @@ fn plan_from_displays(
         arcen_media::TopologyGeneration::FIRST,
         &monitors,
         &media_roster,
-        video,
+        &AppliedFacts {
+            video: video.plan,
+            reasons: &reasons,
+            cursor_mode,
+        },
         backend,
     )?;
     let bounds = desktop_bounds(&monitors)?;
@@ -1185,6 +1250,7 @@ fn plan_from_displays(
         monitors,
         media_roster,
         server_capability,
+        cursor_mode,
         desktop_x: bounds.x,
         desktop_y: bounds.y,
         desktop_width_px: bounds.width,
@@ -1193,26 +1259,147 @@ fn plan_from_displays(
     })
 }
 
+/// What a monitor's media plan is made from.
+#[derive(Clone, Copy)]
+struct MediaSlot {
+    session_monitor_id: arcen_media::SessionMonitorId,
+    width_px: u32,
+    height_px: u32,
+    fps: u32,
+}
+
+impl MediaSlot {
+    fn of_monitor(monitor: &MacOsMonitorPlan) -> Self {
+        Self {
+            session_monitor_id: monitor.session_monitor_id,
+            width_px: monitor.width_px,
+            height_px: monitor.height_px,
+            fps: monitor.fps,
+        }
+    }
+
+    fn of_spec(spec: &PlannedVirtualMonitor) -> Self {
+        Self {
+            session_monitor_id: spec.session_monitor_id,
+            width_px: spec.requested_wire.width_px,
+            height_px: spec.requested_wire.height_px,
+            fps: spec.fps,
+        }
+    }
+}
+
+/// One requested monitor's colour request.
+struct ColourAsk {
+    session_monitor_id: arcen_media::SessionMonitorId,
+    intent: MonitorQualityIntentMsg,
+}
+
+/// What the applied descriptors state besides geometry and each display's own
+/// media plan.
+struct AppliedFacts<'a> {
+    video: arcen_media::session_plan::ResolvedVideoPlan,
+    reasons: &'a [arcen_outputs::RegionReason],
+    cursor_mode: CursorMode,
+}
+
+/// Refuses, before any display is made, a requested layout whose colour the
+/// session's video cannot serve ([`served_colour`]). It reads every
+/// requested monitor, a superset of whatever is later shown (a closest fit,
+/// or a lock screen's primary alone), so a layout that passes here cannot be
+/// refused by the final check on the same video.
+fn admit_served_colour(
+    specs: &[PlannedVirtualMonitor],
+    video: ServedVideo,
+    codec: crate::encode::EncoderCodec,
+) -> Result<(), MacOsMultiMonitorError> {
+    let roster = media_roster(
+        &specs.iter().map(MediaSlot::of_spec).collect::<Vec<_>>(),
+        arcen_media::TopologyGeneration::FIRST,
+        video.plan,
+        codec,
+    )?;
+    served_colour(
+        specs.iter().map(|spec| ColourAsk {
+            session_monitor_id: spec.session_monitor_id,
+            intent: spec.requested_wire.quality_intent,
+        }),
+        &roster,
+        video,
+        codec,
+    )
+    .map(|_| ())
+}
+
+/// Checks each monitor's own colour request against the media plan it is
+/// served, by the shared rule ([`arcen_media::admit_served_region_chroma`]),
+/// and returns the reasons the applied descriptors publish.
+///
+/// One video plan serves every monitor of a macOS session, so a monitor that
+/// requires 4:4:4 in a session served 4:2:0 cannot be satisfied: the whole
+/// request is refused, naming that monitor by its session id. The preset's
+/// own marks are dropped only on evidence that the Deck's 4:4:4 preset was
+/// served as another contract (shared
+/// [`arcen_media::preset_served_quality_intent`]: a 4:4:4 request and a
+/// visibly degraded plan); a plan degraded for an unrelated reason, or an
+/// Auto or Speed session, keeps every display's requirement.
+fn served_colour(
+    asks: impl IntoIterator<Item = ColourAsk>,
+    roster: &arcen_media::RegionMediaRoster,
+    video: ServedVideo,
+    codec: crate::encode::EncoderCodec,
+) -> Result<Vec<arcen_outputs::RegionReason>, MacOsMultiMonitorError> {
+    let contract = video_configuration(video.plan, codec);
+    let mut reasons = Vec::new();
+    for ask in asks {
+        let served =
+            roster
+                .plan(ask.session_monitor_id)
+                .ok_or(MacOsMultiMonitorError::MissingMediaPlan(
+                    ask.session_monitor_id,
+                ))?;
+        let intent = arcen_media::preset_served_quality_intent(
+            ask.intent,
+            video.requested_chroma,
+            contract.chroma,
+            video.plan.degraded.is_some(),
+        );
+        let admitted = arcen_media::admit_served_region_chroma(
+            intent,
+            contract.chroma,
+            contract.bit_depth,
+            served,
+        )
+        .map_err(MacOsMultiMonitorError::ServedColour)?;
+        if let Some(refusal) = admitted.refusal {
+            reasons.push(arcen_outputs::RegionReason {
+                session_monitor_id: ask.session_monitor_id,
+                reason: refusal.token(),
+                degraded: false,
+            });
+        }
+    }
+    Ok(reasons)
+}
+
 fn media_roster(
-    monitors: &[MacOsMonitorPlan],
+    slots: &[MediaSlot],
     generation: arcen_media::TopologyGeneration,
     video: arcen_media::session_plan::ResolvedVideoPlan,
     codec: crate::encode::EncoderCodec,
 ) -> Result<arcen_media::RegionMediaRoster, MacOsMultiMonitorError> {
     let epoch = arcen_media::MediaStreamEpoch::new(generation.get())?;
-    let plans = monitors
+    let plans = slots
         .iter()
-        .map(|monitor| {
-            let fps = monitor.fps;
-            let bitrate_budget =
-                encoder_bitrate_budget(monitor.width_px, monitor.height_px, codec, fps)?;
+        .map(|slot| {
+            let fps = slot.fps;
+            let bitrate_budget = encoder_bitrate_budget(slot.width_px, slot.height_px, codec, fps)?;
             arcen_media::RegionMediaPlan::new(
-                monitor.session_monitor_id,
+                slot.session_monitor_id,
                 epoch,
                 arcen_media::video::EncoderBackend::VideoToolbox,
                 video_configuration(video, codec),
-                monitor.width_px,
-                monitor.height_px,
+                slot.width_px,
+                slot.height_px,
                 fps,
                 bitrate_budget,
             )
@@ -1296,11 +1483,11 @@ fn server_capability(
     generation: arcen_media::TopologyGeneration,
     monitors: &[MacOsMonitorPlan],
     media_roster: &arcen_media::RegionMediaRoster,
-    video: arcen_media::session_plan::ResolvedVideoPlan,
+    facts: &AppliedFacts<'_>,
     backend: TopologyBackendKindMsg,
 ) -> Result<ServerMultiMonitorMsg, MacOsMultiMonitorError> {
     let bounds = desktop_bounds(monitors)?;
-    let descriptors = applied_descriptors(monitors, media_roster, video)?;
+    let descriptors = applied_descriptors(monitors, media_roster, facts)?;
     let applied = AppliedMonitorTopologyMsg::new(
         generation.get(),
         bounds.x,
@@ -1325,26 +1512,37 @@ fn server_capability(
 fn applied_descriptors(
     monitors: &[MacOsMonitorPlan],
     media_roster: &arcen_media::RegionMediaRoster,
-    video: arcen_media::session_plan::ResolvedVideoPlan,
+    facts: &AppliedFacts<'_>,
 ) -> Result<Vec<AppliedMonitorDescriptorMsg>, MacOsMultiMonitorError> {
     monitors
         .iter()
-        .map(|monitor| applied_descriptor(monitor, media_roster, video))
+        .map(|monitor| applied_descriptor(monitor, media_roster, facts))
         .collect()
 }
 
+/// One display's applied descriptor, stating the plan that display is served:
+/// its own chroma and codec, its own reason (shared
+/// `arcen_outputs::published_region_reason`), and the cursor this session
+/// settled. The encoder class stays empty, "unknown": no encoder exists for
+/// the display at the hello, and the `encoded stream truth` line is where a
+/// class is measured, so none is claimed here.
 fn applied_descriptor(
     monitor: &MacOsMonitorPlan,
     media_roster: &arcen_media::RegionMediaRoster,
-    video: arcen_media::session_plan::ResolvedVideoPlan,
+    facts: &AppliedFacts<'_>,
 ) -> Result<AppliedMonitorDescriptorMsg, MacOsMultiMonitorError> {
     let media = media_roster.plan(monitor.session_monitor_id).ok_or(
-        MacOsMultiMonitorError::InvalidMedia(
-            arcen_media::MediaContractError::DuplicateSessionMonitorId(
-                monitor.session_monitor_id.get(),
-            ),
-        ),
+        MacOsMultiMonitorError::MissingMediaPlan(monitor.session_monitor_id),
     )?;
+    let session_degradation = facts
+        .video
+        .degraded
+        .map(|reason| format!("{reason:?}").to_ascii_lowercase());
+    let (degraded, degradation_reason) = arcen_outputs::published_region_reason(
+        session_degradation.as_deref(),
+        facts.reasons,
+        monitor.session_monitor_id,
+    );
     Ok(AppliedMonitorDescriptorMsg {
         client_display_id: monitor.client_display_id.clone(),
         session_monitor_id: monitor.session_monitor_id.get(),
@@ -1360,21 +1558,14 @@ fn applied_descriptor(
             encoder_backend: "videotoolbox".to_owned(),
             encoder_class: String::new(),
             codec: media.video.codec.token().to_owned(),
-            chroma: match video.chroma {
-                arcen_media::session_plan::PlanChroma::Yuv420 => "yuv420",
-                arcen_media::session_plan::PlanChroma::Yuv444 => "yuv444",
-            }
-            .to_owned(),
+            chroma: media.video.chroma.token().to_owned(),
             width_px: media.width,
             height_px: media.height,
             fps: media.fps,
             bitrate_kbps: media.applied_bitrate_kbps(),
-            cursor_mode: arcen_protocol::messages::CursorMode::Local,
-            degraded: !video.is_exact(),
-            degradation_reason: video
-                .degraded
-                .map(|reason| format!("{reason:?}").to_ascii_lowercase())
-                .unwrap_or_default(),
+            cursor_mode: facts.cursor_mode,
+            degraded,
+            degradation_reason: degradation_reason.to_owned(),
         },
     })
 }
@@ -1452,6 +1643,61 @@ pub(crate) mod tests {
             safe_area_policy: arcen_protocol::messages::SafeAreaPolicyMsg::StandardFullscreen,
             quality_intent: arcen_protocol::messages::MonitorQualityIntentMsg::HostDefault,
         }
+    }
+
+    /// A plan served as the request asked for it: the fixture requested the
+    /// chroma it got, so nothing here is a downgraded preset.
+    fn served(plan: arcen_media::session_plan::ResolvedVideoPlan) -> ServedVideo {
+        ServedVideo {
+            plan,
+            requested_chroma: match plan.chroma {
+                arcen_media::session_plan::PlanChroma::Yuv420 => {
+                    arcen_media::ChromaSubsampling::Yuv420
+                }
+                arcen_media::session_plan::PlanChroma::Yuv444 => {
+                    arcen_media::ChromaSubsampling::Yuv444
+                }
+            },
+        }
+    }
+
+    /// The test fixtures state a local cursor unless a test says otherwise.
+    fn plan_from_virtual_displays(
+        specs: &[PlannedVirtualMonitor],
+        displays: &[DisplaySnapshot],
+        offer: &AuthMultiMonitorOfferMsg,
+        carrier: MultiMonitorCarrierMsg,
+        video: arcen_media::session_plan::ResolvedVideoPlan,
+        codec: crate::encode::EncoderCodec,
+    ) -> Result<MacOsMultiMonitorPlan, MacOsMultiMonitorError> {
+        super::plan_from_virtual_displays(
+            specs,
+            displays,
+            offer,
+            carrier,
+            served(video),
+            codec,
+            CursorMode::Local,
+        )
+    }
+
+    fn admit_on_existing_display(
+        offer: Option<&AuthMultiMonitorOfferMsg>,
+        request: Option<&AuthMultiMonitorRequestMsg>,
+        video: arcen_media::session_plan::ResolvedVideoPlan,
+        codec: crate::encode::EncoderCodec,
+        monitor_fps: &dyn Fn(&str) -> u32,
+        main: DisplaySnapshot,
+    ) -> Result<Option<MacOsMultiMonitorPlan>, MacOsMultiMonitorError> {
+        super::admit_on_existing_display(
+            offer,
+            request,
+            served(video),
+            codec,
+            monitor_fps,
+            main,
+            CursorMode::Local,
+        )
     }
 
     fn request(monitors: Vec<RequestedMonitorDescriptorMsg>) -> AuthMultiMonitorRequestMsg {
@@ -1983,6 +2229,316 @@ pub(crate) mod tests {
         assert_eq!(turned.rotation, RotationMsg::Degrees90);
     }
 
+    /// The two-display fixture with each display's own quality intent, planned
+    /// and laid on displays of the same size.
+    fn colour_specs(
+        primary: MonitorQualityIntentMsg,
+        secondary: MonitorQualityIntentMsg,
+    ) -> (Vec<PlannedVirtualMonitor>, Vec<DisplaySnapshot>) {
+        let mut first = requested_at("primary", 1, true, 0, 0, 1920, 1080);
+        first.quality_intent = primary;
+        let mut second = requested_at("secondary", 2, false, 1920, 0, 1920, 1080);
+        second.quality_intent = secondary;
+        let specs = planned_virtual_specs(&request(vec![second, first]), &|_| 60, false, false)
+            .expect("specs");
+        let displays = specs
+            .iter()
+            .map(|spec| DisplaySnapshot {
+                display_id: u32::from(spec.session_monitor_id.get()),
+                pixel_width: 1920,
+                pixel_height: 1080,
+                origin_x: 0.0,
+                origin_y: 0.0,
+            })
+            .collect();
+        (specs, displays)
+    }
+
+    fn described<'a>(
+        plan: &'a MacOsMultiMonitorPlan,
+        id: &str,
+    ) -> &'a arcen_protocol::messages::AppliedMonitorMediaPlanMsg {
+        &plan
+            .server_capability
+            .applied_topology()
+            .expect("applied")
+            .monitors()
+            .iter()
+            .find(|monitor| monitor.client_display_id.as_str() == id)
+            .expect("monitor applied")
+            .media_plan
+    }
+
+    /// Asked for `requested`, served `plan`.
+    fn preset(
+        plan: arcen_media::session_plan::ResolvedVideoPlan,
+        requested: arcen_media::ChromaSubsampling,
+    ) -> ServedVideo {
+        ServedVideo {
+            plan,
+            requested_chroma: requested,
+        }
+    }
+
+    #[test]
+    fn a_display_that_requires_full_colour_refuses_a_session_served_in_420() {
+        use arcen_protocol::messages::MonitorQualityIntentMsg::{FullColorRequired, HostDefault};
+        let (specs, displays) = colour_specs(HostDefault, FullColorRequired);
+        let video = served(arcen_media::session_plan::ResolvedVideoPlan::standard(None));
+        // Auto or Speed, as asked: nothing downgraded the preset, so the
+        // display's own requirement stands, and names that display, not the
+        // primary.
+        let refused = admit_served_colour(&specs, video, crate::encode::EncoderCodec::Hevc)
+            .expect_err("a 4:2:0 session cannot serve a required 4:4:4 display");
+        let MacOsMultiMonitorError::ServedColour(refusal) = &refused else {
+            panic!("expected a colour refusal, got {refused:?}");
+        };
+        assert_eq!(
+            refusal.monitor_id().get(),
+            specs[1].session_monitor_id.get()
+        );
+        // The session's own id and token, never what the Deck named it.
+        let text = refused.to_string();
+        assert_eq!(
+            text,
+            format!(
+                "monitor {} cannot be served its colour: required_chroma_444_not_served",
+                specs[1].session_monitor_id.get()
+            )
+        );
+        assert!(!text.contains("secondary"), "{text}");
+        // The final check on the shown set agrees.
+        let final_refusal = super::plan_from_virtual_displays(
+            &specs,
+            &displays,
+            &offer(2),
+            MultiMonitorCarrierMsg::MuxedReliableStream,
+            video,
+            crate::encode::EncoderCodec::Hevc,
+            CursorMode::Local,
+        )
+        .expect_err("the final roster refuses too");
+        assert_eq!(final_refusal, refused);
+    }
+
+    #[test]
+    fn an_unrelated_degradation_never_clears_an_independent_requirement() {
+        use arcen_media::ChromaSubsampling::Yuv420;
+        use arcen_media::session_plan::Degradation;
+        use arcen_protocol::messages::MonitorQualityIntentMsg::{FullColorRequired, HostDefault};
+        let (specs, displays) = colour_specs(HostDefault, FullColorRequired);
+        // Auto asked (4:2:0); the plan is degraded for a codec or contract
+        // reason that has nothing to do with a 4:4:4 preset.
+        for reason in [
+            Degradation::HostLacksExactContract,
+            Degradation::HostLacksHevc,
+            Degradation::ClientLacksSupport,
+        ] {
+            let video = preset(
+                arcen_media::session_plan::ResolvedVideoPlan::standard(Some(reason)),
+                Yuv420,
+            );
+            let refused = admit_served_colour(&specs, video, crate::encode::EncoderCodec::Hevc)
+                .expect_err("the requirement stands");
+            assert!(
+                matches!(refused, MacOsMultiMonitorError::ServedColour(_)),
+                "{reason:?}"
+            );
+            let final_refusal = super::plan_from_virtual_displays(
+                &specs,
+                &displays,
+                &offer(2),
+                MultiMonitorCarrierMsg::MuxedReliableStream,
+                video,
+                crate::encode::EncoderCodec::Hevc,
+                CursorMode::Local,
+            )
+            .expect_err("preflight and final roster agree");
+            assert_eq!(final_refusal, refused, "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn a_visibly_downgraded_444_preset_drops_its_marks_and_says_why_on_every_display() {
+        use arcen_media::ChromaSubsampling::Yuv444;
+        use arcen_media::session_plan::Degradation;
+        use arcen_protocol::messages::MonitorQualityIntentMsg::FullColorRequired;
+        // Grading asked, served as Auto: the Deck marked every display, and
+        // the host's documented downgrade is stated on each applied plan.
+        let (specs, displays) = colour_specs(FullColorRequired, FullColorRequired);
+        let video = preset(
+            arcen_media::session_plan::ResolvedVideoPlan::standard(Some(
+                Degradation::HostLacksChroma444,
+            )),
+            Yuv444,
+        );
+        admit_served_colour(&specs, video, crate::encode::EncoderCodec::Hevc)
+            .expect("the preset's marks went with the preset");
+        let plan = super::plan_from_virtual_displays(
+            &specs,
+            &displays,
+            &offer(2),
+            MultiMonitorCarrierMsg::MuxedReliableStream,
+            video,
+            crate::encode::EncoderCodec::Hevc,
+            CursorMode::Local,
+        )
+        .expect("plan");
+        for id in ["primary", "secondary"] {
+            let media = described(&plan, id);
+            assert_eq!(media.chroma, "yuv420", "{id}");
+            assert!(media.degraded, "{id}");
+            assert_eq!(media.degradation_reason, "hostlackschroma444", "{id}");
+        }
+    }
+
+    #[test]
+    fn the_lock_screen_route_reads_the_same_evidence_for_the_display_it_shows() {
+        use arcen_media::ChromaSubsampling::{Yuv420, Yuv444};
+        use arcen_media::session_plan::{Degradation, ResolvedVideoPlan};
+        use arcen_protocol::messages::MonitorQualityIntentMsg::FullColorRequired;
+        let mut primary = requested_at("primary", 1, true, 0, 0, 1920, 1080);
+        primary.quality_intent = FullColorRequired;
+        let request = request(vec![primary]);
+        let admit = |video| {
+            super::admit_on_existing_display(
+                Some(&offer(2)),
+                Some(&request),
+                video,
+                crate::encode::EncoderCodec::Hevc,
+                &|_| 30,
+                baseline_display(1),
+                CursorMode::Local,
+            )
+        };
+        let degraded = ResolvedVideoPlan::standard(Some(Degradation::HostLacksChroma444));
+        // A downgraded 4:4:4 preset: served, and said on the display.
+        let plan = admit(preset(degraded, Yuv444))
+            .expect("admitted")
+            .expect("a plan");
+        assert!(described(&plan, "primary").degraded);
+        // The same plan from an Auto request: the requirement stands.
+        assert!(matches!(
+            admit(preset(degraded, Yuv420)),
+            Err(MacOsMultiMonitorError::ServedColour(_))
+        ));
+        assert!(matches!(
+            admit(preset(ResolvedVideoPlan::standard(None), Yuv420)),
+            Err(MacOsMultiMonitorError::ServedColour(_))
+        ));
+    }
+
+    #[test]
+    fn a_monitor_without_a_media_plan_is_a_missing_plan_not_a_duplicate_id() {
+        use arcen_protocol::messages::MonitorQualityIntentMsg::HostDefault;
+        let (specs, _) = colour_specs(HostDefault, HostDefault);
+        let video = served(arcen_media::session_plan::ResolvedVideoPlan::standard(None));
+        let roster = media_roster(
+            &specs
+                .iter()
+                .map(MediaSlot::of_spec)
+                .take(1)
+                .collect::<Vec<_>>(),
+            arcen_media::TopologyGeneration::FIRST,
+            video.plan,
+            crate::encode::EncoderCodec::Hevc,
+        )
+        .expect("roster of one");
+        let absent = specs[1].session_monitor_id;
+        let refused = served_colour(
+            [ColourAsk {
+                session_monitor_id: absent,
+                intent: HostDefault,
+            }],
+            &roster,
+            video,
+            crate::encode::EncoderCodec::Hevc,
+        )
+        .expect_err("no plan for that monitor");
+        assert_eq!(refused, MacOsMultiMonitorError::MissingMediaPlan(absent));
+        assert_eq!(
+            refused.to_string(),
+            format!("monitor {} has no media plan", absent.get())
+        );
+    }
+
+    #[test]
+    fn a_bandwidth_display_in_a_grading_session_is_served_444_and_only_it_says_so() {
+        use arcen_protocol::messages::MonitorQualityIntentMsg::{BandwidthOptimized, HostDefault};
+        let (specs, displays) = colour_specs(HostDefault, BandwidthOptimized);
+        let video = arcen_media::session_plan::ResolvedVideoPlan::grading(None);
+        let plan = plan_from_virtual_displays(
+            &specs,
+            &displays,
+            &offer(2),
+            MultiMonitorCarrierMsg::MuxedReliableStream,
+            video,
+            crate::encode::EncoderCodec::Hevc,
+        )
+        .expect("plan");
+        let secondary = described(&plan, "secondary");
+        assert_eq!(secondary.chroma, "yuv444");
+        assert!(!secondary.degraded);
+        assert_eq!(
+            secondary.degradation_reason,
+            "chroma_420_outside_full_color_contract"
+        );
+        let primary = described(&plan, "primary");
+        assert_eq!(primary.chroma, "yuv444");
+        assert!(!primary.degraded && primary.degradation_reason.is_empty());
+    }
+
+    #[test]
+    fn a_bandwidth_display_in_an_eight_bit_session_is_served_as_the_session_is() {
+        use arcen_protocol::messages::MonitorQualityIntentMsg::BandwidthOptimized;
+        let (specs, displays) = colour_specs(BandwidthOptimized, BandwidthOptimized);
+        let plan = plan_from_virtual_displays(
+            &specs,
+            &displays,
+            &offer(2),
+            MultiMonitorCarrierMsg::MuxedReliableStream,
+            arcen_media::session_plan::ResolvedVideoPlan::standard(None),
+            crate::encode::EncoderCodec::Hevc,
+        )
+        .expect("plan");
+        for id in ["primary", "secondary"] {
+            let media = described(&plan, id);
+            assert_eq!(media.chroma, "yuv420", "{id}");
+            assert!(
+                !media.degraded && media.degradation_reason.is_empty(),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_display_states_the_cursor_the_session_settled_and_no_unmeasured_encoder_class() {
+        let (specs, displays) = colour_specs(
+            MonitorQualityIntentMsg::HostDefault,
+            MonitorQualityIntentMsg::HostDefault,
+        );
+        for cursor in [CursorMode::Local, CursorMode::Host] {
+            let plan = super::plan_from_virtual_displays(
+                &specs,
+                &displays,
+                &offer(2),
+                MultiMonitorCarrierMsg::MuxedReliableStream,
+                served(arcen_media::session_plan::ResolvedVideoPlan::standard(None)),
+                crate::encode::EncoderCodec::Hevc,
+                cursor,
+            )
+            .expect("plan");
+            assert_eq!(plan.cursor_mode, cursor);
+            for id in ["primary", "secondary"] {
+                let media = described(&plan, id);
+                assert_eq!(media.cursor_mode, cursor, "{id}");
+                // Nothing has measured this display's encoder at the hello.
+                assert!(media.encoder_class.is_empty(), "{id}");
+                assert_eq!(media.encoder_backend, "videotoolbox");
+            }
+        }
+    }
+
     #[test]
     fn each_monitor_is_served_and_arranged_at_its_own_rate() {
         // A 30 Hz primary beside a 120 Hz display: neither caps the other.
@@ -2340,12 +2896,13 @@ pub(crate) mod tests {
         let error = admit_virtual_request(
             None,
             Some(&two_request()),
-            arcen_media::session_plan::ResolvedVideoPlan::standard(None),
+            served(arcen_media::session_plan::ResolvedVideoPlan::standard(None)),
             crate::encode::EncoderCodec::Hevc,
             &|_| 60,
             false,
             false,
             arcen_session::console_session::attached_desk::DeskDisplays::LeaveAlone,
+            CursorMode::Local,
         )
         .expect_err("no offer");
         assert_eq!(error, MacOsMultiMonitorError::NotAdvertised);

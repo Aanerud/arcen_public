@@ -5,22 +5,23 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use arcen_session::deskside::DesksideRefusalReason;
 use arcen_session::deskside::{
     DesksideControl, DesksideEffect, DesksideEvent, DesksideLeaseSpec, DesksideProtection,
     PhysicalHostEvidence,
 };
-use arcen_session::deskside::{DesksidePolicy, DesksideRefusalReason};
 #[cfg(any(test, target_os = "linux"))]
 use arcen_session::deskside::{EvidenceStatus, PhysicalEvidenceSummary};
+pub use arcen_session::pier_config::linux::{
+    linux_absolute_path, valid_display, LinuxDesksideConfig, PhysicalOutputPin, HASH_HEX_BYTES,
+    MAX_OUTPUT_PINS,
+};
 use arcen_session::restore_lease::LeaseOwnerId;
 use arcen_session::restore_lease::StateFingerprint;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-const MAX_INPUT_PINS: usize = 32;
-const MAX_OUTPUT_PINS: usize = 16;
 const MAX_JOURNAL_BYTES: u64 = 64 * 1024;
-const HASH_HEX_BYTES: usize = 64;
 const XRANDR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const XSET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 const LOGINCTL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -118,173 +119,9 @@ async fn command_status_bounded(
         .ok_or_else(|| format!("{description} exited unsuccessfully"))
 }
 
-/// Disabled-by-default physical-console policy passed to the root launcher.
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct LinuxDesksideConfig {
-    pub enabled: bool,
-    pub firmware_sha256: String,
-    pub console_uid: Option<u32>,
-    pub console_display: Option<String>,
-    pub console_xauthority: Option<PathBuf>,
-    pub input_devices: Vec<PathBuf>,
-    pub outputs: Vec<PhysicalOutputPin>,
-}
-
-impl std::fmt::Debug for LinuxDesksideConfig {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("LinuxDesksideConfig")
-            .field("enabled", &self.enabled)
-            .field("console_uid", &self.console_uid)
-            .field("console_display", &self.console_display)
-            .field(
-                "console_xauthority_configured",
-                &self.console_xauthority.is_some(),
-            )
-            .field("input_device_count", &self.input_devices.len())
-            .field("output_count", &self.outputs.len())
-            .finish()
-    }
-}
-
-impl LinuxDesksideConfig {
-    pub fn validate(
-        &self,
-        pam_mode: bool,
-        uinput_mode: bool,
-        capture_display: &str,
-        session_gpu_head: &str,
-    ) -> Result<(), String> {
-        if !self.enabled {
-            if self.firmware_sha256.is_empty()
-                && self.console_uid.is_none()
-                && self.console_display.is_none()
-                && self.console_xauthority.is_none()
-                && self.input_devices.is_empty()
-                && self.outputs.is_empty()
-            {
-                return Ok(());
-            }
-            return Err("deskside pins require --deskside".to_string());
-        }
-        if !pam_mode || !uinput_mode {
-            return Err("deskside requires PAM and uinput session ownership".to_string());
-        }
-        validate_hash(&self.firmware_sha256, "firmware_sha256")?;
-        let console_uid = self
-            .console_uid
-            .ok_or_else(|| "deskside requires --deskside-console-uid".to_string())?;
-        if console_uid == 0 {
-            return Err("deskside console UID must be a non-root user".to_string());
-        }
-        let console_display = self
-            .console_display
-            .as_deref()
-            .ok_or_else(|| "deskside requires --deskside-console-display".to_string())?;
-        if !valid_display(console_display) || console_display == capture_display {
-            return Err(
-                "deskside console DISPLAY must be valid and distinct from capture DISPLAY"
-                    .to_string(),
-            );
-        }
-        let xauthority = self
-            .console_xauthority
-            .as_deref()
-            .ok_or_else(|| "deskside requires --deskside-console-xauthority".to_string())?;
-        if !linux_absolute_path(xauthority) {
-            return Err("deskside console Xauthority must be absolute".to_string());
-        }
-        if self.input_devices.is_empty() || self.input_devices.len() > MAX_INPUT_PINS {
-            return Err(format!(
-                "deskside requires 1..={MAX_INPUT_PINS} physical input pins"
-            ));
-        }
-        let mut input_pins = HashSet::with_capacity(self.input_devices.len());
-        for pin in &self.input_devices {
-            if !pin.starts_with("/dev/input/by-id") || !input_pins.insert(pin) {
-                return Err(
-                    "deskside input pins must be unique absolute /dev/input/by-id paths"
-                        .to_string(),
-                );
-            }
-        }
-        if self.outputs.is_empty() || self.outputs.len() > MAX_OUTPUT_PINS {
-            return Err(format!(
-                "deskside requires 1..={MAX_OUTPUT_PINS} physical output pins"
-            ));
-        }
-        let mut output_names = HashSet::with_capacity(self.outputs.len());
-        let mut drm_hashes = HashSet::with_capacity(self.outputs.len());
-        let mut edid_hashes = HashSet::with_capacity(self.outputs.len());
-        for output in &self.outputs {
-            output.validate()?;
-            if output.name == session_gpu_head
-                || !output_names.insert(output.name.as_str())
-                || !drm_hashes.insert(output.drm_sha256.as_str())
-                || !edid_hashes.insert(output.edid_sha256.as_str())
-            {
-                return Err(
-                    "deskside output pins must be unique and distinct from session GPU head"
-                        .to_string(),
-                );
-            }
-        }
-        Ok(())
-    }
-
-    #[must_use]
-    pub const fn policy(&self) -> DesksidePolicy {
-        if self.enabled {
-            DesksidePolicy::Required
-        } else {
-            DesksidePolicy::Disabled
-        }
-    }
-
-    #[must_use]
-    pub fn journal_path() -> PathBuf {
-        PathBuf::from("/run/arcen/deskside-recovery.json")
-    }
-}
-
-/// Operator pin for one physical console output.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct PhysicalOutputPin {
-    pub name: String,
-    pub drm_sha256: String,
-    pub edid_sha256: String,
-}
-
-impl PhysicalOutputPin {
-    pub fn parse(value: &str) -> Result<Self, String> {
-        let mut fields = value.split(',');
-        let pin = Self {
-            name: fields.next().unwrap_or_default().to_string(),
-            drm_sha256: fields.next().unwrap_or_default().to_string(),
-            edid_sha256: fields.next().unwrap_or_default().to_string(),
-        };
-        if fields.next().is_some() {
-            return Err("--deskside-output expects NAME,DRM_SHA256,EDID_SHA256".to_string());
-        }
-        pin.validate()?;
-        Ok(pin)
-    }
-
-    fn validate(&self) -> Result<(), String> {
-        if self.name.is_empty()
-            || self.name.len() > 32
-            || !self
-                .name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        {
-            return Err("deskside output name is invalid".to_string());
-        }
-        validate_hash(&self.drm_sha256, "DRM_SHA256")?;
-        validate_hash(&self.edid_sha256, "EDID_SHA256")
-    }
+#[must_use]
+fn deskside_journal_path() -> PathBuf {
+    PathBuf::from("/run/arcen/deskside-recovery.json")
 }
 
 trait InputLease: Send {
@@ -1060,7 +897,7 @@ struct NativeDisplayRuntime {
 #[cfg(target_os = "linux")]
 impl DisplayRuntime for NativeDisplayRuntime {
     fn write_initial(&self, journal: &RecoveryJournal) -> Result<(), String> {
-        let path = LinuxDesksideConfig::journal_path();
+        let path = deskside_journal_path();
         if path.exists() {
             return Err(
                 "deskside recovery journal is pending; startup recovery must complete first"
@@ -1078,7 +915,7 @@ impl DisplayRuntime for NativeDisplayRuntime {
     }
 
     fn remove_journal(&self) -> Result<(), String> {
-        remove_journal(&LinuxDesksideConfig::journal_path())
+        remove_journal(&deskside_journal_path())
     }
 
     fn run_xrandr<'a>(&'a self, plan: &'a XrandrPlan) -> DisplayFuture<'a> {
@@ -1498,7 +1335,7 @@ fn validate_journal_metadata(path: &Path) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn update_journal_stage(stage: RecoveryStage) -> Result<(), String> {
-    let path = LinuxDesksideConfig::journal_path();
+    let path = deskside_journal_path();
     let mut journal = read_journal(&path)?;
     journal.stage = stage;
     write_journal(&path, &journal)
@@ -1515,7 +1352,7 @@ fn remove_journal(path: &Path) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 pub async fn recover_pending_display() -> Result<(), String> {
-    let path = LinuxDesksideConfig::journal_path();
+    let path = deskside_journal_path();
     if !path.exists() {
         return Ok(());
     }
@@ -1880,28 +1717,6 @@ fn hash_file(path: &Path) -> Result<String, String> {
         return refuse(DesksideRefusalReason::UnknownEvidence);
     }
     Ok(sha256_hex(&bytes))
-}
-
-fn validate_hash(value: &str, field: &str) -> Result<(), String> {
-    if value.len() != HASH_HEX_BYTES
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return Err(format!("{field} must be 64 lowercase hex characters"));
-    }
-    Ok(())
-}
-
-fn valid_display(value: &str) -> bool {
-    value
-        .strip_prefix(':')
-        .and_then(|number| number.parse::<u16>().ok())
-        .is_some_and(|number| number <= 99)
-}
-
-fn linux_absolute_path(path: &Path) -> bool {
-    path.to_str().is_some_and(|value| value.starts_with('/'))
 }
 
 fn sha256_hex(value: &[u8]) -> String {

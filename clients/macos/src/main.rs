@@ -1886,6 +1886,12 @@ async fn magnify_smoke(
     ) {
         return Err("host did not advertise gestures".to_string());
     }
+    let route = hello.input_capabilities.gesture_routes.magnify;
+    if !route.accepted() {
+        return Err(format!(
+            "host does not carry out a pinch (its route is {route:?}); nothing was sent"
+        ));
+    }
     const STEPS: u64 = 10;
     let step = scale.powf(1.0 / STEPS as f64) - 1.0;
     for sequence in 1..=STEPS {
@@ -3385,6 +3391,7 @@ async fn media_smoke(
                 next_clipboard_at = Some(Instant::now() + clipboard_every);
             }
         }
+        session.clipboard.collect_checked_inbound();
         while let Some(item) = session.clipboard.take_inbound() {
             let matches = clipboard_expected
                 .iter()

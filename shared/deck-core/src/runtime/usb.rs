@@ -7,6 +7,8 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arcen_input::PenEvent;
 use arcen_protocol::UsbUrbSubmitHeader;
@@ -81,6 +83,285 @@ pub trait UsbTabletResponder: Send {
     fn hold(&mut self) -> BoxFuture<'_, bool> {
         Box::pin(async { false })
     }
+
+    /// An already scheduled responder survives a reconnect without adding
+    /// another worker or another pending queue around the same device.
+    fn is_worker(&self) -> bool {
+        false
+    }
+}
+
+const DEVICE_WORK_CAP: usize = arcen_usb_bridge::MAX_HID_FORWARD_DEVICES as usize;
+const DEVICE_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+// A disconnected attachment cannot keep its responder while old work is
+// still running; use the existing two-second outbound write budget.
+const DEVICE_HOLD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+enum DeviceWork {
+    Submit(UsbUrbSubmitHeader, Vec<u8>),
+    Cancel(AttachmentGeneration, arcen_usb_bridge::UrbId),
+    Hold(
+        tokio::sync::oneshot::Sender<bool>,
+        tokio::sync::mpsc::Sender<Result<Vec<u8>, String>>,
+    ),
+}
+
+/// One optional device's bounded serial command queue. The original
+/// responder lives on its own task, so a stalled USB component cannot
+/// suspend session control or another device's commands.
+struct WorkerResponder {
+    device: UsbHardDeviceMsg,
+    commands: tokio::sync::mpsc::Sender<DeviceWork>,
+    results: tokio::sync::mpsc::Receiver<Result<Vec<u8>, String>>,
+    cancel: tokio::sync::watch::Sender<bool>,
+    task: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    queued: Arc<AtomicUsize>,
+    quiet: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for WorkerResponder {
+    fn drop(&mut self) {
+        self.cancel.send_replace(true);
+        if let Some(task) = self
+            .task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            task.abort();
+        }
+    }
+}
+
+struct AbortWorkerOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortWorkerOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl WorkerResponder {
+    fn attach(slot: &mut UsbDeviceSlot) {
+        let (commands, requests) = tokio::sync::mpsc::channel(DEVICE_WORK_CAP);
+        let (results, replies) = tokio::sync::mpsc::channel(DEVICE_WORK_CAP);
+        let (cancel, stopped) = tokio::sync::watch::channel(false);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let quiet = Arc::new(tokio::sync::Notify::new());
+        let task_slot = Arc::new(std::sync::Mutex::new(None));
+        let proxy = Self {
+            device: slot.device.clone(),
+            commands,
+            results: replies,
+            cancel,
+            task: Arc::clone(&task_slot),
+            queued: Arc::clone(&queued),
+            quiet: Arc::clone(&quiet),
+        };
+        let responder = std::mem::replace(&mut slot.responder, Box::new(proxy));
+        let task = tokio::spawn(async move {
+            run_device_worker(responder, requests, results, stopped, queued, quiet).await;
+        });
+        *task_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task);
+    }
+}
+
+async fn run_device_worker(
+    mut responder: Box<dyn UsbTabletResponder>,
+    mut requests: tokio::sync::mpsc::Receiver<DeviceWork>,
+    mut results: tokio::sync::mpsc::Sender<Result<Vec<u8>, String>>,
+    mut stopped: tokio::sync::watch::Receiver<bool>,
+    queued: Arc<AtomicUsize>,
+    quiet: Arc<tokio::sync::Notify>,
+) {
+    loop {
+        if *stopped.borrow() {
+            break;
+        }
+        let mut counted = false;
+        let next = tokio::select! {
+            _ = stopped.changed() => break,
+            request = requests.recv() => {
+                match request {
+                    Some(DeviceWork::Submit(header, payload)) => {
+                        counted = true;
+                        let result = tokio::select! {
+                            biased;
+                            _ = stopped.changed() => break,
+                            result = responder.submit(header, &payload) => result,
+                        };
+                        match result {
+                            Ok(UsbSubmitResult::Immediate(frame)) => Some(Ok(frame)),
+                            Ok(UsbSubmitResult::Pending) => None,
+                            Err(reason) => Some(Err(reason)),
+                        }
+                    }
+                    Some(DeviceWork::Cancel(generation, urb_id)) => {
+                        counted = true;
+                        let result = tokio::select! {
+                            biased;
+                            _ = stopped.changed() => break,
+                            result = responder.cancel(generation, urb_id) => result,
+                        };
+                        match result {
+                            Ok(frame) => frame.map(Ok),
+                            Err(reason) => Some(Err(reason)),
+                        }
+                    }
+                    Some(DeviceWork::Hold(reply, new_results)) => {
+                        let held = tokio::select! {
+                            biased;
+                            _ = stopped.changed() => break,
+                            held = responder.hold() => held,
+                        };
+                        results = new_results;
+                        let _ = reply.send(held);
+                        None
+                    }
+                    None => break,
+                }
+            }
+            result = responder.next_completion(), if responder.has_async_completions() => {
+                Some(result)
+            }
+        };
+        if let Some(result) = next {
+            let failed = result.is_err();
+            let delivered = tokio::select! {
+                biased;
+                _ = stopped.changed() => false,
+                sent = results.send(result) => sent.is_ok(),
+            };
+            if !delivered || failed {
+                break;
+            }
+        }
+        if counted {
+            queued.fetch_sub(1, Ordering::AcqRel);
+            quiet.notify_one();
+        }
+    }
+    responder.shutdown().await;
+}
+
+impl UsbTabletResponder for WorkerResponder {
+    fn device(&self) -> UsbHardDeviceMsg {
+        self.device.clone()
+    }
+
+    fn update_pen(&mut self, _event: PenEvent) {
+        // Only optional devices use this worker; pen events belong to the
+        // hello's native tablet, which remains synchronous on its own path.
+    }
+
+    fn submit<'a>(
+        &'a mut self,
+        header: UsbUrbSubmitHeader,
+        payload: &'a [u8],
+    ) -> BoxFuture<'a, Result<UsbSubmitResult, String>> {
+        self.queued.fetch_add(1, Ordering::AcqRel);
+        let queued = self
+            .commands
+            .try_send(DeviceWork::Submit(header, payload.to_vec()))
+            .map_err(|error| format!("device work unavailable: {error}"));
+        if queued.is_err() {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+        }
+        Box::pin(async move { queued.map(|()| UsbSubmitResult::Pending) })
+    }
+
+    fn cancel(
+        &mut self,
+        generation: AttachmentGeneration,
+        urb_id: arcen_usb_bridge::UrbId,
+    ) -> BoxFuture<'_, Result<Option<Vec<u8>>, String>> {
+        self.queued.fetch_add(1, Ordering::AcqRel);
+        let queued = self
+            .commands
+            .try_send(DeviceWork::Cancel(generation, urb_id))
+            .map_err(|error| format!("device work unavailable: {error}"));
+        if queued.is_err() {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+        }
+        Box::pin(async move { queued.map(|()| None) })
+    }
+
+    fn has_async_completions(&self) -> bool {
+        true
+    }
+
+    fn next_completion(&mut self) -> BoxFuture<'_, Result<Vec<u8>, String>> {
+        Box::pin(async {
+            self.results
+                .recv()
+                .await
+                .unwrap_or_else(|| Err("device worker ended".to_owned()))
+        })
+    }
+
+    fn shutdown(self: Box<Self>) -> BoxFuture<'static, ()> {
+        self.cancel.send_replace(true);
+        let task = self
+            .task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .map(AbortWorkerOnDrop);
+        Box::pin(async move {
+            if let Some(mut task) = task
+                && tokio::time::timeout(DEVICE_SHUTDOWN_TIMEOUT, &mut task.0)
+                    .await
+                    .is_err()
+            {
+                tracing::warn!(
+                    target: crate::log_target::USB,
+                    "USB responder shutdown exceeded its cleanup budget; worker aborted"
+                );
+            }
+        })
+    }
+
+    fn hold(&mut self) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            while self.queued.load(Ordering::Acquire) != 0 {
+                let ready = self.quiet.notified();
+                if self.queued.load(Ordering::Acquire) == 0 {
+                    break;
+                }
+                if tokio::time::timeout(DEVICE_HOLD_TIMEOUT, ready)
+                    .await
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            if !self.results.is_empty() {
+                return false;
+            }
+            let (reply, held) = tokio::sync::oneshot::channel();
+            let (results, next_results) = tokio::sync::mpsc::channel(DEVICE_WORK_CAP);
+            self.results.close();
+            self.results = next_results;
+            if self
+                .commands
+                .try_send(DeviceWork::Hold(reply, results))
+                .is_err()
+            {
+                return false;
+            }
+            tokio::time::timeout(DEVICE_HOLD_TIMEOUT, held)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or(false)
+        })
+    }
+
+    fn is_worker(&self) -> bool {
+        true
+    }
 }
 
 /// The devices waiting, still captured, while the Deck reconnects (a Deck
@@ -122,6 +403,36 @@ pub async fn hold_or_release(mut responder: Box<dyn UsbTabletResponder>, epoch: 
     }
     if let Some(responder) = responder {
         responder.shutdown().await;
+    }
+}
+
+/// The same handover during attachment teardown: a stalled hold or shutdown
+/// cannot delay control departure past its existing cleanup deadline.
+pub async fn hold_or_release_bounded(
+    mut responder: Box<dyn UsbTabletResponder>,
+    epoch: u64,
+    deadline: tokio::time::Instant,
+) {
+    let keep = tokio::time::timeout_at(deadline, responder.hold())
+        .await
+        .unwrap_or(false);
+    let mut responder = Some(responder);
+    if keep
+        && let Ok(mut held) = HELD.lock()
+        && held.released == epoch
+        && let Some(kept) = responder.take()
+    {
+        held.devices.push(kept);
+    }
+    if let Some(responder) = responder
+        && tokio::time::timeout_at(deadline, responder.shutdown())
+            .await
+            .is_err()
+    {
+        tracing::warn!(
+            target: crate::log_target::USB,
+            "USB responder release exceeded the session cleanup deadline"
+        );
     }
 }
 
@@ -210,21 +521,41 @@ pub fn release_held_devices() {
     if held.is_empty() {
         return;
     }
-    let _ = std::thread::Builder::new()
+    if let Err(error) = std::thread::Builder::new()
         .name("arcen-usb-release".to_owned())
         .spawn(move || {
             let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
             else {
+                tracing::warn!(
+                    target: crate::log_target::USB,
+                    "USB release runtime unavailable; held responders dropped"
+                );
                 return;
             };
             runtime.block_on(async move {
+                let deadline = tokio::time::Instant::now() + DEVICE_SHUTDOWN_TIMEOUT;
                 for responder in held {
-                    responder.shutdown().await;
+                    if tokio::time::timeout_at(deadline, responder.shutdown())
+                        .await
+                        .is_err()
+                    {
+                        tracing::warn!(
+                            target: crate::log_target::USB,
+                            "held USB responder exceeded the release deadline"
+                        );
+                    }
                 }
             });
-        });
+        })
+    {
+        tracing::warn!(
+            target: crate::log_target::USB,
+            %error,
+            "USB release thread unavailable; held responders dropped"
+        );
+    }
 }
 
 /// One captured device in a session, by its handle on the connection
@@ -388,6 +719,17 @@ impl UsbDevices {
         Ok(UsbDeviceAttachMsg::new(handle, device, reason))
     }
 
+    /// Moves an optional attached responder to its own bounded worker.
+    /// The hello's tablet stays synchronous to preserve immediate pen input.
+    pub fn start_optional_worker(&mut self, handle: u16) {
+        if handle != HELLO_USB_DEVICE
+            && let Some(slot) = self.slots.iter_mut().find(|slot| slot.handle == handle)
+            && !slot.responder.is_worker()
+        {
+            WorkerResponder::attach(slot);
+        }
+    }
+
     /// The Pier's record for one device: an attached device takes its
     /// generation; a refused or stopped one leaves the set, and its
     /// responder is returned for the caller to release. The hello's tablet
@@ -509,6 +851,20 @@ impl UsbDevices {
         }
     }
 
+    /// The device that owns a Pier generation, or the hello's sole device
+    /// on a Pier without per-device records.
+    #[must_use]
+    pub fn handle_for_generation(&self, generation: AttachmentGeneration) -> Option<u16> {
+        if self.per_device {
+            self.slots
+                .iter()
+                .find(|slot| slot.generation == Some(generation))
+        } else {
+            self.slots.first()
+        }
+        .map(|slot| slot.handle)
+    }
+
     /// Submits one URB to the device it is for. `Ok(None)` when no device
     /// in the set has that generation (it was given back): the caller
     /// answers it as disconnected.
@@ -566,6 +922,21 @@ impl UsbDevices {
     ///
     /// The device whose capture ended.
     pub async fn next_completion(&mut self) -> Result<Vec<u8>, UsbDeviceFailure> {
+        self.next_completion_with_handle()
+            .await
+            .map(|(_, frame)| frame)
+    }
+
+    /// The next completion and the exact device responsible for it, so a
+    /// saturated optional device can be released without affecting others.
+    ///
+    /// # Errors
+    ///
+    /// The device whose capture ended.
+    pub async fn next_completion_with_handle(
+        &mut self,
+    ) -> Result<(u16, Vec<u8>), UsbDeviceFailure> {
+        let per_device = self.per_device;
         let waiting: Vec<_> = self
             .slots
             .iter_mut()
@@ -573,18 +944,41 @@ impl UsbDevices {
             .map(|slot| {
                 let handle = slot.handle;
                 Box::pin(async move {
-                    slot.responder
-                        .next_completion()
-                        .await
-                        .map_err(|reason| UsbDeviceFailure { handle, reason })
+                    for _ in 0..DEVICE_WORK_CAP {
+                        let frame = slot
+                            .responder
+                            .next_completion()
+                            .await
+                            .map_err(|reason| UsbDeviceFailure { handle, reason })?;
+                        if per_device {
+                            let (header, _) = arcen_protocol::decode_usb_urb_complete(&frame)
+                                .map_err(|error| UsbDeviceFailure {
+                                    handle,
+                                    reason: format!("invalid device completion: {error:?}"),
+                                })?;
+                            if slot.generation != Some(header.generation) {
+                                tracing::warn!(
+                                    target: crate::log_target::USB,
+                                    handle,
+                                    "stale USB completion ignored across device generations"
+                                );
+                                continue;
+                            }
+                        }
+                        return Ok((handle, frame));
+                    }
+                    Err(UsbDeviceFailure {
+                        handle,
+                        reason: "device produced too many stale completions".to_owned(),
+                    })
                 })
             })
             .collect();
         if waiting.is_empty() {
             return std::future::pending().await;
         }
-        let frame = futures_util::future::select_all(waiting).await.0?;
-        Ok(self.for_pier(frame))
+        let (handle, frame) = futures_util::future::select_all(waiting).await.0?;
+        Ok((handle, self.for_pier(frame)))
     }
 }
 
@@ -600,9 +994,16 @@ pub struct UsbCaptures {
 }
 
 impl UsbCaptures {
-    /// Queues `tick` for capture, because of `reason`.
-    pub fn push(&mut self, tick: crate::hid_devices::ForwardTick, reason: String) {
+    /// Queues `tick` for capture; returns `false` when the per-connection
+    /// device limit is already waiting or being captured.
+    pub fn push(&mut self, tick: crate::hid_devices::ForwardTick, reason: String) -> bool {
+        if self.queue.len() + usize::from(self.capturing.is_some())
+            >= usize::from(arcen_usb_bridge::MAX_HID_FORWARD_DEVICES)
+        {
+            return false;
+        }
         self.queue.push_back((tick, reason));
+        true
     }
 
     /// Forgets every queued device and the one being captured (whose
@@ -756,6 +1157,528 @@ mod tests {
             .build()
             .unwrap()
             .block_on(future)
+    }
+
+    struct Stalled {
+        started: Arc<tokio::sync::Notify>,
+        released: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl UsbTabletResponder for Stalled {
+        fn device(&self) -> UsbHardDeviceMsg {
+            device(1)
+        }
+        fn update_pen(&mut self, _: PenEvent) {}
+        fn submit<'a>(
+            &'a mut self,
+            _: UsbUrbSubmitHeader,
+            _: &'a [u8],
+        ) -> BoxFuture<'a, Result<UsbSubmitResult, String>> {
+            Box::pin(async move {
+                self.started.notify_one();
+                std::future::pending().await
+            })
+        }
+        fn cancel(
+            &mut self,
+            _: AttachmentGeneration,
+            _: UrbId,
+        ) -> BoxFuture<'_, Result<Option<Vec<u8>>, String>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn has_async_completions(&self) -> bool {
+            false
+        }
+        fn next_completion(&mut self) -> BoxFuture<'_, Result<Vec<u8>, String>> {
+            Box::pin(std::future::pending())
+        }
+        fn shutdown(self: Box<Self>) -> BoxFuture<'static, ()> {
+            Box::pin(async move {
+                self.released
+                    .store(true, std::sync::atomic::Ordering::Release);
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_optional_device_has_bounded_work_and_cancels_without_blocking_others() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let mut devices = UsbDevices::new(true);
+        let slow = devices
+            .attach(
+                Box::new(Stalled {
+                    started: Arc::clone(&started),
+                    released: Arc::clone(&released),
+                }),
+                "test",
+            )
+            .ok()
+            .unwrap();
+        let fast = devices.attach(fake(2, &seen), "test").ok().unwrap();
+        devices.start_optional_worker(slow.device);
+        devices.start_optional_worker(fast.device);
+        assert!(
+            devices
+                .on_result(&UsbDeviceResultMsg::attached(
+                    slow.device,
+                    &slow.usb_device,
+                    NonZeroU64::new(1).unwrap()
+                ))
+                .is_none()
+        );
+        assert!(
+            devices
+                .on_result(&UsbDeviceResultMsg::attached(
+                    fast.device,
+                    &fast.usb_device,
+                    NonZeroU64::new(2).unwrap()
+                ))
+                .is_none()
+        );
+        assert!(matches!(
+            devices.submit(header(1), &[]).await.unwrap(),
+            Some(UsbSubmitResult::Pending)
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+            .await
+            .unwrap();
+        for _ in 0..DEVICE_WORK_CAP {
+            assert!(matches!(
+                devices.submit(header(1), &[]).await.unwrap(),
+                Some(UsbSubmitResult::Pending)
+            ));
+        }
+        assert_eq!(
+            devices.submit(header(1), &[]).await.unwrap_err().handle,
+            slow.device
+        );
+        assert!(matches!(
+            devices.submit(header(2), &[]).await.unwrap(),
+            Some(UsbSubmitResult::Pending)
+        ));
+        let (handle, _) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            devices.next_completion_with_handle(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(handle, fast.device);
+        assert_eq!(*seen.lock().unwrap(), [2]);
+        let (_, responder) = devices.detach(slow.device, "saturated").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), responder.shutdown())
+            .await
+            .unwrap();
+        assert!(released.load(std::sync::atomic::Ordering::Acquire));
+        for responder in devices.take_all() {
+            responder.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_optional_completion_cannot_cross_the_new_generation() {
+        struct Queued {
+            frames: std::collections::VecDeque<Vec<u8>>,
+        }
+        impl UsbTabletResponder for Queued {
+            fn device(&self) -> UsbHardDeviceMsg {
+                device(1)
+            }
+            fn update_pen(&mut self, _: PenEvent) {}
+            fn submit<'a>(
+                &'a mut self,
+                _: UsbUrbSubmitHeader,
+                _: &'a [u8],
+            ) -> BoxFuture<'a, Result<UsbSubmitResult, String>> {
+                Box::pin(async { Ok(UsbSubmitResult::Pending) })
+            }
+            fn cancel(
+                &mut self,
+                _: AttachmentGeneration,
+                _: UrbId,
+            ) -> BoxFuture<'_, Result<Option<Vec<u8>>, String>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn has_async_completions(&self) -> bool {
+                true
+            }
+            fn next_completion(&mut self) -> BoxFuture<'_, Result<Vec<u8>, String>> {
+                Box::pin(async move {
+                    match self.frames.pop_front() {
+                        Some(frame) => Ok(frame),
+                        None => std::future::pending().await,
+                    }
+                })
+            }
+            fn shutdown(self: Box<Self>) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+        }
+
+        let mut devices = UsbDevices::new(true);
+        let record = devices
+            .attach(
+                Box::new(Queued {
+                    frames: [
+                        disconnected_completion(header(7).generation, header(7).urb_id).unwrap(),
+                        disconnected_completion(header(9).generation, header(9).urb_id).unwrap(),
+                    ]
+                    .into(),
+                }),
+                "rebound",
+            )
+            .ok()
+            .unwrap();
+        devices.start_optional_worker(record.device);
+        assert!(
+            devices
+                .on_result(&UsbDeviceResultMsg::attached(
+                    record.device,
+                    &record.usb_device,
+                    NonZeroU64::new(9).unwrap(),
+                ))
+                .is_none()
+        );
+        let (_, frame) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            devices.next_completion_with_handle(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            arcen_protocol::decode_usb_urb_complete(&frame)
+                .unwrap()
+                .0
+                .generation,
+            header(9).generation
+        );
+        for responder in devices.take_all() {
+            responder.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hung_responder_shutdown_cannot_orphan_its_worker() {
+        struct Hung {
+            dropped: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Drop for Hung {
+            fn drop(&mut self) {
+                self.dropped
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        impl UsbTabletResponder for Hung {
+            fn device(&self) -> UsbHardDeviceMsg {
+                device(1)
+            }
+            fn update_pen(&mut self, _: PenEvent) {}
+            fn submit<'a>(
+                &'a mut self,
+                _: UsbUrbSubmitHeader,
+                _: &'a [u8],
+            ) -> BoxFuture<'a, Result<UsbSubmitResult, String>> {
+                Box::pin(std::future::pending())
+            }
+            fn cancel(
+                &mut self,
+                _: AttachmentGeneration,
+                _: UrbId,
+            ) -> BoxFuture<'_, Result<Option<Vec<u8>>, String>> {
+                Box::pin(std::future::pending())
+            }
+            fn has_async_completions(&self) -> bool {
+                false
+            }
+            fn next_completion(&mut self) -> BoxFuture<'_, Result<Vec<u8>, String>> {
+                Box::pin(std::future::pending())
+            }
+            fn shutdown(self: Box<Self>) -> BoxFuture<'static, ()> {
+                Box::pin(async move {
+                    let _owned = self;
+                    std::future::pending::<()>().await;
+                })
+            }
+        }
+
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut devices = UsbDevices::new(true);
+        let record = devices
+            .attach(
+                Box::new(Hung {
+                    dropped: Arc::clone(&dropped),
+                }),
+                "test",
+            )
+            .ok()
+            .unwrap();
+        devices.start_optional_worker(record.device);
+        let (_, responder) = devices.detach(record.device, "test").unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), responder.shutdown())
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !dropped.load(std::sync::atomic::Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let unpolled_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let record = devices
+            .attach(
+                Box::new(Hung {
+                    dropped: Arc::clone(&unpolled_dropped),
+                }),
+                "second",
+            )
+            .ok()
+            .unwrap();
+        devices.start_optional_worker(record.device);
+        let (_, responder) = devices.detach(record.device, "cancel before poll").unwrap();
+        drop(responder.shutdown());
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !unpolled_dropped.load(std::sync::atomic::Ordering::Acquire) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_hung_device_hold_falls_back_to_bounded_release() {
+        struct HungHold {
+            dropped: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Drop for HungHold {
+            fn drop(&mut self) {
+                self.dropped
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        impl UsbTabletResponder for HungHold {
+            fn device(&self) -> UsbHardDeviceMsg {
+                device(1)
+            }
+            fn update_pen(&mut self, _: PenEvent) {}
+            fn submit<'a>(
+                &'a mut self,
+                _: UsbUrbSubmitHeader,
+                _: &'a [u8],
+            ) -> BoxFuture<'a, Result<UsbSubmitResult, String>> {
+                Box::pin(std::future::pending())
+            }
+            fn cancel(
+                &mut self,
+                _: AttachmentGeneration,
+                _: UrbId,
+            ) -> BoxFuture<'_, Result<Option<Vec<u8>>, String>> {
+                Box::pin(std::future::pending())
+            }
+            fn has_async_completions(&self) -> bool {
+                false
+            }
+            fn next_completion(&mut self) -> BoxFuture<'_, Result<Vec<u8>, String>> {
+                Box::pin(std::future::pending())
+            }
+            fn shutdown(self: Box<Self>) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+            fn hold(&mut self) -> BoxFuture<'_, bool> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            hold_or_release_bounded(
+                Box::new(HungHold {
+                    dropped: Arc::clone(&dropped),
+                }),
+                hold_epoch(),
+                tokio::time::Instant::now(),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(dropped.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn cancellation_releases_a_worker_whose_completion_channel_is_full() {
+        struct Completing {
+            reached: Arc<tokio::sync::Notify>,
+            released: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl UsbTabletResponder for Completing {
+            fn device(&self) -> UsbHardDeviceMsg {
+                device(1)
+            }
+            fn update_pen(&mut self, _: PenEvent) {}
+            fn submit<'a>(
+                &'a mut self,
+                _: UsbUrbSubmitHeader,
+                _: &'a [u8],
+            ) -> BoxFuture<'a, Result<UsbSubmitResult, String>> {
+                Box::pin(async { Ok(UsbSubmitResult::Pending) })
+            }
+            fn cancel(
+                &mut self,
+                _: AttachmentGeneration,
+                _: UrbId,
+            ) -> BoxFuture<'_, Result<Option<Vec<u8>>, String>> {
+                Box::pin(async { Ok(None) })
+            }
+            fn has_async_completions(&self) -> bool {
+                true
+            }
+            fn next_completion(&mut self) -> BoxFuture<'_, Result<Vec<u8>, String>> {
+                Box::pin(async move {
+                    self.reached.notify_one();
+                    disconnected_completion(header(7).generation, header(7).urb_id)
+                        .ok_or_else(|| "completion unavailable".to_owned())
+                })
+            }
+            fn shutdown(self: Box<Self>) -> BoxFuture<'static, ()> {
+                Box::pin(async move {
+                    self.released
+                        .store(true, std::sync::atomic::Ordering::Release);
+                })
+            }
+        }
+        let reached = Arc::new(tokio::sync::Notify::new());
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (_commands, requests) = tokio::sync::mpsc::channel(1);
+        let (results, _inbox) = tokio::sync::mpsc::channel(1);
+        results.try_send(Ok(vec![0])).unwrap();
+        let (cancel, stopped) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run_device_worker(
+            Box::new(Completing {
+                reached: Arc::clone(&reached),
+                released: Arc::clone(&released),
+            }),
+            requests,
+            results,
+            stopped,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(tokio::sync::Notify::new()),
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(2), reached.notified())
+            .await
+            .unwrap();
+        cancel.send_replace(true);
+        tokio::time::timeout(std::time::Duration::from_secs(2), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(released.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[tokio::test]
+    async fn a_held_optional_worker_rebinds_without_replaying_the_old_generation() {
+        struct Reusable(Fake);
+        impl UsbTabletResponder for Reusable {
+            fn device(&self) -> UsbHardDeviceMsg {
+                self.0.device()
+            }
+            fn update_pen(&mut self, event: PenEvent) {
+                self.0.update_pen(event);
+            }
+            fn submit<'a>(
+                &'a mut self,
+                header: UsbUrbSubmitHeader,
+                payload: &'a [u8],
+            ) -> BoxFuture<'a, Result<UsbSubmitResult, String>> {
+                self.0.submit(header, payload)
+            }
+            fn cancel(
+                &mut self,
+                generation: AttachmentGeneration,
+                urb_id: UrbId,
+            ) -> BoxFuture<'_, Result<Option<Vec<u8>>, String>> {
+                self.0.cancel(generation, urb_id)
+            }
+            fn has_async_completions(&self) -> bool {
+                false
+            }
+            fn next_completion(&mut self) -> BoxFuture<'_, Result<Vec<u8>, String>> {
+                Box::pin(std::future::pending())
+            }
+            fn shutdown(self: Box<Self>) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+            fn hold(&mut self) -> BoxFuture<'_, bool> {
+                Box::pin(async { true })
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let responder = Box::new(Reusable(Fake {
+            device: device(4),
+            seen: Arc::clone(&seen),
+            fail: false,
+        }));
+        let mut first = UsbDevices::new(true);
+        let old = first.attach(responder, "first").ok().unwrap();
+        first.start_optional_worker(old.device);
+        assert!(
+            first
+                .on_result(&UsbDeviceResultMsg::attached(
+                    old.device,
+                    &old.usb_device,
+                    NonZeroU64::new(7).unwrap(),
+                ))
+                .is_none()
+        );
+        assert!(matches!(
+            first.submit(header(7), &[]).await.unwrap(),
+            Some(UsbSubmitResult::Pending)
+        ));
+        let (handle, old_frame) = first.next_completion_with_handle().await.unwrap();
+        assert_eq!(handle, old.device);
+        assert_eq!(
+            arcen_protocol::decode_usb_urb_complete(&old_frame)
+                .unwrap()
+                .0
+                .generation,
+            header(7).generation
+        );
+        let (_, mut held) = first.detach(old.device, "reconnecting").unwrap();
+        assert!(held.hold().await);
+        let mut second = UsbDevices::new(true);
+        let new = second.attach(held, "resumed").ok().unwrap();
+        second.start_optional_worker(new.device);
+        assert!(
+            second
+                .on_result(&UsbDeviceResultMsg::attached(
+                    new.device,
+                    &new.usb_device,
+                    NonZeroU64::new(9).unwrap(),
+                ))
+                .is_none()
+        );
+        assert!(matches!(
+            second.submit(header(9), &[]).await.unwrap(),
+            Some(UsbSubmitResult::Pending)
+        ));
+        let (handle, new_frame) = second.next_completion_with_handle().await.unwrap();
+        assert_eq!(handle, new.device);
+        assert_eq!(
+            arcen_protocol::decode_usb_urb_complete(&new_frame)
+                .unwrap()
+                .0
+                .generation,
+            header(9).generation
+        );
+        assert_eq!(*seen.lock().unwrap(), [4, 4]);
+        for responder in second.take_all() {
+            responder.shutdown().await;
+        }
     }
 
     #[test]
@@ -1021,5 +1944,27 @@ mod tests {
         captures.push(tick(3), "plugged in".to_owned());
         assert_eq!(captures.start_next().map(|(tick, _)| tick), Some(tick(3)));
         assert!(captures.finished());
+    }
+
+    #[test]
+    fn a_full_capture_queue_refuses_new_work_without_discarding_accepted_devices() {
+        use crate::hid_devices::ForwardTick;
+        let tick = |product_id| ForwardTick::Device {
+            vendor_id: 0x054C,
+            product_id,
+            serial: None,
+            tablet: false,
+        };
+        let mut captures = UsbCaptures::default();
+        for id in 0..u16::from(arcen_usb_bridge::MAX_HID_FORWARD_DEVICES) {
+            assert!(captures.push(tick(id), "ticked".to_owned()));
+        }
+        assert!(!captures.push(tick(99), "over capacity".to_owned()));
+        for id in 0..u16::from(arcen_usb_bridge::MAX_HID_FORWARD_DEVICES) {
+            assert_eq!(captures.start_next().map(|(tick, _)| tick), Some(tick(id)));
+            assert!(captures.finished());
+        }
+        assert_eq!(captures.start_next(), None);
+        assert!(captures.push(tick(99), "now admitted".to_owned()));
     }
 }

@@ -14,7 +14,8 @@ use arcen_session::connection_diagnostics::{DiagnosticReport, DiagnosticTarget, 
 pub struct ConnectionTest {
     /// What was typed, for the heading.
     pub target_label: String,
-    /// Why the test could not start (an unreadable address).
+    /// Why the test could not start or run (an unreadable address, or a
+    /// thread or runtime that would not start).
     pub input_error: Option<String>,
     deck_label: String,
     pending: ReportSlot,
@@ -25,18 +26,25 @@ pub struct ConnectionTest {
 
 /// Where a running test leaves its report for the UI to pick up.
 #[derive(Clone, Debug, Default)]
-pub struct ReportSlot(Arc<Mutex<Option<DiagnosticReport>>>);
+pub struct ReportSlot(Arc<Mutex<Option<Result<DiagnosticReport, String>>>>);
 
 impl ReportSlot {
     /// Hands the finished report to the UI (seen on its next [`ConnectionTest::poll`]).
     pub fn fill(&self, report: DiagnosticReport) {
+        self.finish(Ok(report));
+    }
+
+    /// Hands the UI how the test ended: its report, or a short reason it
+    /// could not run (shown in the panel in place of a report, with Run
+    /// again).
+    pub fn finish(&self, outcome: Result<DiagnosticReport, String>) {
         *self
             .0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(report);
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(outcome);
     }
 
-    fn take(&self) -> Option<DiagnosticReport> {
+    fn take(&self) -> Option<Result<DiagnosticReport, String>> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -99,10 +107,43 @@ impl ConnectionTest {
         }
     }
 
+    /// Applies a button of the report panel to the shell's test slot, the
+    /// same on every Deck: **Close** empties it, **Copy report** hands the
+    /// text to `copy` (the clipboard) and marks it copied, and **Run again**
+    /// returns the address to test again, which the shell starts.
+    pub fn apply(
+        slot: &mut Option<Self>,
+        action: ConnectionTestAction,
+        copy: impl FnOnce(String),
+    ) -> Option<String> {
+        match action {
+            ConnectionTestAction::Close => {
+                *slot = None;
+                None
+            }
+            ConnectionTestAction::Copy => {
+                if let Some(test) = slot
+                    && let Some(text) = test.report_text()
+                {
+                    copy(text);
+                    test.copied = true;
+                }
+                None
+            }
+            ConnectionTestAction::RunAgain => slot.take().map(|previous| previous.target_label),
+        }
+    }
+
     /// Picks up a finished report.
     pub fn poll(&mut self) {
-        if self.report.is_none() {
-            self.report = self.pending.take();
+        if self.report.is_none()
+            && self.input_error.is_none()
+            && let Some(outcome) = self.pending.take()
+        {
+            match outcome {
+                Ok(report) => self.report = Some(report),
+                Err(message) => self.input_error = Some(message),
+            }
         }
     }
 
@@ -322,6 +363,65 @@ mod tests {
         assert_eq!(verdict, Verdict::Fail);
         let running = ConnectionTest::start("pier.example.internal", "", String::new(), |_, _| {});
         assert_eq!(running.verdict_line(), None);
+    }
+
+    #[test]
+    fn the_panel_buttons_close_copy_and_run_again_the_same_way_on_every_deck() {
+        let mut slot = Some(unanswered("pier.example.internal"));
+        let mut copied = None;
+        assert_eq!(
+            ConnectionTest::apply(&mut slot, ConnectionTestAction::Copy, |text| copied =
+                Some(text)),
+            None
+        );
+        assert!(copied.is_some_and(|text| text.contains("pier.example.internal")));
+        assert!(slot.as_ref().is_some_and(|test| test.copied));
+        // A test still running has no report to copy.
+        let mut running = Some(ConnectionTest::start(
+            "pier.example.internal",
+            "",
+            String::new(),
+            |_, _| {},
+        ));
+        ConnectionTest::apply(&mut running, ConnectionTestAction::Copy, |_| {
+            panic!("nothing to copy yet")
+        });
+        assert!(running.as_ref().is_some_and(|test| !test.copied));
+        let again = ConnectionTest::apply(&mut slot, ConnectionTestAction::RunAgain, |_| {});
+        assert!(
+            again.is_some_and(|target| target.contains("pier.example.internal")),
+            "the address to test again"
+        );
+        assert!(slot.is_none(), "the old report goes while the new one runs");
+        let mut slot = Some(unanswered("pier.example.internal"));
+        assert_eq!(
+            ConnectionTest::apply(&mut slot, ConnectionTestAction::Close, |_| {}),
+            None
+        );
+        assert!(slot.is_none());
+    }
+
+    #[test]
+    fn a_test_that_could_not_run_ends_with_its_reason_and_offers_run_again() {
+        let mut test =
+            ConnectionTest::start("pier.example.internal", "", String::new(), |_, slot| {
+                slot.finish(Err(
+                    "The connection test could not run: no thread.".to_owned()
+                ));
+            });
+        assert!(test.running(), "until the UI picks the outcome up");
+        test.poll();
+        assert!(!test.running());
+        assert_eq!(
+            test.verdict_line(),
+            Some((
+                "The connection test could not run: no thread.".to_owned(),
+                Verdict::Fail
+            ))
+        );
+        let mut slot = Some(test);
+        let again = ConnectionTest::apply(&mut slot, ConnectionTestAction::RunAgain, |_| {});
+        assert!(again.is_some_and(|target| target.contains("pier.example.internal")));
     }
 
     #[test]

@@ -6,7 +6,7 @@
 
 pub use arcen_deck_core::screens::connection_test::{render, ConnectionTest, ConnectionTestAction};
 
-use crate::transport::diagnose::{deck_label, run, DiagnoseRequest};
+use crate::transport::diagnose::{deck_label, DiagnoseRequest};
 
 /// Starts testing `host` (which may carry `:port`) on `port`, or on the
 /// Pier default when `port` is empty. Repaints `ctx` when done.
@@ -15,25 +15,17 @@ pub fn start(host: &str, port: &str, ctx: &egui::Context) -> ConnectionTest {
     ConnectionTest::start(host, port, deck_label(), |target, slot| {
         let request = DiagnoseRequest::with_remembered_pin(target);
         let repaint = ctx.clone();
-        let task = async move {
-            slot.fill(run(request).await);
-            repaint.request_repaint();
-        };
-        match tokio::runtime::Handle::try_current() {
-            Ok(handle) => {
-                handle.spawn(task);
-            }
-            Err(_) => {
-                std::thread::spawn(move || {
-                    if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    {
-                        runtime.block_on(task);
-                    }
-                });
-            }
-        }
+        arcen_deck_core::runtime::diagnose::spawn(
+            arcen_deck_core::runtime::diagnose::DiagnoseRequest {
+                target: request.target,
+                pin: request.pin,
+            },
+            crate::platform_services::services(),
+            move |outcome| {
+                slot.finish(outcome);
+                repaint.request_repaint();
+            },
+        );
     })
 }
 

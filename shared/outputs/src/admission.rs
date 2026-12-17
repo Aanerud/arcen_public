@@ -40,8 +40,8 @@
 
 use core::fmt;
 
-use arcen_media::TopologyGeneration;
 use arcen_media::video::EncoderRequest;
+use arcen_media::{LayoutRect, TopologyGeneration};
 
 /// The host-independent gates that must all be open before a request can be
 /// admitted.
@@ -768,19 +768,75 @@ pub const fn preauth_outputs_verdict(
     }
 }
 
+/// The first pair of rectangles that share at least one pixel, as indices in
+/// input order. Rectangles that only touch along an edge or corner do not
+/// overlap. Arithmetic is widened to `i64` so extreme origins cannot wrap.
+#[must_use]
+pub fn first_overlap(rects: &[LayoutRect]) -> Option<(usize, usize)> {
+    let span = |rect: &LayoutRect| {
+        (
+            i64::from(rect.x),
+            i64::from(rect.y),
+            i64::from(rect.x) + i64::from(rect.width),
+            i64::from(rect.y) + i64::from(rect.height),
+        )
+    };
+    for (first, a) in rects.iter().enumerate() {
+        let (ax, ay, ar, ab) = span(a);
+        for (offset, b) in rects[first + 1..].iter().enumerate() {
+            let (bx, by, br, bb) = span(b);
+            if ax < br && bx < ar && ay < bb && by < ab {
+                return Some((first, first + 1 + offset));
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
 
     use super::{
         AdmissionGates, AdmissionOutcome, AdmissionRejection, AdmissionStage, CarrierMismatch,
-        DegradeReason, GateClosed, admit, select_carrier,
+        DegradeReason, GateClosed, admit, first_overlap, select_carrier,
     };
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum Carrier {
         Muxed,
         PerRegion,
+    }
+
+    fn rect(x: i32, y: i32, width: u32, height: u32) -> arcen_media::LayoutRect {
+        arcen_media::LayoutRect::new(x, y, width, height).expect("valid rect")
+    }
+
+    #[test]
+    fn first_overlap_finds_shared_pixels_in_index_order() {
+        let r = |x, y| rect(x, y, 1920, 1080);
+        assert_eq!(first_overlap(&[r(0, 0), r(1000, 0)]), Some((0, 1)));
+        assert_eq!(first_overlap(&[r(0, 0), r(0, 0)]), Some((0, 1)));
+        assert_eq!(first_overlap(&[r(0, 0), r(1919, 1079)]), Some((0, 1)));
+        assert_eq!(
+            first_overlap(&[r(5000, 0), r(0, 0), r(100, 100)]),
+            Some((1, 2))
+        );
+        assert_eq!(
+            first_overlap(&[rect(0, 0, 1920, 1080), rect(100, 100, 10, 10)]),
+            Some((0, 1))
+        );
+        assert_eq!(first_overlap(&[r(-1920, 0), r(-1000, 0)]), Some((0, 1)));
+    }
+
+    #[test]
+    fn first_overlap_ignores_edge_and_corner_contact() {
+        let r = |x, y| rect(x, y, 1920, 1080);
+        assert_eq!(first_overlap(&[r(0, 0), r(1920, 0)]), None);
+        assert_eq!(first_overlap(&[r(-1920, 0), r(0, 0)]), None);
+        assert_eq!(first_overlap(&[r(0, 0), r(0, 1080)]), None);
+        assert_eq!(first_overlap(&[r(0, 0), r(1920, 1080)]), None);
+        assert_eq!(first_overlap(&[]), None);
     }
 
     #[test]

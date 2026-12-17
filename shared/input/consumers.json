@@ -10,7 +10,9 @@
       "package": "arcen-deck-core",
       "dependency_kind": "normal",
       "contracts": [
-        "crate"
+        "crate",
+        "deck_wheel",
+        "touchpad"
       ]
     },
     {
@@ -40,7 +42,6 @@
       "contracts": [
         "crate",
         "cursor",
-        "deck_wheel",
         "gestures",
         "host_pointer",
         "keyboard",
@@ -104,6 +105,7 @@
         "compositor_pressure",
         "cursor",
         "host_pointer",
+        "host_scroll",
         "joined_input",
         "pen_axes",
         "pen_emulation",
@@ -198,6 +200,7 @@
         "hid_digitizer",
         "hid_reports",
         "host_pointer",
+        "host_scroll",
         "keyboard",
         "negotiation",
         "pen_axes",
@@ -276,7 +279,7 @@
     {
       "package": "arcen-pier-windows",
       "dependency_kind": "normal",
-      "contracts": ["bridged_pen", "crate", "keyboard", "region", "region_pipeline", "region_state"],
+      "contracts": ["bridged_pen", "crate", "host_scroll", "keyboard", "region", "region_pipeline", "region_state"],
       "production_uses": [
         {
           "id": "tablet-mode-result",

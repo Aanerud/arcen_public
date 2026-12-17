@@ -93,9 +93,7 @@ impl Arrangement {
 /// buffers are the client area pixel for pixel.
 #[must_use]
 pub fn covers_exactly(fit: VideoFit) -> bool {
-    (fit.scale - 1.0).abs() < f32::EPSILON
-        && fit.offset_x.abs() < f32::EPSILON
-        && fit.offset_y.abs() < f32::EPSILON
+    fit.is_one_to_one()
 }
 
 #[cfg(test)]

@@ -870,6 +870,18 @@ impl BlankedOutputs {
                 .map_err(|error| error.to_string())?
                 .reply()
                 .map_err(|error| error.to_string())?;
+            if current.red.is_empty() {
+                let info = self
+                    .connection
+                    .randr_get_crtc_info(crtc, 0)
+                    .map_err(|error| error.to_string())?
+                    .reply()
+                    .map_err(|error| error.to_string())?;
+                if info.mode != 0 {
+                    return Err(format!("active CRTC {crtc} has no readable gamma ramp"));
+                }
+                continue;
+            }
             let blank = current.red.iter().all(|v| *v == 0)
                 && current.green.iter().all(|v| *v == 0)
                 && current.blue.iter().all(|v| *v == 0);
@@ -889,7 +901,7 @@ impl BlankedOutputs {
                 self.journal.gamma.push(saved);
                 self.journal.write()?;
             }
-            if blank || current.red.is_empty() {
+            if blank {
                 continue;
             }
             let zeros = vec![0_u16; current.red.len()];
@@ -904,12 +916,13 @@ impl BlankedOutputs {
                 .map_err(|error| error.to_string())?
                 .reply()
                 .map_err(|error| error.to_string())?;
-            if proof
-                .red
-                .iter()
-                .chain(&proof.green)
-                .chain(&proof.blue)
-                .any(|v| *v != 0)
+            if proof.red.len() != zeros.len()
+                || proof
+                    .red
+                    .iter()
+                    .chain(&proof.green)
+                    .chain(&proof.blue)
+                    .any(|v| *v != 0)
             {
                 return Err(format!("CRTC {crtc} did not take a blank gamma ramp"));
             }
@@ -1161,8 +1174,7 @@ fn input_device_fact(event: &str) -> Option<InputDeviceFact> {
     let class = Path::new("/sys/class/input").join(event);
     let device = std::fs::canonicalize(class.join("device")).ok()?;
     let dev = std::fs::read_to_string(class.join("dev")).ok()?;
-    let udev =
-        std::fs::read_to_string(format!("/run/udev/data/c{}", dev.trim())).unwrap_or_default();
+    let udev = std::fs::read_to_string(format!("/run/udev/data/c{}", dev.trim())).ok()?;
     let bustype = std::fs::read_to_string(class.join("device/id/bustype")).unwrap_or_default();
     Some(device_fact_from(&device, &udev, &bustype))
 }
@@ -1708,14 +1720,25 @@ impl GrabbedInput {
         let entries = std::fs::read_dir("/dev/input").map_err(|error| error.to_string())?;
         let mut grabbed = 0;
         let mut failures = Vec::new();
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    failures.push(format!("read input directory entry: {error}"));
+                    continue;
+                }
+            };
             let name = entry.file_name();
             let Some(name) = name.to_str().filter(|name| name.starts_with("event")) else {
                 continue;
             };
             let path = entry.path();
-            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
-                continue;
+            let metadata = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata,
+                Err(error) => {
+                    failures.push(format!("inspect {}: {error}", path.display()));
+                    continue;
+                }
             };
             if !metadata.file_type().is_char_device() {
                 continue;
@@ -1728,7 +1751,14 @@ impl GrabbedInput {
             {
                 continue;
             }
-            if !input_device_fact(name).is_some_and(model::disables_while_attached) {
+            let Some(fact) = input_device_fact(name) else {
+                failures.push(format!(
+                    "input classification unreadable for {}",
+                    path.display()
+                ));
+                continue;
+            };
+            if !model::disables_while_attached(fact) {
                 continue;
             }
             // One device that cannot be grabbed never stops the others.
@@ -1840,6 +1870,16 @@ pub(crate) struct ConsolePrivacy {
     /// is attached ([`Self::enforce`]): the attachment ends
     /// ([`Self::required_lost`]).
     lost: Option<arcen_session::console_session::desk_privacy::DeskPrivacyRefusal>,
+    /// Every desk input device was grabbed, none left ungrabbed
+    /// ([`GrabbedInput::grab_new`] answered `Ok`), as of the last grab. The
+    /// grab covers keyboards, mice, touchpads, tablets and touchscreens
+    /// ([`KEYBOARD_OR_POINTER_CLASSES`]); [`Self::enforce`] keeps looking for
+    /// a device plugged in. Never set by a failed or absent grab.
+    input_proved: bool,
+    /// The desk's monitors read back blank on every CRTC of the session's
+    /// display, as of the last proof ([`BlankedOutputs::enforce`]). Never
+    /// set by an absent display or a failed blank.
+    screens_dark: bool,
 }
 
 impl ConsolePrivacy {
@@ -1867,6 +1907,8 @@ impl ConsolePrivacy {
         };
         self.plan = Some(DeskPrivacyState::new(plan));
         self.lost = None;
+        self.screens_dark = false;
+        self.input_proved = false;
     }
 
     /// What a required desk could not keep private since this attachment
@@ -1877,6 +1919,86 @@ impl ConsolePrivacy {
         &self,
     ) -> Option<arcen_session::console_session::desk_privacy::DeskPrivacyRefusal> {
         self.lost
+    }
+
+    /// What the desk has actually proved before a transition that may show
+    /// the signed-in desktop on its monitors: the displays read back blank
+    /// ([`Self::screens_dark`]); or, for a transition that only shows a lock
+    /// screen (`locked_until_isolated`: the session is locked now and is
+    /// unlocked only after isolation, the launcher's order), that; or
+    /// nothing. An absent display or a failed blank is nothing.
+    pub(crate) fn pre_exposure(
+        &self,
+        locked_until_isolated: bool,
+    ) -> arcen_session::console_session::desk_privacy::PreExposureEvidence {
+        use arcen_session::console_session::desk_privacy::PreExposureEvidence;
+        if self.screens_dark {
+            PreExposureEvidence::IsolatedBeforeTransition
+        } else if locked_until_isolated {
+            PreExposureEvidence::LockedUntilIsolated
+        } else {
+            PreExposureEvidence::Unproved
+        }
+    }
+
+    /// The shared gate (`DeskPrivacyState::admit_before_exposure`) before any
+    /// transition that may expose the signed-in desktop at the desk: bringing
+    /// a session forward, a sign-in, a returning Deck's reattach, an unlock.
+    /// `exposure` is what the desk proved ([`Self::pre_exposure`], or the
+    /// Wayland read of the monitors that show the session); the input is what
+    /// the grab proved. A required desk refuses before anything is
+    /// transitioned; a best-effort one goes on and keeps the gap, reported
+    /// to the Deck for this attachment even once the desk is later made
+    /// private. A desk that is live (the Deck's or the administrator's
+    /// choice) has nothing to prove.
+    ///
+    /// # Errors
+    ///
+    /// [`ConsoleRefusal::PrivacyUnavailable`] when privacy is required (or no
+    /// plan was given) and a proof is missing: nothing was transitioned.
+    pub(crate) fn admit_before_exposure(
+        &mut self,
+        exposure: arcen_session::console_session::desk_privacy::PreExposureEvidence,
+    ) -> Result<(), ConsoleRefusal> {
+        use arcen_session::console_session::desk_privacy::{
+            LocalInputCoverage, PreExposureEvidence,
+        };
+        let input = if self.input_proved {
+            LocalInputCoverage::AllLocalInputs
+        } else {
+            LocalInputCoverage::Unproved
+        };
+        let Some(plan) = self.plan.as_mut() else {
+            // No plan (recovery, the guards) fails closed.
+            return if exposure != PreExposureEvidence::Unproved && input.verdict().is_ok() {
+                Ok(())
+            } else {
+                Err(ConsoleRefusal::PrivacyUnavailable)
+            };
+        };
+        let before = plan.status();
+        let outcome = plan.admit_before_exposure(exposure, input);
+        let after = plan.status();
+        match outcome {
+            Ok(()) => {
+                if after != before && after.is_warning() {
+                    tracing::warn!(
+                        target: target::SESSION,
+                        status = after.token(),
+                        "desk privacy: isolation was not proved before the session may show on the desk; the session continues and the Deck is told (privacy.desk = \"required\" refuses instead)"
+                    );
+                }
+                Ok(())
+            }
+            Err(refusal) => {
+                tracing::error!(
+                    target: target::SESSION,
+                    cause = refusal.token(),
+                    "desk privacy is required (privacy.desk) and was not proved before the session may show on the desk; nothing is shown"
+                );
+                Err(ConsoleRefusal::PrivacyUnavailable)
+            }
+        }
     }
 
     /// One measure that could not be applied: recorded for a best-effort
@@ -1907,6 +2029,12 @@ impl ConsolePrivacy {
             return verdict;
         };
         let before = plan.status();
+        if part == arcen_session::console_session::desk_privacy::DeskPart::Input && verdict.is_ok()
+        {
+            plan.observe_input_coverage(
+                arcen_session::console_session::desk_privacy::LocalInputCoverage::AllLocalInputs,
+            )?;
+        }
         let outcome = plan.watched_part(part, verdict);
         let after = plan.status();
         if outcome.is_ok() && after != before {
@@ -1946,6 +2074,8 @@ impl ConsolePrivacy {
             restore_gamma(&outputs.connection, &outputs.journal.gamma);
         }
         self.input.release();
+        self.input_proved = false;
+        self.screens_dark = false;
         self.desk_live = true;
         tracing::warn!(
             target: target::SESSION,
@@ -1966,6 +2096,7 @@ impl ConsolePrivacy {
         self.desk_live = false;
         match self.input.grab_new() {
             Ok(_) => {
+                self.input_proved = true;
                 let _ = self.watched(
                     arcen_session::console_session::desk_privacy::DeskPart::Input,
                     Ok(()),
@@ -1974,6 +2105,7 @@ impl ConsolePrivacy {
             }
             Err(error) => {
                 tracing::warn!(target: target::SESSION, %error, "the desk's input could not be disabled");
+                self.input_proved = false;
                 self.fell_short(
                     arcen_session::console_session::desk_privacy::DeskPrivacyRefusal::InputBlockUnavailable,
                 )
@@ -2010,6 +2142,7 @@ impl ConsolePrivacy {
             // came back).
             if let Err(error) = outputs.enforce() {
                 tracing::warn!(target: target::SESSION, %error, "the desk's monitors could not be kept blank");
+                self.screens_dark = false;
                 return self.fell_short(DeskPrivacyRefusal::DisplaysNotDark);
             }
         } else {
@@ -2017,10 +2150,12 @@ impl ConsolePrivacy {
                 Ok(outputs) => self.outputs = Some(outputs),
                 Err(error) => {
                     tracing::warn!(target: target::SESSION, %error, "the desk's monitors could not be blanked");
+                    self.screens_dark = false;
                     return self.fell_short(DeskPrivacyRefusal::DisplaysNotDark);
                 }
             }
         }
+        self.screens_dark = true;
         let _ = self.watched(
             arcen_session::console_session::desk_privacy::DeskPart::Screens,
             Ok(()),
@@ -2056,9 +2191,11 @@ impl ConsolePrivacy {
                         %error,
                         "the desk's monitors could not be kept blank"
                     );
+                    self.screens_dark = false;
                     Err(DeskPrivacyRefusal::DisplaysNotDark)
                 }
             };
+            self.screens_dark = screens.is_ok();
             let screens = self.watched(DeskPart::Screens, screens);
             self.keep_lost(screens);
         }
@@ -2066,6 +2203,7 @@ impl ConsolePrivacy {
             tracing::error!(target: target::SESSION, %error, "a desk input device could not be disabled");
             DeskPrivacyRefusal::InputBlockUnavailable
         });
+        self.input_proved = input.is_ok();
         let input = self.watched(DeskPart::Input, input);
         self.keep_lost(input);
     }
@@ -2276,6 +2414,7 @@ impl ConsolePrivacy {
     }
 
     pub(crate) fn restore_outputs(&mut self) {
+        self.screens_dark = false;
         if let Some(outputs) = self.outputs.take() {
             outputs.restore();
         }
@@ -2283,6 +2422,7 @@ impl ConsolePrivacy {
 
     pub(crate) fn release_input(&mut self) {
         self.input.release();
+        self.input_proved = false;
     }
 
     /// The session agent's audio lease, held from the agent's start.
@@ -4660,6 +4800,10 @@ pub(crate) trait ConsoleDesk {
     fn arm(&mut self) -> Result<(), ConsoleRefusal>;
     async fn unlock(&mut self, session_id: &str);
     async fn hand_back(&mut self, session_id: &str) -> bool;
+    /// The shared pre-exposure gate with what the desk has proved so far;
+    /// `locked_until_isolated` when the transition shows only the session's
+    /// lock screen and it is unlocked only after isolation.
+    fn admit_before_exposure(&mut self, locked_until_isolated: bool) -> Result<(), ConsoleRefusal>;
 }
 
 /// Makes the console private again for a returning Deck (ADR 0025), or
@@ -4693,6 +4837,13 @@ pub(crate) async fn reattach<D: ConsoleDesk>(
             return Err(refusal);
         }
     };
+    // A session logind shows locked stays locked until the desk is private
+    // (`unlock` below comes last), so bringing it forward shows its lock
+    // screen only.
+    let locked = sessions
+        .iter()
+        .flatten()
+        .any(|fact| fact.id == session_id && fact.locked);
     if activate {
         if let Err(refusal) = desk.disable_input() {
             tracing::error!(
@@ -4707,12 +4858,25 @@ pub(crate) async fn reattach<D: ConsoleDesk>(
         // allows; a failure here is retried below once the session is in
         // front. (Under best-effort desk privacy a desk input that could not
         // be disabled was recorded and reported rather than refused.)
-        let blanked_first = desk.blank().is_ok();
-        if !blanked_first {
+        if let Err(refusal) = desk.blank() {
             tracing::warn!(
                 target: target::SESSION,
+                reason_class = refusal.token(),
                 "the console's monitors could not be blanked behind the login screen; they are blanked as soon as the session is in front"
             );
+        }
+        // Before the session may show on the desk's monitors: a desk that
+        // is not proved isolated (an absent display and a failed blank prove
+        // nothing) refuses a required desk here, and a best-effort one goes
+        // on with the gap recorded.
+        if let Err(refusal) = desk.admit_before_exposure(locked) {
+            tracing::error!(
+                target: target::SESSION,
+                reason_class = refusal.token(),
+                "the desk is not proved private before the session is brought forward; the returning Deck is not attached"
+            );
+            desk.hand_back(session_id).await;
+            return Err(refusal);
         }
         if !desk.activate(session_id).await {
             tracing::error!(
@@ -4734,7 +4898,19 @@ pub(crate) async fn reattach<D: ConsoleDesk>(
         desk.hand_back(session_id).await;
         return Err(refusal);
     }
-    // Only now, with the desk private, may the session open.
+    // Only now, with the desk private, may the session open: the gate again
+    // with what is proved now (an unlock is the transition, so a lock is no
+    // excuse here).
+    if let Err(refusal) = desk.admit_before_exposure(false) {
+        tracing::error!(
+            target: target::SESSION,
+            reason_class = refusal.token(),
+            brought_forward = activate,
+            "the desk is not proved private before the session is unlocked; it is handed back locked"
+        );
+        desk.hand_back(session_id).await;
+        return Err(refusal);
+    }
     desk.unlock(session_id).await;
     Ok(())
 }
@@ -4800,6 +4976,11 @@ impl ConsoleDesk for LiveDesk<'_> {
 
     async fn hand_back(&mut self, session_id: &str) -> bool {
         hand_back(self.privacy, session_id).await
+    }
+
+    fn admit_before_exposure(&mut self, locked_until_isolated: bool) -> Result<(), ConsoleRefusal> {
+        let exposure = self.privacy.pre_exposure(locked_until_isolated);
+        self.privacy.admit_before_exposure(exposure)
     }
 }
 
@@ -5310,6 +5491,70 @@ mod tests {
         assert_eq!(unplanned.required_lost(), None);
     }
 
+    #[test]
+    fn the_pre_exposure_gate_takes_only_what_the_desk_proved() {
+        use arcen_session::console_session::desk_privacy::{DeskPart, DeskPrivacyStatus};
+        // Required: nothing proved refuses; an absent display and a failed
+        // grab prove nothing.
+        let mut required = ConsolePrivacy::for_attachment(false, true);
+        assert_eq!(
+            required.admit_before_exposure(required.pre_exposure(false)),
+            Err(ConsoleRefusal::PrivacyUnavailable)
+        );
+        required.input_proved = true;
+        assert_eq!(
+            required.admit_before_exposure(required.pre_exposure(false)),
+            Err(ConsoleRefusal::PrivacyUnavailable),
+            "grabbed input alone is no proof of isolated screens"
+        );
+        // A locked session shows only its lock screen: that is proof for a
+        // bring-forward, never for an unlock.
+        assert_eq!(
+            required.admit_before_exposure(required.pre_exposure(true)),
+            Ok(())
+        );
+        required.input_proved = false;
+        assert_eq!(
+            required.admit_before_exposure(required.pre_exposure(true)),
+            Err(ConsoleRefusal::PrivacyUnavailable),
+            "a lock is no proof the desk's input is blocked"
+        );
+        required.input_proved = true;
+        required.screens_dark = true;
+        assert_eq!(
+            required.admit_before_exposure(required.pre_exposure(false)),
+            Ok(())
+        );
+        // Best effort goes on, keeps the gap and says so; a later proof that
+        // the screens are dark never erases that this attachment was
+        // exposed before it.
+        let mut best = ConsolePrivacy::for_attachment(false, false);
+        best.input_proved = true;
+        assert_eq!(best.admit_before_exposure(best.pre_exposure(false)), Ok(()));
+        assert_eq!(best.desk_status(), Some(DeskPrivacyStatus::ScreensVisible));
+        best.screens_dark = true;
+        let _ = best.watched(DeskPart::Screens, Ok(()));
+        assert_eq!(best.desk_status(), Some(DeskPrivacyStatus::ScreensVisible));
+        // The next attachment is judged afresh.
+        best.replan(false, false);
+        assert_eq!(best.desk_status(), Some(DeskPrivacyStatus::Blanked));
+        best.admit_before_exposure(best.pre_exposure(false))
+            .unwrap();
+        assert_eq!(best.desk_status(), Some(DeskPrivacyStatus::NotPrivate));
+        best.watched(DeskPart::Input, Ok(())).unwrap();
+        assert_eq!(best.desk_status(), Some(DeskPrivacyStatus::ScreensVisible));
+        // A desk that is live has nothing to prove.
+        let mut live = ConsolePrivacy::for_attachment(true, false);
+        assert_eq!(live.admit_before_exposure(live.pre_exposure(false)), Ok(()));
+        assert_eq!(live.desk_status(), Some(DeskPrivacyStatus::Visible));
+        // No plan (recovery, the guards) fails closed.
+        let mut unplanned = ConsolePrivacy::default();
+        assert_eq!(
+            unplanned.admit_before_exposure(unplanned.pre_exposure(false)),
+            Err(ConsoleRefusal::PrivacyUnavailable)
+        );
+    }
+
     #[derive(Default)]
     struct FakeDesk {
         sessions: Vec<ConsoleSessionFact>,
@@ -5318,6 +5563,10 @@ mod tests {
         input_fails: bool,
         activate_fails: bool,
         arm_fails: bool,
+        /// The shared gate refuses (a required desk that is not proved).
+        gate_fails: bool,
+        /// What each gate call was told (`locked_until_isolated`).
+        gates: Vec<bool>,
         calls: Vec<&'static str>,
     }
 
@@ -5358,6 +5607,15 @@ mod tests {
             self.calls.push("hand_back");
             true
         }
+        fn admit_before_exposure(&mut self, locked: bool) -> Result<(), ConsoleRefusal> {
+            self.calls.push("admit");
+            self.gates.push(locked);
+            if self.gate_fails {
+                Err(ConsoleRefusal::PrivacyUnavailable)
+            } else {
+                Ok(())
+            }
+        }
     }
 
     fn run(desk: &mut FakeDesk) -> Result<(), ConsoleRefusal> {
@@ -5380,11 +5638,13 @@ mod tests {
                 "sessions",
                 "disable_input",
                 "blank",
+                "admit",
                 "activate",
                 "arm",
+                "admit",
                 "unlock"
             ],
-            "blanked behind the login screen, then proved blank once in front"
+            "gated before it is shown, blanked behind the login screen, proved blank once in front, gated again before it opens"
         );
     }
 
@@ -5395,7 +5655,8 @@ mod tests {
             ..FakeDesk::default()
         };
         assert_eq!(run(&mut desk), Ok(()));
-        assert_eq!(desk.calls, ["sessions", "arm", "unlock"]);
+        assert_eq!(desk.calls, ["sessions", "arm", "admit", "unlock"]);
+        assert_eq!(desk.gates, [false], "an unlock is never excused by a lock");
     }
 
     #[test]
@@ -5412,6 +5673,7 @@ mod tests {
                 "sessions",
                 "disable_input",
                 "blank",
+                "admit",
                 "activate",
                 "arm",
                 "hand_back"
@@ -5430,10 +5692,54 @@ mod tests {
                 "sessions",
                 "disable_input",
                 "blank",
+                "admit",
                 "activate",
                 "hand_back"
             ]
         );
+    }
+
+    #[test]
+    fn a_desk_not_proved_private_refuses_before_the_session_is_shown_or_opened() {
+        // Required and unproved: nothing is brought forward or unlocked.
+        let mut desk = FakeDesk {
+            sessions: vec![greeter(), held(false)],
+            gate_fails: true,
+            ..FakeDesk::default()
+        };
+        assert_eq!(run(&mut desk), Err(ConsoleRefusal::PrivacyUnavailable));
+        assert_eq!(
+            desk.calls,
+            ["sessions", "disable_input", "blank", "admit", "hand_back"]
+        );
+        // Already in front: the gate before the unlock refuses, and the
+        // console is handed back locked.
+        let mut desk = FakeDesk {
+            sessions: vec![held(true)],
+            gate_fails: true,
+            ..FakeDesk::default()
+        };
+        assert_eq!(run(&mut desk), Err(ConsoleRefusal::PrivacyUnavailable));
+        assert_eq!(desk.calls, ["sessions", "arm", "admit", "hand_back"]);
+        assert!(!desk.calls.contains(&"unlock"));
+    }
+
+    #[test]
+    fn a_locked_session_brought_forward_is_gated_as_locked_until_isolated() {
+        let mut locked = held(false);
+        locked.locked = true;
+        let mut desk = FakeDesk {
+            sessions: vec![greeter(), locked],
+            ..FakeDesk::default()
+        };
+        assert_eq!(run(&mut desk), Ok(()));
+        assert_eq!(desk.gates, [true, false]);
+        let mut desk = FakeDesk {
+            sessions: vec![greeter(), held(false)],
+            ..FakeDesk::default()
+        };
+        assert_eq!(run(&mut desk), Ok(()));
+        assert_eq!(desk.gates, [false, false]);
     }
 
     #[test]

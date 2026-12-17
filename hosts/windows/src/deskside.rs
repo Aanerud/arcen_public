@@ -1016,13 +1016,100 @@ fn desk_privacy_state() -> std::sync::MutexGuard<
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Starts this agent's desk privacy under `plan` (`None`: pinned deskside
-/// or no plan; nothing is decided here).
+/// Starts this agent's desk privacy under `plan` (`None`: no plan, the end
+/// of an agent's life; the hello then claims nothing). Pinned deskside has
+/// a plan too: the administrator's requirement
+/// ([`crate::HostConfig::effective_desk_privacy`]).
 pub fn begin_desk_privacy(
     plan: Option<arcen_session::console_session::desk_privacy::DeskPrivacyPlan>,
 ) {
     *desk_privacy_state() =
         plan.map(arcen_session::console_session::desk_privacy::DeskPrivacyState::new);
+    DESK_HOOKS_FELL_SHORT.store(false, Ordering::Release);
+}
+
+/// Whether the desk's input hooks failed to install or to prove live (the
+/// shared state's input shortfall also carries coverage still unproved, pen
+/// and touch, which is no reason to stop probing the hooks).
+static DESK_HOOKS_FELL_SHORT: AtomicBool = AtomicBool::new(false);
+
+/// What this Pier proves about the desk before an operating-system
+/// transition that can show the signed-in desktop at the physical desk (a
+/// sign-in, an unlock, a move to the console, a change of account), on the
+/// broker's side and on the agent's. Nothing yet: the desk's monitors are
+/// detached by the session agent once its display lease holds, inside the
+/// session and after the sign-in, unlock or move (GAP-050), and a locked
+/// session refuses its own processes a display change. A route that
+/// isolates the desk first (the `LocalSystem` console-input-desktop
+/// technique of `console_recovery`) changes this only after a lab proves it.
+pub const fn pre_exposure_evidence(
+) -> arcen_session::console_session::desk_privacy::PreExposureEvidence {
+    arcen_session::console_session::desk_privacy::PreExposureEvidence::Unproved
+}
+
+/// The broker's gate, before any operating-system transition or takeover of
+/// the console's session: whether the desk's plan may be served given what
+/// this Pier proves first. A required plan (the administrator's, or pinned
+/// deskside's) with an unproved pre-exposure interval is refused here,
+/// before a sign-in, an unlock, a move or a change of account can show the
+/// session at the desk; a best-effort plan is let through and the agent
+/// reports the gap in its hello; a plan that does not protect is untouched.
+/// No guard is installed before the session agent runs, so local input is
+/// unproved at this point whatever the hooks later prove.
+///
+/// # Errors
+///
+/// The shared refusal of a required plan: the attachment is refused before
+/// anything is changed.
+pub fn admit_before_transition(
+    plan: arcen_session::console_session::desk_privacy::DeskPrivacyPlan,
+) -> Result<(), arcen_session::console_session::desk_privacy::DeskPrivacyRefusal> {
+    arcen_session::console_session::desk_privacy::DeskPrivacyState::new(plan).admit_before_exposure(
+        pre_exposure_evidence(),
+        arcen_session::console_session::desk_privacy::LocalInputCoverage::Unproved,
+    )
+}
+
+/// The session agent's side of [`admit_before_transition`]: records the same
+/// evidence in this agent's desk privacy, so the hello and every update
+/// describe the interval the Deck could not be told about. The agent runs
+/// after the transition and cannot prove what came before it.
+///
+/// # Errors
+///
+/// The shared refusal of a required plan; and, with no plan begun (nothing
+/// is known to protect or to report), the unproved interval itself.
+pub fn admit_desk_privacy(
+) -> Result<(), arcen_session::console_session::desk_privacy::DeskPrivacyRefusal> {
+    desk_privacy_state().as_mut().map_or(
+        Err(arcen_session::console_session::desk_privacy::DeskPrivacyRefusal::PreExposureUnproved),
+        |state| {
+            state.admit_before_exposure(
+                pre_exposure_evidence(),
+                arcen_session::console_session::desk_privacy::LocalInputCoverage::Unproved,
+            )
+        },
+    )
+}
+
+/// A fresh observation of the desk's local input coverage after its hooks
+/// proved live (or stopped), forwarded to the shared state: a best-effort
+/// session reports the change through `desk_privacy_update`, a required one
+/// ends. The hooks never cover a pen or a touch screen (GAP-051), so this
+/// never reports every local input.
+///
+/// # Errors
+///
+/// The lost proof under a required plan; with no plan begun, the coverage's
+/// own refusal (nothing is known to protect, so nothing is claimed).
+pub fn observe_input_coverage(
+    proof: &HookProof,
+) -> Result<(), arcen_session::console_session::desk_privacy::DeskPrivacyRefusal> {
+    let coverage = proof.coverage_after_live_probe();
+    desk_privacy_state().as_mut().map_or_else(
+        || coverage.verdict(),
+        |state| state.observe_input_coverage(coverage),
+    )
 }
 
 /// One privacy measure that could not be applied at attach: recorded and
@@ -1035,6 +1122,10 @@ pub fn begin_desk_privacy(
 pub fn desk_privacy_shortfall(
     refusal: arcen_session::console_session::desk_privacy::DeskPrivacyRefusal,
 ) -> Result<(), arcen_session::console_session::desk_privacy::DeskPrivacyRefusal> {
+    use arcen_session::console_session::desk_privacy::DeskPart;
+    if refusal.part() == DeskPart::Input {
+        DESK_HOOKS_FELL_SHORT.store(true, Ordering::Release);
+    }
     desk_privacy_state()
         .as_mut()
         .map_or(Err(refusal), |state| state.attach_failed(refusal))
@@ -1053,9 +1144,7 @@ pub fn desk_privacy_hello_status(
 /// hooks did not install or stopped proving live): there is nothing left to
 /// probe.
 pub fn desk_input_fell_short() -> bool {
-    desk_privacy_state()
-        .as_ref()
-        .is_some_and(|state| state.shortfall().input.is_some())
+    DESK_HOOKS_FELL_SHORT.load(Ordering::Acquire)
 }
 
 /// The desk's state when it changed since the Deck was last told (a re-proof
@@ -1404,6 +1493,23 @@ impl HookProof {
                 ));
             }
             std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// What a probe of this proof that just succeeded covers. The keyboard
+    /// canary proves the hook thread; the mouse hook counts only when the
+    /// mouse canary was demanded and arrived too, and a pen or a touch
+    /// screen reaches the session through `WM_POINTER`, which low-level hooks
+    /// never see (GAP-051): hooks alone are never every local input.
+    #[must_use]
+    pub(crate) const fn coverage_after_live_probe(
+        &self,
+    ) -> arcen_session::console_session::desk_privacy::LocalInputCoverage {
+        use arcen_session::console_session::desk_privacy::LocalInputCoverage;
+        if self.require_mouse {
+            LocalInputCoverage::KeyboardMouseOnly
+        } else {
+            LocalInputCoverage::Unproved
         }
     }
 
@@ -2018,6 +2124,45 @@ mod tests {
             }],
         };
         assert!(malformed.validate().is_err());
+    }
+
+    #[test]
+    fn a_required_desk_is_refused_before_a_transition_it_cannot_prove_isolated() {
+        use arcen_session::console_session::desk_privacy::{DeskPrivacyPlan, DeskPrivacyRefusal};
+        assert_eq!(
+            admit_before_transition(DeskPrivacyPlan::Required),
+            Err(DeskPrivacyRefusal::PreExposureUnproved)
+        );
+    }
+
+    #[test]
+    fn every_other_plan_goes_on_to_the_agent_with_the_gap_unproved() {
+        use arcen_session::console_session::desk_privacy::DeskPrivacyPlan;
+        for plan in [
+            DeskPrivacyPlan::BestEffort,
+            DeskPrivacyPlan::DeckVisible,
+            DeskPrivacyPlan::OperatorOff,
+            DeskPrivacyPlan::NotShown,
+        ] {
+            assert_eq!(admit_before_transition(plan), Ok(()), "{plan:?}");
+        }
+    }
+
+    #[test]
+    fn hooks_never_cover_every_local_input() {
+        use arcen_session::console_session::desk_privacy::LocalInputCoverage;
+        let proof = |require_mouse| HookProof {
+            active: Arc::new(AtomicBool::new(true)),
+            require_mouse,
+        };
+        assert_eq!(
+            proof(false).coverage_after_live_probe(),
+            LocalInputCoverage::Unproved
+        );
+        assert_eq!(
+            proof(true).coverage_after_live_probe(),
+            LocalInputCoverage::KeyboardMouseOnly
+        );
     }
 
     #[test]

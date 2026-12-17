@@ -487,6 +487,71 @@ fn a_converting_callback_renders_without_growing_its_scratch() {
 }
 
 #[test]
+fn a_converting_callback_is_continuous_across_scratch_chunks() {
+    let world = world(Some("speakers"));
+    let output = start(&world).expect("output");
+    let ticket = StreamTicket {
+        shared: Arc::clone(&output.shared),
+        generation: 1,
+    };
+    let frames = RENDER_SCRATCH_SAMPLES * 2 + 5;
+    let ramp: Vec<i16> = (0..frames * 2)
+        .map(|index| i16::try_from(index % 30_000).expect("in range"))
+        .collect();
+    let mut reference = PlaybackQueue::new();
+    let _ = output.push_samples(&ramp);
+    let _ = reference.push_samples(&ramp);
+    assert!(!output.snapshot().prebuffering, "the ramp must play");
+    let mut adapter = DeviceFormatAdapter::new(44_100, 2).expect("adapter");
+    let mut whole = vec![0.0_f32; frames * 2];
+    adapter.fill_f32(&mut reference, &mut whole);
+
+    // 44.1 kHz stereo renders chunk by chunk through the scratch.
+    let mut renderer = ticket.renderer(44_100, 2).expect("renderer");
+    let mut out = vec![0_i16; frames * 2];
+    renderer.fill_i16(&mut out);
+    for (rendered, expected) in out.iter().zip(&whole) {
+        let expected = (expected.clamp(-1.0, 1.0) * f32::from(i16::MAX)).round();
+        assert!((f32::from(*rendered) - expected).abs() < 1.5);
+    }
+}
+
+#[test]
+fn a_callback_that_meets_the_producer_plays_silence_counts_it_and_takes_nothing() {
+    let world = world(Some("speakers"));
+    let output = start(&world).expect("output");
+    fill(&output, 9);
+    let ticket = StreamTicket {
+        shared: Arc::clone(&output.shared),
+        generation: 1,
+    };
+    let mut passthrough = ticket.renderer(48_000, 2).expect("renderer");
+    let mut converting = ticket.renderer(48_000, 1).expect("renderer");
+    let before = output.snapshot();
+
+    // The producer holds the queue: no callback waits, none takes audio.
+    let producer = output.shared.gate.lock().expect("gate");
+    let (mut i16s, mut u16s, mut f32s) = ([7_i16; 8], [7_u16; 8], [7.0_f32; 8]);
+    passthrough.fill_i16(&mut i16s);
+    passthrough.fill_u16(&mut u16s);
+    passthrough.fill_f32(&mut f32s);
+    converting.fill_i16(&mut i16s);
+    drop(producer);
+    assert!(i16s.iter().all(|sample| *sample == 0));
+    assert!(u16s.iter().all(|sample| *sample == 32_768));
+    assert!(f32s.iter().all(|sample| *sample == 0.0));
+    assert_eq!(output.render_misses(), 4);
+    let after = output.snapshot();
+    assert_eq!(after.queued_ms, before.queued_ms);
+    assert_eq!(after.underruns, before.underruns);
+
+    // Once the producer lets go, the same callbacks play the queue again.
+    passthrough.fill_i16(&mut i16s);
+    assert!(i16s.iter().all(|sample| *sample == 9));
+    assert_eq!(output.render_misses(), 4);
+}
+
+#[test]
 fn an_old_stream_callback_after_replacement_plays_nothing_and_takes_nothing() {
     let world = world(Some("speakers"));
     let output = start(&world).expect("output");

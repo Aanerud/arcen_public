@@ -20,9 +20,9 @@ use evdev::{
 };
 
 use super::edges::{
-    commit_button_edge, legacy_scroll_to_wheel_units, mouse_button_code, plan_button_edge,
-    plan_key_edges, plan_keyboard_reset_releases, plan_reset_releases, saturating_hi_res_units,
-    split_legacy_detents,
+    commit_button_edge, mouse_button_code, plan_button_edge, plan_key_edges,
+    plan_keyboard_reset_releases, plan_reset_releases, saturating_hi_res_units, LinuxScroll,
+    WheelTravel, BTN_EXTRA, BTN_SIDE,
 };
 use super::keymap::{kernel_safe_key, qt_key_to_evdev, KEY_SYSRQ, LOCK_CODES};
 use super::pen::{self, PenToolState};
@@ -133,8 +133,8 @@ pub struct InputController {
     /// The keys the keyboard holds and the locks it sets.
     keyboard: KeyboardState,
     held_buttons: HashSet<u16>,
-    vertical_scroll_remainder: i64,
-    horizontal_scroll_remainder: i64,
+    /// The one scroll conversion, and the fractions it keeps.
+    scroll: LinuxScroll,
     pen_state: PenToolState,
     pen_proximity_timeout: arcen_input::virtual_device::ProximityTimeoutDisarm,
     /// Level 3 pen button edges.
@@ -203,7 +203,15 @@ impl InputController {
         for code in 1..=248u16 {
             keys.insert(KeyCode(code));
         }
-        for code in [KeyCode::BTN_LEFT, KeyCode::BTN_RIGHT, KeyCode::BTN_MIDDLE] {
+        // Back and forward are the standard mouse side buttons, offered in
+        // the hello (`accepted_mouse_buttons`) only because they are here.
+        for code in [
+            KeyCode::BTN_LEFT,
+            KeyCode::BTN_RIGHT,
+            KeyCode::BTN_MIDDLE,
+            KeyCode(BTN_SIDE),
+            KeyCode(BTN_EXTRA),
+        ] {
             keys.insert(code);
         }
         let scroll_axes = AttributeSet::from_iter([
@@ -302,8 +310,7 @@ impl InputController {
                 picture: None,
                 keyboard: KeyboardState::default(),
                 held_buttons: HashSet::new(),
-                vertical_scroll_remainder: 0,
-                horizontal_scroll_remainder: 0,
+                scroll: LinuxScroll::default(),
                 pen_state: PenToolState::default(),
                 pen_proximity_timeout: Default::default(),
                 pen_buttons: arcen_observability::usb_forward::PenButtonLog::new(
@@ -437,6 +444,7 @@ impl InputController {
             std::time::Instant::now(),
         )?;
         self.held_buttons.clear();
+        self.scroll.clear();
         if let Some(region_input) = self.region_input.as_mut() {
             let _ = region_input.release_all();
         }
@@ -504,30 +512,16 @@ impl InputController {
     }
 
     pub fn mouse_scroll(&mut self, message: &MouseScrollMsg) -> Result<(), InputError> {
-        let mut events = if prepends_absolute_position(message.motion_mode) {
-            self.position_events(message.x, message.y).to_vec()
-        } else {
-            Vec::with_capacity(2)
-        };
-        let vertical = legacy_scroll_to_wheel_units(message.dy, message.unit.into());
-        let horizontal = legacy_scroll_to_wheel_units(message.dx, message.unit.into());
-        append_wheel_events(
-            &mut events,
-            &mut self.vertical_scroll_remainder,
-            RelativeAxisCode::REL_WHEEL,
-            RelativeAxisCode::REL_WHEEL_HI_RES,
-            vertical,
-        );
-        append_wheel_events(
-            &mut events,
-            &mut self.horizontal_scroll_remainder,
-            RelativeAxisCode::REL_HWHEEL,
-            RelativeAxisCode::REL_HWHEEL_HI_RES,
-            horizontal,
-        );
-        if !events.is_empty() {
-            self.absolute_device.emit(&events)?;
+        let travel = self.scroll.single(message)?;
+        let position = prepends_absolute_position(message.motion_mode)
+            .then(|| self.position_events(message.x, message.y));
+        let events = scroll_events(position, &travel);
+        if events.is_empty() {
+            // A phase-only or sub-unit sample moves nothing, and warps
+            // nothing.
+            return Ok(());
         }
+        self.absolute_device.emit(&events)?;
         self.stats.scroll_events.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -541,6 +535,7 @@ impl InputController {
             .as_mut()
             .ok_or(InputError::RegionUnavailable)?
             .pointer_enter(message)?;
+        self.scroll.clear();
         self.absolute_device.emit(&axis_position_events(point))?;
         self.stats.mouse_moves.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -555,6 +550,7 @@ impl InputController {
             .as_mut()
             .ok_or(InputError::RegionUnavailable)?
             .pointer_leave(message)?;
+        self.scroll.clear();
         self.absolute_device.emit(&axis_position_events(point))?;
         self.stats.mouse_moves.fetch_add(1, Ordering::Relaxed);
         Ok(())
@@ -610,27 +606,12 @@ impl InputController {
             .as_mut()
             .ok_or(InputError::RegionUnavailable)?
             .pointer_scroll(message)?;
-        let mut events = axis_position_events(mapped.position).to_vec();
-        append_wheel_events(
-            &mut events,
-            &mut self.vertical_scroll_remainder,
-            RelativeAxisCode::REL_WHEEL,
-            RelativeAxisCode::REL_WHEEL_HI_RES,
-            mapped.delta_y,
-        );
-        append_wheel_events(
-            &mut events,
-            &mut self.horizontal_scroll_remainder,
-            RelativeAxisCode::REL_HWHEEL,
-            RelativeAxisCode::REL_HWHEEL_HI_RES,
-            mapped.delta_x,
-        );
-        if matches!(
-            mapped.phase,
-            arcen_input::ScrollPhase::Ended | arcen_input::ScrollPhase::Cancelled
-        ) {
-            self.vertical_scroll_remainder = 0;
-            self.horizontal_scroll_remainder = 0;
+        let travel =
+            self.scroll
+                .region(mapped.unit, mapped.phase, mapped.delta_x, mapped.delta_y)?;
+        let events = scroll_events(Some(axis_position_events(mapped.position)), &travel);
+        if events.is_empty() {
+            return Ok(());
         }
         self.absolute_device.emit(&events)?;
         self.stats.scroll_events.fetch_add(1, Ordering::Relaxed);
@@ -1171,6 +1152,7 @@ impl InputController {
     /// [`Self::picture`]); `None` maps the Deck's picture to the screen.
     pub fn set_picture(&mut self, output: Option<arcen_outputs::console_layout::ShownOutput>) {
         self.picture = output;
+        self.scroll.clear();
     }
 
     fn position_events(&self, x: f64, y: f64) -> [InputEvent; 2] {
@@ -1624,27 +1606,55 @@ fn session_device_builder(
     )))
 }
 
-fn append_wheel_events(
-    events: &mut Vec<InputEvent>,
-    remainder: &mut i64,
-    legacy_axis: RelativeAxisCode,
-    hi_res_axis: RelativeAxisCode,
-    hi_res_units: i64,
-) {
-    if hi_res_units != 0 {
-        events.push(InputEvent::new(
-            EventType::RELATIVE.0,
-            hi_res_axis.0,
-            saturating_hi_res_units(hi_res_units),
-        ));
+/// One scroll's events: the position (the pointer the scroll lands on)
+/// followed by the wheel events, or nothing at all when the sample moves
+/// nothing, so a phase-only or sub-unit sample never warps the pointer.
+fn scroll_events(position: Option<[InputEvent; 2]>, travel: &WheelTravel) -> Vec<InputEvent> {
+    let mut wheel = Vec::new();
+    append_travel_events(&mut wheel, travel);
+    if wheel.is_empty() {
+        return wheel;
     }
-    let legacy = split_legacy_detents(remainder, hi_res_units);
-    if legacy != 0 {
-        events.push(InputEvent::new(
-            EventType::RELATIVE.0,
-            legacy_axis.0,
-            legacy,
-        ));
+    let mut events = Vec::with_capacity(wheel.len() + 2);
+    if let Some(position) = position {
+        events.extend(position);
+    }
+    events.extend(wheel);
+    events
+}
+
+/// The wheel events of one scroll, vertical then horizontal: the
+/// high-resolution axis carries the travel, the legacy axis the whole
+/// detents it completed. A phase-only sample adds nothing.
+fn append_travel_events(events: &mut Vec<InputEvent>, travel: &WheelTravel) {
+    for (legacy_axis, hi_res_axis, hi_res_units, detents) in [
+        (
+            RelativeAxisCode::REL_WHEEL,
+            RelativeAxisCode::REL_WHEEL_HI_RES,
+            travel.vertical,
+            travel.vertical_detents,
+        ),
+        (
+            RelativeAxisCode::REL_HWHEEL,
+            RelativeAxisCode::REL_HWHEEL_HI_RES,
+            travel.horizontal,
+            travel.horizontal_detents,
+        ),
+    ] {
+        if hi_res_units != 0 {
+            events.push(InputEvent::new(
+                EventType::RELATIVE.0,
+                hi_res_axis.0,
+                saturating_hi_res_units(hi_res_units),
+            ));
+        }
+        if detents != 0 {
+            events.push(InputEvent::new(
+                EventType::RELATIVE.0,
+                legacy_axis.0,
+                detents,
+            ));
+        }
     }
 }
 
@@ -1962,6 +1972,8 @@ mod tests {
         assert_eq!(super::super::edges::BTN_LEFT, KeyCode::BTN_LEFT.0);
         assert_eq!(super::super::edges::BTN_RIGHT, KeyCode::BTN_RIGHT.0);
         assert_eq!(super::super::edges::BTN_MIDDLE, KeyCode::BTN_MIDDLE.0);
+        assert_eq!(BTN_SIDE, KeyCode::BTN_SIDE.0);
+        assert_eq!(BTN_EXTRA, KeyCode::BTN_EXTRA.0);
     }
 
     #[test]
@@ -1973,22 +1985,129 @@ mod tests {
         );
     }
 
+    fn travel_events(travel: &WheelTravel) -> Vec<(u16, i32)> {
+        let mut events = Vec::new();
+        append_travel_events(&mut events, travel);
+        events
+            .iter()
+            .map(|event| (event.code(), event.value()))
+            .collect()
+    }
+
     #[test]
     fn wheel_events_emit_hi_res_and_legacy_axes() {
-        let mut remainder = 0;
-        let mut events = Vec::new();
-        append_wheel_events(
-            &mut events,
-            &mut remainder,
-            RelativeAxisCode::REL_WHEEL,
-            RelativeAxisCode::REL_WHEEL_HI_RES,
-            120,
+        let mut scroll = LinuxScroll::default();
+        let notch = scroll
+            .region(
+                arcen_input::ScrollUnit::Line,
+                arcen_input::ScrollPhase::None,
+                120,
+                -240,
+            )
+            .unwrap();
+        assert_eq!(
+            travel_events(&notch),
+            [
+                (RelativeAxisCode::REL_WHEEL_HI_RES.0, -240),
+                (RelativeAxisCode::REL_WHEEL.0, -2),
+                (RelativeAxisCode::REL_HWHEEL_HI_RES.0, 120),
+                (RelativeAxisCode::REL_HWHEEL.0, 1),
+            ],
+            "vertical first, each axis hi-res then legacy"
         );
-        assert_eq!(events.len(), 2);
-        assert_eq!(events[0].code(), RelativeAxisCode::REL_WHEEL_HI_RES.0);
-        assert_eq!(events[0].value(), 120);
-        assert_eq!(events[1].code(), RelativeAxisCode::REL_WHEEL.0);
-        assert_eq!(events[1].value(), 1);
+    }
+
+    #[test]
+    fn a_phase_only_scroll_emits_no_wheel_event() {
+        let mut scroll = LinuxScroll::default();
+        let still = scroll
+            .region(
+                arcen_input::ScrollUnit::Pixel,
+                arcen_input::ScrollPhase::Ended,
+                0,
+                0,
+            )
+            .unwrap();
+        assert!(travel_events(&still).is_empty());
+    }
+
+    #[test]
+    fn a_pixel_travel_takes_the_wheel_fallback_on_both_axes() {
+        let mut scroll = LinuxScroll::default();
+        let travel = scroll
+            .region(
+                arcen_input::ScrollUnit::Pixel,
+                arcen_input::ScrollPhase::Changed,
+                -240,
+                360,
+            )
+            .unwrap();
+        assert_eq!(
+            travel_events(&travel),
+            [
+                (RelativeAxisCode::REL_WHEEL_HI_RES.0, 3),
+                (RelativeAxisCode::REL_HWHEEL_HI_RES.0, -2),
+            ]
+        );
+    }
+
+    fn at_origin() -> Option<[InputEvent; 2]> {
+        Some(axis_position_events(XorgAxisPoint { x: 7, y: 9 }))
+    }
+
+    #[test]
+    fn a_moving_scroll_lands_at_its_position_first_and_a_still_one_warps_nothing() {
+        let mut scroll = LinuxScroll::default();
+        let moving = scroll
+            .region(
+                arcen_input::ScrollUnit::Wheel,
+                arcen_input::ScrollPhase::Changed,
+                0,
+                30,
+            )
+            .unwrap();
+        let events: Vec<(u16, i32)> = scroll_events(at_origin(), &moving)
+            .iter()
+            .map(|event| (event.code(), event.value()))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                (AbsoluteAxisCode::ABS_X.0, 7),
+                (AbsoluteAxisCode::ABS_Y.0, 9),
+                (RelativeAxisCode::REL_WHEEL_HI_RES.0, 30),
+            ]
+        );
+        // Phase boundaries with no travel, and a pixel fraction below one
+        // wheel unit, are not scrolls: no wheel event and no position.
+        let began = scroll
+            .region(
+                arcen_input::ScrollUnit::Pixel,
+                arcen_input::ScrollPhase::Began,
+                0,
+                0,
+            )
+            .unwrap();
+        let fraction = scroll
+            .region(
+                arcen_input::ScrollUnit::Pixel,
+                arcen_input::ScrollPhase::Changed,
+                40,
+                -40,
+            )
+            .unwrap();
+        let ended = scroll
+            .region(
+                arcen_input::ScrollUnit::Pixel,
+                arcen_input::ScrollPhase::Ended,
+                0,
+                0,
+            )
+            .unwrap();
+        for still in [began, fraction, ended] {
+            assert!(scroll_events(at_origin(), &still).is_empty());
+            assert!(scroll_events(None, &still).is_empty());
+        }
     }
 
     #[test]

@@ -22,7 +22,10 @@
 //! Arcen does not yet ship. Waiting for a switch an operator performs is
 //! honest and useful; claiming to have caused it would not be.
 
+use arcen_session::agent_relay::ConsoleHolder;
 use std::time::{Duration, Instant};
+
+use crate::handover::{ConsoleRecord, console_records};
 
 /// How long to wait for the console to become the authenticated user.
 ///
@@ -133,6 +136,42 @@ pub fn console_holder() -> arcen_session::agent_relay::ConsoleHolder {
         }
         _ => arcen_session::agent_relay::ConsoleHolder::LoginWindow,
     }
+}
+
+/// Finds a signed-in session still on the console when the holder says login window.
+#[must_use]
+pub fn contradicting_console_session(
+    holder: ConsoleHolder,
+    records: Option<&[ConsoleRecord]>,
+) -> Option<u32> {
+    records
+        .filter(|_| holder == ConsoleHolder::LoginWindow)?
+        .iter()
+        .find(|record| record.on_console && !record.logging_out && !record.is_login_window())
+        .map(|record| record.uid)
+}
+
+/// Gives the Deck the shared refusal code and the local recovery steps.
+#[must_use]
+pub fn contradiction_refusal(uid: u32) -> String {
+    let code = arcen_session::console_session::ConsoleRefusal::SessionsUnreadable.token();
+    format!(
+        "{code}: this Mac's console records disagree: the login window holds the console, but the \
+         session of account {uid} is still on it (this follows Fast User Switching, which the \
+         macOS Pier does not support); sign that account out at the Mac or restart it, then reconnect"
+    )
+}
+
+/// Confirms that the records disagree across two reads, not just during a sign-in.
+#[must_use]
+pub fn console_contradiction() -> Option<u32> {
+    let read = || {
+        let holder = console_holder();
+        contradicting_console_session(holder, console_records().as_deref())
+    };
+    read()?;
+    std::thread::sleep(POLL);
+    read()
 }
 
 /// Whether the console is `uid`'s session, for the lock on a Deck's
@@ -290,6 +329,79 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn console_record(uid: u32, name: &str, on_console: bool, login_done: bool) -> ConsoleRecord {
+        ConsoleRecord {
+            uid,
+            name: name.to_owned(),
+            window_session: 100 + uid,
+            audit_session: 1000 + uid,
+            unique: format!("session-{uid}"),
+            on_console,
+            login_done,
+            logging_out: false,
+        }
+    }
+
+    #[test]
+    fn login_window_holder_contradicts_a_signed_in_session_on_console() {
+        let records = [
+            console_record(501, "artist", true, true),
+            console_record(0, "root", false, true),
+        ];
+        assert_eq!(
+            contradicting_console_session(ConsoleHolder::LoginWindow, Some(&records)),
+            Some(501)
+        );
+        assert_eq!(
+            contradicting_console_session(ConsoleHolder::User(501), Some(&records)),
+            None
+        );
+    }
+
+    #[test]
+    fn login_window_holder_needs_evidence_of_a_signed_in_session_on_console() {
+        let holder = ConsoleHolder::LoginWindow;
+        assert_eq!(contradicting_console_session(holder, None), None);
+        for record in [
+            console_record(0, "loginwindow", true, true),
+            console_record(501, "artist", false, true),
+            console_record(501, "artist", true, false),
+        ] {
+            assert_eq!(contradicting_console_session(holder, Some(&[record])), None);
+        }
+    }
+
+    #[test]
+    fn a_session_marked_logging_out_is_not_a_contradiction() {
+        // Left behind by a normal logout: still on the console in the record,
+        // while the window server lists only the login window.
+        let stale = ConsoleRecord {
+            logging_out: true,
+            ..console_record(501, "artist", true, true)
+        };
+        let login = console_record(0, "root", false, true);
+        assert_eq!(
+            contradicting_console_session(ConsoleHolder::LoginWindow, Some(&[stale, login])),
+            None
+        );
+    }
+
+    #[test]
+    fn fast_user_switching_with_a_live_session_still_contradicts() {
+        let live = console_record(501, "artist", true, true);
+        assert!(!live.logging_out);
+        assert_eq!(
+            contradicting_console_session(ConsoleHolder::LoginWindow, Some(&[live])),
+            Some(501)
+        );
+    }
+
+    #[test]
+    fn console_contradiction_refusal_uses_the_shared_reason() {
+        let refusal = contradiction_refusal(501);
+        assert!(refusal.starts_with("console_sessions_unreadable: "));
+    }
 
     #[test]
     fn the_login_window_is_not_a_user_to_serve() {

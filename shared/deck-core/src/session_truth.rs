@@ -559,7 +559,7 @@ mod tests {
         assert_eq!(desk_privacy_note(&hello(None)), None);
         assert!(
             desk_privacy_note(&hello(Some("screens_visible")))
-                .is_some_and(|note| note.contains("dummy plug"))
+                .is_some_and(|note| note.contains("not proved private"))
         );
         assert!(
             desk_privacy_note(&hello(Some("visible")))

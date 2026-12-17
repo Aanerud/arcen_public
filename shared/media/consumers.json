@@ -401,6 +401,7 @@
         "presentation",
         "refine",
         "refine::compositor",
+        "refine::hub",
         "region",
         "region_frame",
         "test_pattern",
