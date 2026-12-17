@@ -40,8 +40,11 @@ pub const UNLOCK_READINGS: u8 = 2;
 
 /// How long the host waits, after the hand-over, for a Deck of the account
 /// to attach before it locks the session. Longer than the whole
-/// [`login_window_handover`](crate::login_window_handover) schedule
-/// ([`handover_schedule_span`]), with room for one sign-in.
+/// [`login_window_handover`](crate::login_window_handover) schedule of
+/// attempts ([`handover_schedule_span`]), with room for one sign-in. A Deck
+/// that waits longer for a desktop still starting
+/// (`login_window_handover::DESKTOP_START_DEADLINE`) finds it locked, and
+/// signs in at its lock screen: a desktop is never left unlocked to wait.
 pub const HANDOVER_GUARD: Duration = Duration::from_secs(20);
 
 /// The span of the Decks' hand-over schedule: the first reconnect and every

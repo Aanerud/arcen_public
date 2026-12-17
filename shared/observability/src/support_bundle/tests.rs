@@ -476,7 +476,7 @@ fn a_pier_config_loses_its_tls_identity_and_keeps_its_posture() {
 }
 
 /// A fresh folder under the build's `target/tmp`, beside the test binary.
-fn scratch(name: &str) -> std::path::PathBuf {
+pub(super) fn scratch(name: &str) -> std::path::PathBuf {
     let exe = std::env::current_exe().expect("test binary");
     let target = exe
         .ancestors()

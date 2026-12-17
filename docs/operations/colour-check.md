@@ -24,6 +24,25 @@ report** writes it to `~/Documents/Arcen/Colour Checks/` as
 The report names the Deck build, the host (name, platform, Pier version) and
 the time, and repeats every item with its code, facts and fixes.
 
+## On the Windows Deck
+
+The Windows Deck opens the same panel from **Session › Colour Check…** or
+**Settings › Streaming › Colour check…**. The host, exactness and
+prerequisite sections are the shared checklist. Where the Mac shows its
+reference modes, EDR and Metal layer, the Windows Deck shows **What this PC
+is doing** from what Windows itself reports: the display (name, size, scale,
+bits per colour, advanced colour), **Output depth**, the surface's colour
+space and **Scale**. **Output depth** says *proven* only when the presenter,
+the display's bits per colour and the path to the glass are all known; a
+fact Windows does not report leaves it *unverified*, never *proven*.
+
+The Windows Deck does not measure code values (it cannot read a presented
+frame back yet), so it offers no **Measure** or **Save pattern** and the
+panel says so. **Save report** writes to
+`%USERPROFILE%\Documents\Arcen\Colour Checks\`. The only fix it applies is
+switching the preset (which reconnects); the others open a documentation
+page.
+
 ## Verdicts
 
 | Mark | Verdict | Meaning |

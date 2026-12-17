@@ -221,9 +221,10 @@ pub const MAX_AUDIO_CODECS: usize = 2;
 /// Bumped 3 -> 4 to make the region-scoped input-v1 replacement explicit:
 /// both peers must advertise `region_input = available` before any
 /// `region_pointer_*` or `region_pen_event` command is legal. Older input
-/// versions remain valid for their own capabilities; `wire::PROTOCOL_VERSION`
-/// does not change.
-pub const INPUT_PROTOCOL_VERSION: u32 = 4;
+/// `wire::PROTOCOL_VERSION` does not change. Input v5 distinguishes wheel
+/// travel from content pixels; old input revisions are parseable for diagnostics
+/// but cannot join a current session. Check exact parity before accepting input.
+pub const INPUT_PROTOCOL_VERSION: u32 = 5;
 /// Minimum input version for relative pointer commands.
 pub const RELATIVE_POINTER_INPUT_PROTOCOL_VERSION: u32 = 2;
 /// Minimum input version for typed pen commands.
@@ -232,6 +233,37 @@ pub const PEN_INPUT_PROTOCOL_VERSION: u32 = 3;
 pub const REGION_INPUT_PROTOCOL_VERSION: u32 = 4;
 /// Minimum input version for native gesture commands.
 pub const GESTURE_INPUT_PROTOCOL_VERSION: u32 = 4;
+/// Refusal when a peer could interpret an input delta or button differently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InputProtocolMismatch {
+    pub received: u32,
+}
+
+impl std::fmt::Display for InputProtocolMismatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "input protocol mismatch: this build requires v{INPUT_PROTOCOL_VERSION}, peer reported v{}; update both peers",
+            self.received
+        )
+    }
+}
+
+impl std::error::Error for InputProtocolMismatch {}
+
+/// Check the peer before accepting or sending any input, on either endpoint.
+///
+/// # Errors
+///
+/// Returns the reported version when the two builds cannot interpret input
+/// under the same contract.
+pub const fn require_current_input_protocol(received: u32) -> Result<(), InputProtocolMismatch> {
+    if received == INPUT_PROTOCOL_VERSION {
+        Ok(())
+    } else {
+        Err(InputProtocolMismatch { received })
+    }
+}
 /// Maximum UTF-8 bytes allowed in a cursor negotiation reason.
 pub const MAX_CURSOR_MODE_REASON_BYTES: usize = 160;
 /// Maximum UTF-8 bytes allowed in a tablet-mode negotiation reason.
@@ -2501,11 +2533,25 @@ pub struct InputCapabilitiesMsg {
     /// `region_pen_event`). Legal only with input protocol v4+.
     #[serde(default)]
     pub region_input: InputCapabilityAvailability,
-    /// Native gesture DTOs (`gesture_magnify`, `gesture_rotate`,
-    /// `gesture_smart_zoom`, `gesture_swipe`). Legal only with input protocol
-    /// v4+ and explicit host `gestures = available`.
+    /// Gesture DTO support (`gesture_magnify`, `gesture_rotate`,
+    /// `gesture_smart_zoom`, `gesture_swipe`), not proof of native injection.
+    /// Legal only with input protocol v4+ and explicit host availability;
+    /// inspect `gesture_routes` for the actual result of each gesture.
     #[serde(default)]
     pub gestures: InputCapabilityAvailability,
+    /// What each gesture actually does on the host. A keyboard/wheel shortcut
+    /// is `Emulated`, never `Native`; `Unknown` makes no promise.
+    #[serde(default)]
+    pub gesture_routes: GestureRoutesMsg,
+    /// What a `pixel` scroll does on the Pier. `Native` injects logical
+    /// content pixels, `Emulated` injects wheel travel under OS wheel policy;
+    /// `Refused`/`Unknown` cannot authorize a Pixel sample. This is separate
+    /// from `precise_scroll_v1` (whether continuous scroll DTOs are accepted).
+    #[serde(default, skip_serializing_if = "GestureRouteMsg::is_unknown")]
+    pub pixel_scroll: GestureRouteMsg,
+    /// Which of the five mouse buttons reach this endpoint's desktop.
+    #[serde(default)]
+    pub mouse_buttons: MouseButtonsMsg,
     /// Pen digitizer availability.
     #[serde(default)]
     pub pen: InputCapabilityAvailability,
@@ -2583,6 +2629,91 @@ pub struct InputCapabilitiesMsg {
         skip_serializing_if = "InputCapabilityAvailability::is_unknown"
     )]
     pub lock_states: InputCapabilityAvailability,
+}
+
+/// One negotiated gesture's result on the Pier.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GestureRouteMsg {
+    Native,
+    Emulated,
+    Refused,
+    #[default]
+    Unknown,
+}
+
+/// Independent gesture routes; unknown does not authorize an assumption
+/// about native gesture support.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GestureRoutesMsg {
+    #[serde(default)]
+    pub magnify: GestureRouteMsg,
+    #[serde(default)]
+    pub rotate: GestureRouteMsg,
+    #[serde(default)]
+    pub smart_zoom: GestureRouteMsg,
+    #[serde(default)]
+    pub swipe: GestureRouteMsg,
+}
+
+impl GestureRouteMsg {
+    #[must_use]
+    pub const fn is_unknown(&self) -> bool {
+        matches!(self, Self::Unknown)
+    }
+
+    /// Only native or explicitly emulated gestures should be offered.
+    #[must_use]
+    pub const fn accepted(self) -> bool {
+        matches!(self, Self::Native | Self::Emulated)
+    }
+}
+
+impl GestureRoutesMsg {
+    /// Hosts that turn a pinch into Control+wheel and decline every other
+    /// gesture. This does not claim native magnification.
+    #[must_use]
+    pub const fn shortcut_pinch_only() -> Self {
+        Self {
+            magnify: GestureRouteMsg::Emulated,
+            rotate: GestureRouteMsg::Refused,
+            smart_zoom: GestureRouteMsg::Refused,
+            swipe: GestureRouteMsg::Refused,
+        }
+    }
+}
+
+/// Button identities 1 left, 2 middle, 3 right, 4 back, 5 forward.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MouseButtonsMsg {
+    #[serde(default)]
+    pub left: InputCapabilityAvailability,
+    #[serde(default)]
+    pub middle: InputCapabilityAvailability,
+    #[serde(default)]
+    pub right: InputCapabilityAvailability,
+    #[serde(default)]
+    pub back: InputCapabilityAvailability,
+    #[serde(default)]
+    pub forward: InputCapabilityAvailability,
+}
+
+impl MouseButtonsMsg {
+    /// Explicit proof that the endpoint accepts a button.
+    #[must_use]
+    pub const fn accepts(self, button: u8) -> bool {
+        matches!(
+            match button {
+                1 => self.left,
+                2 => self.middle,
+                3 => self.right,
+                4 => self.back,
+                5 => self.forward,
+                _ => InputCapabilityAvailability::Unavailable,
+            },
+            InputCapabilityAvailability::Available
+        )
+    }
 }
 
 /// The PC keys a host injects beyond the main block and F1–F12
@@ -3019,6 +3150,8 @@ pub struct ClientHelloMsg {
     /// Client microphone producer support. Absent means no upstream audio.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub microphone_output: Option<MicrophoneCapabilitiesMsg>,
+    /// Historical broad hint, not proof of typed pen or individual axes.
+    /// Input-v5 decisions use `input_capabilities.pen` and its axis fields.
     pub supports_pen: bool,
     /// Explicit, negotiated opt-in to the quarantined experimental-raw-hid
     /// pen-tablet passthrough (devices whose HID report descriptor classifies
@@ -3503,6 +3636,8 @@ pub struct ServerHelloMsg {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub microphone_input: Option<MicrophoneCapabilitiesMsg>,
     #[serde(default = "default_true")]
+    /// Historical broad hint, not proof of typed pen or individual axes.
+    /// Input-v5 decisions use `input_capabilities.pen` and its axis fields.
     pub supports_pen: bool,
     /// Explicit, negotiated host support for the quarantined
     /// experimental-raw-hid pen-tablet passthrough. `true` only when the host was
@@ -3525,10 +3660,11 @@ pub struct ServerHelloMsg {
     /// is true.
     #[serde(default)]
     pub supports_display_update: bool,
-    /// Host injects point-unit, phased scrolling (`ScrollUnitMsg::Point`),
-    /// which is what makes a trackpad feel local: pixel-precise travel,
-    /// momentum and rubber-banding. Absent/false on hosts that only take
-    /// wheel notches; a client must send notches to them. Applies to both
+    /// Host accepts continuous high-resolution wheel travel and phased scroll
+    /// DTOs. `input_capabilities.pixel_scroll` separately states whether Pixel
+    /// is natively injected, wheel-emulated, or refused; this boolean alone
+    /// never authorizes or describes a Pixel route. Absent/false means the
+    /// client gathers wheel travel into whole notches. Applies to both
     /// legacy `mouse_scroll` and input-v4 `region_pointer_scroll`.
     #[serde(default)]
     pub precise_scroll_v1: bool,
@@ -5164,6 +5300,9 @@ impl Default for MouseMoveRelativeMsg {
     }
 }
 
+/// The five mouse button identities in input v5 (left through forward).
+pub const MAX_MOUSE_BUTTON: u8 = 5;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MouseButtonMsg {
     #[serde(rename = "type")]
@@ -5213,9 +5352,10 @@ pub enum ScrollUnitMsg {
     /// Wheel notches: what every host has always understood.
     #[default]
     Line,
-    /// Points of continuous travel, from a trackpad or precise wheel. Sent
-    /// only to a host that advertised `precise_scroll_v1`.
-    Point,
+    /// High-resolution wheel travel: 120 units per notch, NOT pixels.
+    Wheel,
+    /// Continuous content travel in logical pixels, NOT wheel units.
+    Pixel,
 }
 
 /// Where a continuous scroll is in its gesture.
@@ -6829,12 +6969,12 @@ mod tests {
         );
         let precise = serde_json::to_string(&MouseScrollMsg {
             dy: 3.25,
-            unit: ScrollUnitMsg::Point,
+            unit: ScrollUnitMsg::Pixel,
             phase: ScrollPhaseMsg::Began,
             ..MouseScrollMsg::default()
         })
         .expect("encode");
-        assert!(precise.contains(r#""unit":"point""#) && precise.contains(r#""phase":"began""#));
+        assert!(precise.contains(r#""unit":"pixel""#) && precise.contains(r#""phase":"began""#));
     }
 
     #[test]
@@ -8259,7 +8399,7 @@ mod tests {
                 ..MouseMoveRelativeMsg::default()
             }
         );
-        assert_eq!(INPUT_PROTOCOL_VERSION, 4);
+        assert_eq!(INPUT_PROTOCOL_VERSION, 5);
         // Bumped to 4 when the video header gained bit depth, colour range and
         // matrix coefficients in its flags byte; to 5 when the session moved
         // onto isolated QUIC lanes (ADR 0014).
@@ -8294,6 +8434,9 @@ mod tests {
         assert_eq!(old.pen_rotation, InputCapabilityAvailability::Unknown);
         assert_eq!(old.pen_eraser, InputCapabilityAvailability::Unknown);
         assert_eq!(old.pen_proximity, InputCapabilityAvailability::Unknown);
+        assert_eq!(old.gesture_routes.magnify, GestureRouteMsg::Unknown);
+        assert_eq!(old.pixel_scroll, GestureRouteMsg::Unknown);
+        assert!(!old.mouse_buttons.accepts(1));
 
         let hello = ClientHelloMsg {
             input_capabilities: InputCapabilitiesMsg {
@@ -8308,6 +8451,80 @@ mod tests {
             serde_json::from_value::<ClientHelloMsg>(serde_json::to_value(&hello).unwrap())
                 .unwrap(),
             hello
+        );
+    }
+
+    #[test]
+    fn input_v5_refuses_old_or_new_peers_and_names_the_required_revision() {
+        assert!(require_current_input_protocol(INPUT_PROTOCOL_VERSION).is_ok());
+        for received in [0, 3, 4, 6] {
+            let refusal = require_current_input_protocol(received).unwrap_err();
+            assert_eq!(refusal.received, received);
+            assert!(refusal.to_string().contains("requires v5"));
+        }
+        assert!(serde_json::from_str::<ScrollUnitMsg>(r#""point""#).is_err());
+        assert_eq!(
+            serde_json::to_string(&ScrollUnitMsg::Wheel).unwrap(),
+            r#""wheel""#
+        );
+        assert_eq!(
+            serde_json::to_string(&ScrollUnitMsg::Pixel).unwrap(),
+            r#""pixel""#
+        );
+    }
+
+    #[test]
+    fn gesture_route_and_all_five_buttons_are_independent_truth() {
+        let facts = InputCapabilitiesMsg {
+            gesture_routes: GestureRoutesMsg {
+                magnify: GestureRouteMsg::Emulated,
+                rotate: GestureRouteMsg::Refused,
+                smart_zoom: GestureRouteMsg::Refused,
+                swipe: GestureRouteMsg::Native,
+            },
+            mouse_buttons: MouseButtonsMsg {
+                left: InputCapabilityAvailability::Available,
+                middle: InputCapabilityAvailability::Available,
+                right: InputCapabilityAvailability::Available,
+                back: InputCapabilityAvailability::Available,
+                forward: InputCapabilityAvailability::Available,
+            },
+            ..InputCapabilitiesMsg::default()
+        };
+        assert_eq!(facts.gesture_routes.magnify, GestureRouteMsg::Emulated);
+        assert_eq!(facts.gesture_routes.rotate, GestureRouteMsg::Refused);
+        for button in 1..=5 {
+            assert!(facts.mouse_buttons.accepts(button));
+        }
+        assert!(!facts.mouse_buttons.accepts(6));
+        assert_eq!(
+            serde_json::from_value::<InputCapabilitiesMsg>(serde_json::to_value(facts).unwrap())
+                .unwrap(),
+            facts
+        );
+    }
+
+    #[test]
+    fn pixel_route_is_independent_of_precise_wheel_capability() {
+        let mut hello: ServerHelloMsg =
+            serde_json::from_value(serde_json::json!({"type": SERVER_HELLO})).unwrap();
+        hello.precise_scroll_v1 = true;
+        assert_eq!(
+            hello.input_capabilities.pixel_scroll,
+            GestureRouteMsg::Unknown
+        );
+        assert!(!serde_json::to_string(&hello.input_capabilities)
+            .unwrap()
+            .contains("pixel_scroll"));
+        hello.input_capabilities.pixel_scroll = GestureRouteMsg::Emulated;
+        let encoded = serde_json::to_value(&hello).unwrap();
+        assert_eq!(encoded["input_capabilities"]["pixel_scroll"], "emulated");
+        assert_eq!(
+            serde_json::from_value::<ServerHelloMsg>(encoded)
+                .unwrap()
+                .input_capabilities
+                .pixel_scroll,
+            GestureRouteMsg::Emulated
         );
     }
 
@@ -9715,7 +9932,7 @@ mod tests {
             legacy_v2_hello.input_protocol_version,
             INPUT_PROTOCOL_VERSION
         );
-        assert_eq!(INPUT_PROTOCOL_VERSION, 4);
+        assert_eq!(INPUT_PROTOCOL_VERSION, 5);
     }
 
     /// Adding pen fields must not disturb the already-locked mouse/keyboard

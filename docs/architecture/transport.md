@@ -56,7 +56,10 @@ before protocol v5 used, and the one a current Pier refuses.
 - QUIC is the only product transport. There is no selector or silent fallback.
   A host reports the already accepted socket in
   `ServerHello.negotiated_transport`; the client then confirms that same
-  transport in `ClientHello.transport_capabilities`.
+  transport in `ClientHello.transport_capabilities`. All three Piers check
+  that offer against the socket with `arcen_protocol::select_active_transport`.
+  An empty, unknown-only or mismatched offer ends setup, not the desktop.
+  This check never switches an established connection to another transport.
 - Deck records a five-second QUIC feedback sample containing RTT, congestion
   window/events, loss counters, sent counters, MTU, and black-hole detections.
 - The compatibility profile pins QUIC packets to the RFC 9000 1200-byte
@@ -324,7 +327,22 @@ Each product is a thin adapter over one shared layer:
 | audio_output (uni, Pier opens) | audio-v1 Opus/PCM frames | audio writer task, `try_send` (full queue drops the frame); exhausted lane disables audio visibly (`audio_stream_result` reason `lane_unavailable`) | audio reader → its own queue → dedicated audio-worker thread (owns CoreAudio) |
 | input_cursor (bidi, Deck opens) | key, pointer, scroll, pen, gestures, text, held-state reset; `cursor_shape`; host → Deck `CursorUpdate` images (`0x50`, ADR 0014 amendment 11) and `CursorPosition` host pointer positions (`0x51`, amendment 21) | input worker injects in its own task; writes the newest cursor shape or image back (an image inline only when the Deck does not hold it); releases held input on supersession, failure and end | input bypasses the session loop (`SessionCommandSender`), `try_send` with an ordered outbox (edges kept; a trailing position replaced by a newer one of the same kind, trailing relative deltas summed, relative and absolute never merged); cursor messages to the UI |
 | microphone (uni, Deck opens) | microphone-v1 frames | microphone worker with the shared ingress state; consent generation untouched by lane recovery | frames queued with `try_send` when capture runs |
-| bulk_aux (bidi, Deck opens) | `clipboard_data`, clipboard chunks, HID, USB URBs | bulk reader forwards to the dispatcher (clipboard/USB state); clipboard writer and a separate USB writer task use the bulk lane; a disabled or stuck bulk lane stops Hard USB (`tablet_mode_result`) and ends nothing | bulk worker both ways; clipboard sends only when the bulk channel has room; a disabled bulk lane turns clipboard and Hard USB off, refuses further sends quietly and ends nothing |
+| bulk_aux (bidi, Deck opens) | `clipboard_data`, clipboard chunks, HID, USB URBs | bulk reader forwards to the dispatcher (clipboard/USB state); clipboard writer and a separate USB writer task use the bulk lane; a disabled or stuck bulk lane stops Hard USB (`tablet_mode_result`) and ends nothing | bulk worker both ways; reserve a slot before advancing the newest clipboard copy; isolate optional device failures and report a disabled bulk lane; a mandatory tablet cannot continue without its lane |
+
+- Input admission starts at the Deck's sender, before the lane opens.
+  Its nonblocking handoff and ordered outbox share the same limits: 512
+  records and 512 KiB of framed text, at most 64 KiB per record. The age
+  limit is two seconds from admission, not from the last replacement of a
+  coalesced position. These limits do not replace the transport writer's
+  own bounds. If delivery of a held edge is uncertain, end the attachment
+  and release held input rather than replaying it on the next connection.
+- Optional USB work is ordered per device. The Deck does not wait for
+  an optional responder or bulk queue space on the control loop. The
+  64-message channel has a bounded overflow queue with additional room
+  reserved for terminal replies. If those replies cannot be delivered,
+  stop the optional bulk lane visibly rather than claiming success.
+  A tablet required at hello keeps its synchronous pen path. See
+  [ED-0008](../earned-differences/ED-0008-runtime-bounds.md).
 
 - Framing: media lanes carry the `u32` length-prefixed binary frame; session
   lanes carry `SessionRecord`s (`u32` BE length, a kind byte — text, binary,

@@ -937,8 +937,10 @@ themselves); a Latin-1 character the keycode table lacks goes by keysym,
 which Mutter delivers only when the session's keyboard layout has it (it
 accepts and drops one it lacks); normalised positions to the primary
 stream's pixels with the generation stamped; line scroll to discrete steps
-and precise (point) scroll to continuous units (10 per detent, the Deck's
-positive `dy` is up, Mutter's is down); relative motion as
+and wheel or pixel scroll to continuous units (10 per detent; a pixel takes
+the one-wheel-unit-per-pixel fallback, the Deck's positive `dy` is up,
+Mutter's is down), ending a begun continuous sequence with `finish`;
+relative motion as
 `pointer_relative`. Typed pen is planned onto the primary stream as a `pen`
 command only when the session's `hello` reports a bound emulated stylus and
 the session serves one display; otherwise it is refused, and the hello

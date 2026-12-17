@@ -903,6 +903,12 @@ impl LauncherResponse {
         response
     }
 
+    /// logind ended the joined session (proved by the launcher): the Deck's
+    /// attachment ends as signed out.
+    fn session_ended() -> Self {
+        Self::error(CONSOLE_SESSION_ENDED)
+    }
+
     fn authenticated(identity: &UserIdentity) -> Self {
         Self {
             status: "authenticated".into(),
@@ -1589,7 +1595,8 @@ impl AuthenticatedLauncher {
         let (commands, receiver) = tokio::sync::mpsc::unbounded_channel();
         let desk = ConsoleDesk::new(
             desk_plan,
-            console_desk_status(desk_plan, response.desk_privacy.as_deref()),
+            console_desk_status(desk_plan, response.desk_privacy.as_deref())
+                .map_err(LauncherError::Console)?,
         );
         let writer = tokio::spawn(write_console_commands(
             self.stdin.take().ok_or(LauncherError::Protocol)?,
@@ -1996,6 +2003,7 @@ pub(crate) struct ConsoleDesk {
     status: Arc<tokio::sync::watch::Sender<ConsoleDeskNow>>,
 }
 
+// region: sign-out proof
 /// A joined console's desk as the stream tells its Deck.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct ConsoleDeskNow {
@@ -2004,10 +2012,131 @@ pub(crate) struct ConsoleDeskNow {
     /// A required desk that is no longer private: the attachment ends with
     /// this cause.
     pub(crate) lost: Option<arcen_session::console_session::desk_privacy::DeskPrivacyRefusal>,
+    /// logind proved the joined session ended (its user signed out, or the
+    /// host is shutting down): the launcher said so before it handed the
+    /// console back. Never set by an unanswered or changed observation.
+    pub(crate) session_ended: bool,
 }
 
 /// Every change of a joined console's desk ([`ConsoleDeskNow`]).
 pub(crate) type ConsoleDeskUpdates = tokio::sync::watch::Receiver<ConsoleDeskNow>;
+
+/// Looks at a joined session (`look`) until logind proves it ended, the
+/// session is shown to be another one, or `budget` is spent: a look that
+/// shows the session still there (logind may lag a compositor that went
+/// away with it) or does not answer is looked at again, never taken for a
+/// sign-out. No look may outlast the budget, so neither may this.
+async fn settle_session_end<F, Fut>(
+    mut look: F,
+    budget: std::time::Duration,
+    poll: std::time::Duration,
+) -> bool
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<
+        Output = arcen_session::console_session::wayland_attach::JoinedSessionState,
+    >,
+{
+    use arcen_session::console_session::wayland_attach::{sign_out_look, SignOutLook};
+    let deadline = tokio::time::Instant::now() + budget;
+    loop {
+        match tokio::time::timeout_at(deadline, look()).await {
+            Ok(state) => match sign_out_look(state) {
+                SignOutLook::Proved => return true,
+                SignOutLook::NotSignOut => return false,
+                SignOutLook::KeepLooking => {}
+            },
+            Err(_) => return false,
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        tokio::time::sleep(poll.min(deadline - now)).await;
+    }
+}
+
+#[cfg(test)]
+mod sign_out_proof_tests {
+    use super::*;
+    use arcen_session::console_session::wayland_attach::JoinedSessionState as State;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    const BUDGET: Duration = Duration::from_secs(3);
+    const POLL: Duration = Duration::from_millis(250);
+
+    /// A fake logind: each look answers the next state, then the last again.
+    fn script(states: &'static [State]) -> impl FnMut() -> std::future::Ready<State> {
+        let looks = AtomicUsize::new(0);
+        move || {
+            let at = looks.fetch_add(1, Ordering::SeqCst).min(states.len() - 1);
+            std::future::ready(states[at])
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn logind_lagging_the_compositor_is_looked_at_again_until_it_proves_the_end() {
+        let started = tokio::time::Instant::now();
+        assert!(
+            settle_session_end(
+                script(&[State::Same, State::Unanswered, State::Same, State::Ended]),
+                BUDGET,
+                POLL
+            )
+            .await
+        );
+        assert_eq!(started.elapsed(), POLL * 3);
+        // Proved at once: no wait.
+        let started = tokio::time::Instant::now();
+        assert!(settle_session_end(script(&[State::Ended]), BUDGET, POLL).await);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_changed_identity_or_a_failed_observation_is_never_a_sign_out() {
+        // Another session now holds the id: final, and at once.
+        let started = tokio::time::Instant::now();
+        assert!(!settle_session_end(script(&[State::Replaced, State::Ended]), BUDGET, POLL).await);
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        // logind never proves it, or never answers: the budget, no more.
+        for states in [&[State::Same][..], &[State::Unanswered][..]] {
+            let started = tokio::time::Instant::now();
+            assert!(!settle_session_end(script(states), BUDGET, POLL).await);
+            assert_eq!(started.elapsed(), BUDGET);
+        }
+        // A look that hangs is cut at the budget too.
+        let started = tokio::time::Instant::now();
+        assert!(!settle_session_end(std::future::pending::<State>, BUDGET, POLL).await);
+        assert_eq!(started.elapsed(), BUDGET);
+    }
+}
+// endregion: sign-out proof
+
+/// Whether logind proves the joined session `session_id` (owner `uid`,
+/// leader `leader`) ended, looked at until it does or the settle budget is
+/// spent; when it does, the Pier is told at once, before the console is
+/// handed back, so its record says `signed_out`. A changed identity or an
+/// unanswered logind says nothing.
+#[cfg(target_os = "linux")]
+async fn confirm_sign_out(session_id: &str, uid: u32, leader: u32) -> bool {
+    use arcen_session::console_session::wayland_attach::{
+        joined_session_state, SIGN_OUT_POLL, SIGN_OUT_SETTLE,
+    };
+    let proved = settle_session_end(
+        || async move {
+            let state = super::console::session_state(session_id).await;
+            joined_session_state(state.lookup(), session_id, uid, leader)
+        },
+        SIGN_OUT_SETTLE,
+        SIGN_OUT_POLL,
+    )
+    .await;
+    if proved {
+        let _ = write_response(&LauncherResponse::session_ended());
+    }
+    proved
+}
 
 impl ConsoleDesk {
     fn new(
@@ -2019,6 +2148,7 @@ impl ConsoleDesk {
             status: Arc::new(tokio::sync::watch::Sender::new(ConsoleDeskNow {
                 status: Some(status),
                 lost: None,
+                session_ended: false,
             })),
         }
     }
@@ -2043,23 +2173,24 @@ impl ConsoleDesk {
         &self,
         reported: Option<&str>,
     ) -> arcen_session::console_session::desk_privacy::DeskPrivacyStatus {
-        let status = console_desk_status(self.plan(), reported);
+        let Ok(status) = console_desk_status(self.plan(), reported) else {
+            self.lost(None);
+            return arcen_session::console_session::desk_privacy::DeskPrivacyStatus::NotPrivate;
+        };
         self.status.send_modify(|now| now.status = Some(status));
         status
     }
 
     /// A returning Deck is attached with what its desk kept (`reported`):
     /// nothing earlier was lost for it.
-    fn attached(
-        &self,
-        reported: Option<&str>,
-    ) -> arcen_session::console_session::desk_privacy::DeskPrivacyStatus {
-        let status = console_desk_status(self.plan(), reported);
+    fn attached(&self, reported: Option<&str>) -> ConsoleAttachOutcome {
+        let status = console_desk_status(self.plan(), reported)?;
         self.status.send_replace(ConsoleDeskNow {
             status: Some(status),
             lost: None,
+            session_ended: false,
         });
-        status
+        Ok(status)
     }
 
     /// A required desk is no longer private (`cause`, its token; an
@@ -2071,21 +2202,49 @@ impl ConsoleDesk {
             .unwrap_or(DeskPrivacyRefusal::DisplaysNotDark);
         self.status.send_modify(|now| now.lost = Some(cause));
     }
+
+    /// The launcher proved logind ended the joined session.
+    fn ended(&self) {
+        self.status.send_modify(|now| now.session_ended = true);
+    }
 }
 
-/// The desk's status a joined console's Deck is told: the plan's own, or,
-/// for a best-effort desk, what the launcher reported it kept private
-/// (fully private when it reported no shortfall).
+/// The desk's status a joined console's Deck is told. A plan that protects
+/// nothing says its own status. A plan that protects (best effort, required)
+/// says what the launcher reported it kept, and only a report that is one
+/// this plan can make: a missing or malformed one proves nothing, so it is
+/// refused when required and reported as `not_private` otherwise.
 fn console_desk_status(
     plan: arcen_session::console_session::desk_privacy::DeskPrivacyPlan,
     reported: Option<&str>,
-) -> arcen_session::console_session::desk_privacy::DeskPrivacyStatus {
+) -> ConsoleAttachOutcome {
     use arcen_session::console_session::desk_privacy::{DeskPrivacyPlan, DeskPrivacyStatus};
-    match plan {
-        DeskPrivacyPlan::BestEffort => reported
-            .and_then(DeskPrivacyStatus::from_token)
-            .unwrap_or(DeskPrivacyStatus::Blanked),
-        plan => plan.status(),
+    let parsed = reported.and_then(DeskPrivacyStatus::from_token);
+    let accepted = match plan {
+        DeskPrivacyPlan::BestEffort => parsed.filter(|status| {
+            matches!(
+                status,
+                DeskPrivacyStatus::Blanked
+                    | DeskPrivacyStatus::ScreensVisible
+                    | DeskPrivacyStatus::InputLive
+                    | DeskPrivacyStatus::NotPrivate
+            )
+        }),
+        DeskPrivacyPlan::Required => parsed.filter(|status| *status == DeskPrivacyStatus::Required),
+        plan => return Ok(plan.status()),
+    };
+    if let Some(status) = accepted {
+        return Ok(status);
+    }
+    tracing::error!(
+        target: target::SESSION,
+        required = plan.fails_closed(),
+        "the launcher's desk privacy report is missing or inconsistent with the plan"
+    );
+    if plan.fails_closed() {
+        Err(arcen_session::console_session::ConsoleRefusal::PrivacyUnavailable.into())
+    } else {
+        Ok(DeskPrivacyStatus::NotPrivate)
     }
 }
 
@@ -2164,6 +2323,9 @@ const CONSOLE_DESK_PRIVACY: &str = "desk_privacy";
 /// A console launcher's own line that a required desk is no longer private
 /// (its cause): the Deck's attachment ends.
 const CONSOLE_DESK_PRIVACY_LOST: &str = "desk_privacy_lost";
+
+/// A console launcher's own line that logind ended the joined session.
+const CONSOLE_SESSION_ENDED: &str = "session_ended";
 
 /// Desk privacy for a returning Deck, as its `attach` command carries it:
 /// `desk_live` when it is off for this attachment, `desk_required` when the
@@ -2273,7 +2435,7 @@ fn console_attach_outcome(line: Option<&str>, desk: &ConsoleDesk) -> ConsoleAtta
     let response = line.and_then(|line| serde_json::from_str::<LauncherResponse>(line).ok());
     match response {
         Some(response) if response.status == CONSOLE_ATTACHED => {
-            Ok(desk.attached(response.desk_privacy.as_deref()))
+            desk.attached(response.desk_privacy.as_deref())
         }
         Some(response) => Err(ConsoleNotice::from_status(
             &response.status,
@@ -2363,6 +2525,13 @@ async fn read_console_lines(
                     "desk privacy: the joined console's required desk is no longer private; the attachment ends"
                 );
             }
+            ConsoleLine::SessionEnded => {
+                desk.ended();
+                tracing::info!(
+                    target: target::SESSION,
+                    "the launcher proved logind ended the joined session; the attachment ends"
+                );
+            }
             ConsoleLine::Answer => {
                 if answers.send(line).is_err() {
                     return;
@@ -2379,6 +2548,8 @@ enum ConsoleLine {
     DeskPrivacy(Option<String>),
     /// A required desk is no longer private (the cause's token).
     DeskPrivacyLost(Option<String>),
+    /// logind ended the joined session.
+    SessionEnded,
     /// The answer to the last command.
     Answer,
 }
@@ -2391,6 +2562,7 @@ fn console_line(line: &str) -> ConsoleLine {
         Ok(response) if response.status == CONSOLE_DESK_PRIVACY_LOST => {
             ConsoleLine::DeskPrivacyLost(response.desk_privacy)
         }
+        Ok(response) if response.status == CONSOLE_SESSION_ENDED => ConsoleLine::SessionEnded,
         _ => ConsoleLine::Answer,
     }
 }
@@ -3815,10 +3987,31 @@ async fn run_console(
                 if let Err(refusal) = privacy.disable_input() {
                     return Err(refuse(refusal.into()));
                 }
-                if let Some(display) =
-                    console::find_session_display(&session, identity.uid, &identity.home)
-                {
-                    let _ = privacy.blank(&display, &session);
+                // A session the desk sees only as its lock screen stays
+                // locked until the desk is private (the unlock below comes
+                // last).
+                let locked = console::session_fact(&session)
+                    .await
+                    .is_some_and(|fact| fact.locked);
+                // An absent display or a blank that failed proves nothing:
+                // a required desk refuses before the session is brought
+                // forward, a best-effort one records the gap.
+                match console::find_session_display(&session, identity.uid, &identity.home) {
+                    Some(display) => {
+                        if let Err(refusal) = privacy.blank(&display, &session) {
+                            privacy.release_input();
+                            return Err(refuse(refusal.into()));
+                        }
+                    }
+                    None => tracing::warn!(
+                        target: target::SESSION,
+                        session_id = %session,
+                        "the session's display is not found, so the desk's monitors cannot be blanked before it is brought forward"
+                    ),
+                }
+                if let Err(refusal) = privacy.admit_before_exposure(privacy.pre_exposure(locked)) {
+                    privacy.release_input();
+                    return Err(refuse(refusal.into()));
                 }
                 privacy.mark_brought_forward();
                 if !console::activate_session(&session).await {
@@ -3832,6 +4025,14 @@ async fn run_console(
             // The desk's input goes first: nobody at the desk may use the
             // session the login screen is about to start.
             if let Err(refusal) = privacy.disable_input() {
+                return Err(refuse(refusal.into()));
+            }
+            // The session the sign-in starts does not exist yet, so no desk
+            // isolation can be read back before it may show on the desk's
+            // monitors: a required desk refuses before any credential is
+            // submitted, a best-effort one records the gap.
+            if let Err(refusal) = privacy.admit_before_exposure(privacy.pre_exposure(false)) {
+                privacy.release_input();
                 return Err(refuse(refusal.into()));
             }
             // Before the login screen reads the account's settings.
@@ -3866,8 +4067,13 @@ async fn run_console(
         }
         ConsoleDecision::StartLoginSession { vt } => {
             // As for a login screen: nobody at the desk may use the session
-            // about to start on its monitors.
+            // about to start on its monitors, and nothing proves them
+            // isolated before it does.
             if let Err(refusal) = privacy.disable_input() {
+                return Err(refuse(refusal.into()));
+            }
+            if let Err(refusal) = privacy.admit_before_exposure(privacy.pre_exposure(false)) {
+                privacy.release_input();
                 return Err(refuse(refusal.into()));
             }
             let prepared = super::account_desktop::prepare(
@@ -4137,7 +4343,12 @@ async fn run_console(
     if started_login_session {
         super::console_layout::forget_created_layout();
     }
-    // Only now, with the desk private, may a locked session open.
+    // Only now, with the desk private, may a locked session open: the gate
+    // once more with what is proved now.
+    if let Err(refusal) = privacy.admit_before_exposure(privacy.pre_exposure(false)) {
+        secure_before_leaving(&mut privacy, Some(&session_display), &session_id).await;
+        return Err(refuse(refusal.into()));
+    }
     if let Err(error) = unlock_logind_session_id(&session_id).await {
         tracing::warn!(target: target::SESSION, %error, "the joined console session could not be unlocked; the Deck sees its lock screen");
     }
@@ -4260,6 +4471,12 @@ async fn run_console(
     // A look logind does not answer is not a logout; enough of them in a
     // row hand the console back (locked), never end the session.
     let mut watch = model::session_watch::SessionWatch::new(identity.uid);
+    // The session as joined: only logind ending exactly this session is a
+    // sign-out (an unreadable leader never proves one).
+    let joined_leader = console::session_fact(&session_id)
+        .await
+        .map_or(0, |fact| fact.leader);
+    let mut look_for_sign_out = false;
     loop {
         tokio::select! {
             line = commands.next_line() => {
@@ -4420,6 +4637,10 @@ async fn run_console(
                 if status.is_ok_and(|status| status.success()) {
                     privacy.expect_agent_end();
                 }
+                // The agent ends with its session's X server, before logind
+                // says so: logind is asked once the console is secure, never
+                // before (the lock does not wait for a classification).
+                look_for_sign_out = true;
                 break;
             }
             _ = tick.tick() => {
@@ -4447,6 +4668,9 @@ async fn run_console(
                                 session_id = %session_id,
                                 "the console session ended (the user logged out)"
                             );
+                            // Told to the Pier only when logind proves it,
+                            // once the console is secure.
+                            look_for_sign_out = true;
                             break;
                         }
                         step @ model::session_watch::WatchStep::HandBack => {
@@ -4482,8 +4706,16 @@ async fn run_console(
     if privacy.needs_hand_back() && !console::hand_back(&mut privacy, &session_id).await {
         keep_private_until_secured(&mut privacy, Some(&session_display), &session_id, &mut stop)
             .await;
+        if look_for_sign_out {
+            confirm_sign_out(&session_id, identity.uid, joined_leader).await;
+        }
         agent.shutdown().await;
         return Ok(());
+    }
+    // The console is secure: only now is logind asked whether the session
+    // ended, and the Pier told when it proves it.
+    if look_for_sign_out {
+        confirm_sign_out(&session_id, identity.uid, joined_leader).await;
     }
     agent.shutdown().await;
     Ok(())
@@ -4522,7 +4754,7 @@ async fn run_wayland_join(
     refuse: &dyn Fn(arcen_session::console_session::ConsoleNotice) -> LauncherError,
 ) -> Result<(), LauncherError> {
     use super::console;
-    use arcen_session::console_session::wayland_attach::{self, LockStep};
+    use arcen_session::console_session::wayland_attach::{self, JoinedEnd, LockStep};
     use arcen_session::console_session::wayland_join::WaylandJoin;
     use arcen_session::console_session::{self as model, ConsoleRefusal};
 
@@ -4542,11 +4774,36 @@ async fn run_wayland_join(
         ) => (step, *compositor),
         _ => return Err(refuse(ConsoleRefusal::SessionUnreachable.into())),
     };
+    // The session's displays as its own compositor reports them, read
+    // (read-only) before anything of the session is touched: the evidence
+    // the same reading after the Deck is judged against (GAP-060). Arcen
+    // changes none of a joined session's displays; a reading that cannot
+    // be made is said so and proves nothing later.
+    let displays_before =
+        super::console_wayland::read_displays(target, identity.gid, compositor_pid).await;
+    match &displays_before {
+        Ok(truth) => tracing::info!(
+            target: target::SESSION,
+            session_id = %session_id,
+            outputs = truth.outputs.len(),
+            "the joined Wayland session's displays were read before the Deck (read-only)"
+        ),
+        Err(failure) => tracing::warn!(
+            target: target::SESSION,
+            session_id = %session_id,
+            reason = failure.token(),
+            "the joined Wayland session's displays could not be read before the Deck; their state afterwards cannot be proved the same"
+        ),
+    }
     // Desk privacy is decided before anything of the session is brought
     // forward or unlocked: a session that shows on a monitor at the desk is
     // never put on it for a join that would be refused (required privacy);
     // a best-effort desk is served with its screens reported visible.
     let mut screens_shown = None;
+    // What the compositor's own read proves before anything is brought
+    // forward: no monitor at the desk shows the session (a headless or
+    // virtual-only session). An unreadable or lit desk proves nothing.
+    let mut exposure = arcen_session::console_session::desk_privacy::PreExposureEvidence::Unproved;
     if !open.desk_live {
         use arcen_session::console_session::desk_privacy::DeskPrivacyRefusal;
         let shown = super::console_wayland::desk_shows_session(target, identity.gid).await;
@@ -4560,6 +4817,10 @@ async fn run_wayland_join(
                 "the joined Wayland session shows on a monitor at the desk (or its monitors could not be read), and desk privacy is required: a Wayland desk cannot be blanked without changing the user's compositor, so nothing of the session is shown"
             );
             return Err(refuse(refusal.into()));
+        }
+        if shown == Some(false) {
+            exposure =
+                arcen_session::console_session::desk_privacy::PreExposureEvidence::IsolatedBeforeTransition;
         }
         screens_shown = match shown {
             Some(false) => None,
@@ -4586,6 +4847,13 @@ async fn run_wayland_join(
     // Nobody at the desk may use the session while it is shown remotely.
     if let Err(refusal) = privacy.disable_input() {
         console::forget_wayland_join();
+        return Err(refuse(refusal.into()));
+    }
+    // The shared gate before the session is brought forward or unlocked,
+    // with the read above and the grab just made.
+    if let Err(refusal) = privacy.admit_before_exposure(exposure) {
+        console::forget_wayland_join();
+        privacy.release_input();
         return Err(refuse(refusal.into()));
     }
     if target.activate {
@@ -4711,6 +4979,8 @@ async fn run_wayland_join(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut ticks: u32 = 0;
     let mut watch = model::session_watch::SessionWatch::new(identity.uid);
+    let mut end = JoinedEnd::DeckLeft;
+    let mut look_for_sign_out = false;
     loop {
         tokio::select! {
             line = commands.next_line() => {
@@ -4729,6 +4999,7 @@ async fn run_wayland_join(
                         let _ = write_response(&LauncherResponse::console_refusal(
                             &ConsoleRefusal::SessionChanged.into(),
                         ));
+                        end = JoinedEnd::ResumeRefused;
                         break;
                     }
                     Some(_) => {}
@@ -4736,6 +5007,7 @@ async fn run_wayland_join(
             }
             () = stop.recv() => {
                 privacy.expect_agent_end();
+                end = JoinedEnd::ServiceStop;
                 break;
             }
             status = agent.wait_for_exit() => {
@@ -4743,26 +5015,38 @@ async fn run_wayland_join(
                 if status.is_ok_and(|status| status.success()) {
                     privacy.expect_agent_end();
                 }
+                // The sharing closes when the session ends too, and before
+                // logind says so: logind is asked once the session is secure,
+                // never before (the lock does not wait for a classification).
+                end = JoinedEnd::SharingClosed;
+                look_for_sign_out = true;
                 break;
             }
             _ = tick.tick() => {
                 ticks = ticks.wrapping_add(1);
                 privacy.enforce();
                 if desk_privacy_lost(&privacy) {
+                    end = JoinedEnd::DeskPrivacyLost;
                     break;
                 }
                 report_desk_privacy(&privacy, &mut reported);
                 if ticks & 1 == 0 {
-                    match console::watch_joined(&mut watch, &session_id).await {
+                    let step = console::watch_joined(&mut watch, &session_id).await;
+                    match step {
                         model::session_watch::WatchStep::Hold => {}
                         model::session_watch::WatchStep::Ended => {
                             tracing::info!(target: target::SESSION, session_id = %session_id, "the console session ended (the user logged out)");
-                            break;
                         }
-                        step @ model::session_watch::WatchStep::HandBack => {
+                        model::session_watch::WatchStep::HandBack => {
                             tracing::warn!(target: target::SESSION, session_id = %session_id, reason_class = step.token(), unanswered = watch.unanswered(), "logind has not answered about the joined Wayland session; it is handed back locked (the session is not ended)");
-                            break;
                         }
+                    }
+                    if let Some(ended) = JoinedEnd::of_watch(step) {
+                        // Only a proof is a sign-out: a changed identity or
+                        // a logind that went quiet is an ending, not that.
+                        end = ended;
+                        look_for_sign_out = ended == JoinedEnd::SessionEnded;
+                        break;
                     }
                 }
             }
@@ -4780,7 +5064,37 @@ async fn run_wayland_join(
             console::forget_wayland_join();
         }
     }
+    // The session is secure: only now is logind asked whether it ended (the
+    // lock never waits on a classification), and the Pier told when it
+    // proves it. A watch that said ended but is not proved is unproven, not
+    // a sign-out.
+    if look_for_sign_out {
+        if confirm_sign_out(&session_id, identity.uid, target.leader).await {
+            end = JoinedEnd::SessionEnded;
+        } else if end == JoinedEnd::SessionEnded {
+            end = JoinedEnd::SessionUnproven;
+        }
+    }
+    // One end cause for the attachment: none of them ends the user's
+    // session, and only logind losing it is the operating system's doing.
+    tracing::info!(
+        target: target::SESSION,
+        session_id = %session_id,
+        end = end.token(),
+        operating_system_ended_session = end.operating_system_ended_it(),
+        "the joined Wayland attachment ended; the session is handed back locked, never ended by Arcen"
+    );
     agent.shutdown_gracefully().await;
+    // The displays again, now that the sharing is closed and the session
+    // handed back: judged against the reading before the Deck.
+    super::console_wayland::report_displays_after(
+        target,
+        identity.gid,
+        compositor_pid,
+        end,
+        &displays_before,
+    )
+    .await;
     Ok(())
 }
 
@@ -8129,7 +8443,7 @@ mod tests {
         let desk = ConsoleDesk::new(DeskPrivacyPlan::BestEffort, DeskPrivacyStatus::Blanked);
         assert_eq!(
             console_attach_outcome(Some(r#"{"status":"attached"}"#), &desk),
-            Ok(DeskPrivacyStatus::Blanked)
+            Ok(DeskPrivacyStatus::NotPrivate)
         );
         assert_eq!(console_attach_outcome(Some(&line), &desk), Err(notice));
         for silent in [None, Some("garbage"), Some(r#"{"status":"agent_error"}"#)] {
@@ -8155,21 +8469,52 @@ mod tests {
     fn a_joined_console_s_desk_status_follows_the_plan_and_what_the_launcher_kept() {
         use arcen_session::console_session::desk_privacy::{DeskPrivacyPlan, DeskPrivacyStatus};
         assert_eq!(
-            console_desk_status(DeskPrivacyPlan::BestEffort, None),
-            DeskPrivacyStatus::Blanked
+            console_desk_status(DeskPrivacyPlan::BestEffort, Some("blanked")),
+            Ok(DeskPrivacyStatus::Blanked)
         );
         assert_eq!(
             console_desk_status(DeskPrivacyPlan::BestEffort, Some("screens_visible")),
-            DeskPrivacyStatus::ScreensVisible
+            Ok(DeskPrivacyStatus::ScreensVisible)
         );
-        // A plan that protects nothing, or requires everything, says its own
-        // status whatever the launcher reported.
+        assert_eq!(
+            console_desk_status(DeskPrivacyPlan::Required, Some("required")),
+            Ok(DeskPrivacyStatus::Required)
+        );
+        // A protected desk whose report is missing, unknown, or not one its
+        // plan can make is never told as blanked or required.
+        for report in [
+            None,
+            Some(""),
+            Some("garbage"),
+            Some("visible"),
+            Some("off"),
+        ] {
+            assert_eq!(
+                console_desk_status(DeskPrivacyPlan::BestEffort, report),
+                Ok(DeskPrivacyStatus::NotPrivate),
+                "{report:?}"
+            );
+        }
+        for report in [
+            None,
+            Some("garbage"),
+            Some("blanked"),
+            Some("screens_visible"),
+        ] {
+            assert_eq!(
+                console_desk_status(DeskPrivacyPlan::Required, report),
+                Err(arcen_session::console_session::ConsoleRefusal::PrivacyUnavailable.into()),
+                "{report:?}"
+            );
+        }
+        // A plan that protects nothing says its own status whatever the
+        // launcher reported.
         for (plan, status) in [
             (DeskPrivacyPlan::DeckVisible, DeskPrivacyStatus::Visible),
             (DeskPrivacyPlan::OperatorOff, DeskPrivacyStatus::Off),
-            (DeskPrivacyPlan::Required, DeskPrivacyStatus::Required),
         ] {
-            assert_eq!(console_desk_status(plan, Some("visible")), status);
+            assert_eq!(console_desk_status(plan, Some("blanked")), Ok(status));
+            assert_eq!(console_desk_status(plan, None), Ok(status));
         }
         // The launcher's report and the open request cross the boundary.
         let mut ready = LauncherResponse::error("ready");
@@ -8269,6 +8614,9 @@ mod tests {
             .plan(DeskExposure::PhysicalDesk, DeckDeskPrivacy::Private);
         let desk = ConsoleDesk::new(required, DeskPrivacyStatus::Required);
         let mut updates = desk.status.subscribe();
+        assert!(console_attach_outcome(Some(r#"{"status":"attached"}"#), &desk).is_err());
+        desk.heard(Some("blanked"));
+        assert!(updates.borrow_and_update().lost.is_some());
         let lost = serde_json::to_string(&LauncherResponse::desk_privacy_lost(
             DeskPrivacyRefusal::InputBlockUnavailable,
         ))
@@ -8284,6 +8632,7 @@ mod tests {
             ConsoleDeskNow {
                 status: Some(DeskPrivacyStatus::Required),
                 lost: Some(DeskPrivacyRefusal::InputBlockUnavailable),
+                session_ended: false,
             }
         );
         // An unknown cause is still a loss.

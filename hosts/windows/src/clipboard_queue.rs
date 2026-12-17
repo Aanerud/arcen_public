@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use arcen_media::clipboard::relay::{Admission, ItemError, SharedOutbox};
 use arcen_media::clipboard::{
-    dibv5_to_png, ClipboardFlow, ClipboardImageError, ClipboardKind, ClipboardPolicy,
+    dib_to_png, ClipboardFlow, ClipboardImageError, ClipboardKind, ClipboardPolicy,
     ClipboardRequest, ImageLimits,
 };
 use arcen_protocol::clipboard::ClipboardWireMessage;
@@ -98,7 +98,7 @@ pub const fn admit_native_read(size: usize, maximum: usize) -> Result<usize, Nat
     }
 }
 
-/// A host DIBV5 copy as a PNG within the negotiated cap.
+/// A host DIB or DIBV5 copy as a PNG within the negotiated cap.
 ///
 /// # Errors
 ///
@@ -108,7 +108,7 @@ pub const fn admit_native_read(size: usize, maximum: usize) -> Result<usize, Nat
 /// unsupported bitmap, which this Pier does not carry.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn host_dib_png(dib: &[u8], max_bytes: usize) -> Result<Vec<u8>, NativeReadRefusal> {
-    dibv5_to_png(
+    dib_to_png(
         dib,
         ImageLimits {
             max_encoded_bytes: max_bytes,
@@ -276,6 +276,36 @@ mod tests {
             dib.extend([0x80, 0x80, 0x80, 0xff].repeat(count));
         }
         dib
+    }
+
+    /// The 32-bit `BI_BITFIELDS` bitmap Windows writes for a native copy:
+    /// standard colour masks, the given alpha mask, one BGRA pixel.
+    fn bitfields_dibv5(alpha_mask: u32, pixel: [u8; 4]) -> Vec<u8> {
+        let mut dib = dibv5(1, 1, false);
+        dib[16..20].copy_from_slice(&3_u32.to_le_bytes());
+        dib[40..44].copy_from_slice(&0x00FF_0000_u32.to_le_bytes());
+        dib[44..48].copy_from_slice(&0x0000_FF00_u32.to_le_bytes());
+        dib[48..52].copy_from_slice(&0x0000_00FF_u32.to_le_bytes());
+        dib[52..56].copy_from_slice(&alpha_mask.to_le_bytes());
+        dib.extend(pixel);
+        dib
+    }
+
+    /// The BGRA pixel bytes of a PNG, read back through the shared writer.
+    fn png_bgra(png: &[u8]) -> Vec<u8> {
+        let dib = arcen_media::clipboard::png_to_dibv5(png, ImageLimits::default()).unwrap();
+        dib[124..].to_vec()
+    }
+
+    #[test]
+    fn a_native_bitfields_bitmap_without_an_alpha_mask_is_delivered_opaque() {
+        let dib = bitfields_dibv5(0, [30, 20, 10, 0]);
+        let png = host_dib_png(&dib, 1024).expect("converts");
+        assert_eq!(png_bgra(&png), [30, 20, 10, 255]);
+
+        let dib = bitfields_dibv5(0xFF00_0000, [30, 20, 10, 100]);
+        let png = host_dib_png(&dib, 1024).expect("converts");
+        assert_eq!(png_bgra(&png), [30, 20, 10, 100]);
     }
 
     #[test]

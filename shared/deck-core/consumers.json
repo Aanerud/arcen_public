@@ -241,6 +241,7 @@
         "microphone",
         "multi_window",
         "network",
+        "paste_keys",
         "present",
         "reconnect",
         "reconnect_flow",
@@ -334,6 +335,8 @@
           "entry_points": [
             "clients/windows/src/shell/mod.rs",
             "clients/windows/src/shell/launcher.rs",
+            "clients/windows/src/shell/colour_check.rs",
+            "clients/windows/src/shell/output_depth.rs",
             "clients/windows/src/shell/displays.rs",
             "clients/windows/src/shell/secondary.rs",
             "clients/windows/src/shell/session.rs",

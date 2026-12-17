@@ -4970,6 +4970,43 @@ mod windows_backend {
             }
         }
 
+        // #1000: the settle check reads the active desktop from the display
+        // configuration, not a full adapter inventory (1.3-3.4 s a read).
+        // Outputs of other adapters are not the plan's to verify.
+        #[test]
+        fn settled_outputs_are_the_active_outputs_of_the_plans_adapters() {
+            use arcen_outputs::windows_topology::ActiveOutputPlacement;
+            let plan = test_plan();
+            let luid = plan.monitors[0].adapter_luid;
+            let other = AdapterLuid {
+                low_part: luid.low_part.wrapping_add(1),
+                high_part: luid.high_part,
+            };
+            let active = |adapter_luid, target_id, x| ActiveOutputPlacement {
+                adapter_luid,
+                target_id,
+                x,
+                y: 0,
+                width: 1280,
+                height: 720,
+            };
+            let settled = settled_outputs(
+                &plan,
+                &[
+                    active(luid, 1, 0),
+                    active(other, 2, 1280),
+                    active(luid, 3, 5),
+                ],
+            );
+            assert_eq!(
+                settled
+                    .iter()
+                    .map(|output| (output.target_id, output.x, output.width, output.height))
+                    .collect::<Vec<_>>(),
+                vec![(1, 0, 1280, 720), (3, 5, 1280, 720)]
+            );
+        }
+
         #[test]
         fn commit_keeps_physical_rollback_armed_for_session_end() {
             let plan = test_plan();
@@ -5829,27 +5866,34 @@ mod windows_backend {
         }
     }
 
-    fn verify_multi_display_plan(
+    /// The active outputs of the plan's adapters, as the display
+    /// configuration places them now.
+    fn settled_outputs(
         plan: &arcen_outputs::windows_topology::WindowsTopologyPlan,
-    ) -> Result<(), String> {
-        let allowed_adapters = plan
-            .monitors
+        active: &[arcen_outputs::windows_topology::ActiveOutputPlacement],
+    ) -> Vec<arcen_outputs::windows_settle::SettledOutput> {
+        active
             .iter()
-            .map(|monitor| monitor.adapter_name.clone())
-            .collect::<Vec<_>>();
-        let inventory = crate::gpu_probe::physical_output_inventory(&allowed_adapters)?;
-        let outputs = inventory
-            .outputs()
-            .iter()
+            .filter(|output| {
+                plan.monitors
+                    .iter()
+                    .any(|monitor| monitor.adapter_luid == output.adapter_luid)
+            })
             .map(|output| arcen_outputs::windows_settle::SettledOutput {
                 adapter_luid: output.adapter_luid,
                 target_id: output.target_id,
-                x: output.current_x,
-                y: output.current_y,
-                width: output.current_width,
-                height: output.current_height,
+                x: output.x,
+                y: output.y,
+                width: output.width,
+                height: output.height,
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    fn verify_multi_display_plan(
+        plan: &arcen_outputs::windows_topology::WindowsTopologyPlan,
+    ) -> Result<(), String> {
+        let outputs = settled_outputs(plan, &active_output_placements()?);
         arcen_outputs::windows_settle::verify_settled_geometry(plan, &outputs)
             .map_err(|mismatch| mismatch.to_string())?;
         let topology = query_active_topology()?;

@@ -442,6 +442,13 @@ fn zero_wire_identities_are_rejected_as_wire_errors_without_advancing_state() {
         ))
     );
     assert_eq!(pipeline.state().last_sequence(), 0);
+    assert_eq!(
+        pipeline.pointer_button(&button(1, 0, 0, 6, true, 40)),
+        Err(RegionInputPipelineError::Wire(
+            RegionInputValidationError::UnsupportedButton(6)
+        ))
+    );
+    assert_eq!(pipeline.state().last_sequence(), 0);
 }
 
 #[test]

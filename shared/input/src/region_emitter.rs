@@ -105,7 +105,7 @@ impl RegionInputEmitter {
         timestamp_ns: u64,
     ) -> Result<Vec<RegionInputWireMessage>, RegionInputEmitError> {
         let mut messages = self.ensure_pointer_position(regions, position, timestamp_ns)?;
-        let held = self.state.held_buttons().collect::<BTreeSet<_>>();
+        let mut held = self.state.held_buttons().collect::<BTreeSet<_>>();
         for &(button, pressed) in buttons {
             if held.contains(&button) != pressed {
                 messages.push(self.emit_button(
@@ -115,6 +115,11 @@ impl RegionInputEmitter {
                     pressed,
                     timestamp_ns,
                 )?);
+                if pressed {
+                    held.insert(button);
+                } else {
+                    held.remove(&button);
+                }
             }
         }
         Ok(messages)

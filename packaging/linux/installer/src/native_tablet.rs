@@ -170,9 +170,8 @@ pub fn template_note(text: &str) -> Option<String> {
     ))
 }
 
-/// The USB policy of a configuration document, from one typed parse of
-/// its bytes ([`arcen_session::pier_config::UsbConfig::from_document`], as a
-/// Pier reads them: a key written twice is refused).
+/// The USB policy from the same complete configuration schema the Linux Pier
+/// reads. A key written twice anywhere in the document is also refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
     /// What the Pier resolves, with its warnings.
@@ -189,19 +188,46 @@ pub struct Policy {
     pub restrictions: Vec<String>,
 }
 
-/// [`Policy`] of `text`.
+/// Check the original bytes before any migration can collapse duplicate keys.
+fn check_document(text: &str) -> Result<(), String> {
+    use arcen_session::pier_config::UsbConfig;
+    let mut document = serde_json::Deserializer::from_str(text);
+    UsbConfig::from_document(&mut document)
+        .and_then(|_| document.end())
+        .map_err(|error| {
+            let message = error.to_string();
+            let reason = if message.starts_with("duplicate field ")
+                || (message.starts_with("the key `") && message.contains("` is written twice"))
+            {
+                "a key is written twice"
+            } else {
+                "invalid JSON or USB configuration"
+            };
+            format!(
+                "{CONFIG_PATH}: {reason} at line {} column {}",
+                error.line(),
+                error.column()
+            )
+        })
+}
+
+/// [`Policy`] of a complete Linux Pier configuration.
 ///
 /// # Errors
 ///
-/// The document is not a JSON object, or its `usb` section would make the
-/// Pier refuse it (an invalid value, a key written twice): the policy is
-/// unknown, never the default.
+/// The JSON document is invalid or does not match the Linux Pier schema.
+/// The policy is then unknown, never the default.
 pub fn policy(text: &str) -> Result<Policy, String> {
-    use arcen_session::pier_config::{UsbConfig, UsbPassthroughSetting};
-    let mut document = serde_json::Deserializer::from_slice(text.as_bytes());
-    let usb = UsbConfig::from_document(&mut document)
-        .and_then(|usb| document.end().map(|()| usb))
-        .map_err(|error| format!("{CONFIG_PATH}: {error}"))?;
+    use arcen_session::pier_config::{UsbPassthroughSetting, linux::PierFileConfig};
+    check_document(text)?;
+    let config: PierFileConfig = serde_json::from_str(text).map_err(|error| {
+        format!(
+            "{CONFIG_PATH}: invalid Linux Pier configuration at line {} column {}",
+            error.line(),
+            error.column()
+        )
+    })?;
+    let usb = config.usb;
     let resolved = usb.passthrough();
     let explicit = resolved.policy.enabled
         && match usb.passthrough {
@@ -307,7 +333,7 @@ pub fn read_site(path: &Path) -> Result<Option<Vec<u8>>, String> {
 /// # Errors
 ///
 /// The site file cannot be read or the Pier would refuse it (a key written
-/// twice, an invalid USB value): the install stops before it changes or
+/// twice, an invalid value): the install stops before it changes or
 /// installs anything.
 pub fn decide(options: &Options, choice: Option<Choice>) -> Result<Prospect, String> {
     let path = map_path(&options.prefix, CONFIG_PATH);
@@ -484,7 +510,15 @@ fn usb_section(text: &str) -> Option<serde_json::Value> {
 ///
 /// The policy cannot be read ([`policy`]) or the edit fails.
 pub fn prospect(text: &str, choice: Option<Choice>) -> Result<Prospect, String> {
-    let current = policy(text)?;
+    check_document(text)?;
+    let migrated = crate::quic_config_migration::migrate_quic_product_config(text.as_bytes())
+        .map_err(|_| format!("{CONFIG_PATH}: invalid legacy listen or TLS configuration"))?;
+    let prospective = match migrated.as_deref() {
+        Some(bytes) => std::str::from_utf8(bytes)
+            .map_err(|_| format!("{CONFIG_PATH}: migrated configuration is not UTF-8"))?,
+        None => text,
+    };
+    let current = policy(prospective)?;
     let section = usb_section(text);
     let kept = |notes: Vec<String>| Prospect {
         usb_section: section.clone(),
@@ -533,9 +567,13 @@ pub fn prospect(text: &str, choice: Option<Choice>) -> Result<Prospect, String> 
         return Ok(kept(notes));
     }
     let enabled = choice.enables();
+    let write = with_choice(prospective, choice)?;
+    if let Some(edited) = &write {
+        policy(edited)?;
+    }
     Ok(Prospect {
         usb_section: section,
-        write: with_choice(text, choice)?,
+        write,
         outcome: Outcome {
             enabled,
             requested: enabled,
@@ -759,34 +797,13 @@ fn read_marker(options: &Options) -> String {
         .unwrap_or_default()
 }
 
-/// What `--check` says about USB passthrough and its controller: the same
-/// prospective configuration as the install ([`kept_config`], then
-/// [`prospect`]).
-///
-/// # Errors
-///
-/// `snapshot` (the configuration `--check` read once, see [`kept_config`])
-/// could not be read, or the Pier would refuse it: the install would stop.
-pub fn describe(
-    choice: Option<Choice>,
-    opted_out: bool,
-    snapshot: Result<&str, &str>,
-) -> Result<(), String> {
-    let prospect = snapshot
-        .map_err(str::to_owned)
-        .and_then(|text| prospect(text, choice));
-    let prospect = match prospect {
-        Ok(prospect) => prospect,
-        Err(error) => {
-            println!("USB passthrough: cannot read policy: {error}");
-            return Err(format!("cannot read the USB passthrough policy: {error}"));
-        }
-    };
+/// What `--check` says about the validated USB decision and its controller.
+pub fn describe(prospect: &Prospect, opted_out: bool) {
     for note in &prospect.notes {
         println!("{note}");
     }
     if !prospect.outcome.enabled {
-        return Ok(());
+        return;
     }
     let requested = prospect.outcome.requested;
     let facts = kmod::vhci_hcd_facts();
@@ -808,7 +825,6 @@ pub fn describe(
             println!("USB passthrough: unavailable until vhci-hcd exists: {reason}");
         }
     }
-    Ok(())
 }
 
 /// Install step: makes `vhci-hcd` available for the running kernel where the
@@ -1051,9 +1067,10 @@ pub(crate) mod tests {
     #[test]
     fn a_deprecated_key_keeps_its_meaning_until_the_choice_replaces_it() {
         // The 0.24 Linux template wrote `usb.native_tablet = "disabled"`.
-        let old = "{\n  \"usb\": {\n    \"native_tablet\": \"disabled\",\n    \
-                   \"hid_devices\": {\"allow\": [\"vendor\"]}\n  },\n  \"audio\": {}\n}\n";
-        let resolved = configured(old).expect("policy");
+        let old = complete_config(
+            r#","usb":{"native_tablet":"disabled","hid_devices":{"allow":["vendor"]}}"#,
+        );
+        let resolved = configured(&old).expect("policy");
         assert!(!resolved.policy.enabled, "disabled stays disabled");
         assert_eq!(resolved.warnings.len(), 2);
         assert!(
@@ -1063,14 +1080,17 @@ pub(crate) mod tests {
                 .all(|warning| warning.contains("usb.passthrough"))
         );
         for choice in [Choice::Enable, Choice::Disable] {
-            let edited = with_choice(old, choice).expect("edit").expect("changed");
+            let edited = with_choice(&old, choice).expect("edit").expect("changed");
             let value: serde_json::Value = serde_json::from_str(&edited).expect("json");
             assert_eq!(
                 value["usb"],
                 serde_json::json!({"passthrough": choice.token()}),
                 "the deprecated keys are replaced"
             );
-            assert_eq!(value["audio"], serde_json::json!({}));
+            assert_eq!(
+                value["audio"],
+                serde_json::json!({"enabled": true, "compressed": false})
+            );
             assert!(configured(&edited).expect("policy").warnings.is_empty());
             assert_eq!(
                 configured(&edited).expect("policy").policy.enabled,
@@ -1086,23 +1106,24 @@ pub(crate) mod tests {
     fn the_old_native_tablet_flag_never_lifts_a_forwarding_restriction() {
         for (text, named) in [
             (
-                r#"{"usb":{"hid_devices":{"allow":["vendor"],"max_devices":2}}}"#,
+                r#","usb":{"hid_devices":{"allow":["vendor"],"max_devices":2}}"#,
                 "usb.hid_devices.allow, usb.hid_devices.max_devices",
             ),
             (
-                r#"{"usb":{"hid_devices":{"deny":null}}}"#,
+                r#","usb":{"hid_devices":{"deny":null}}"#,
                 "usb.hid_devices.deny",
             ),
             (
-                r#"{"usb":{"hid_devices":{"enabled":false}}}"#,
+                r#","usb":{"hid_devices":{"enabled":false}}"#,
                 "usb.hid_devices.enabled = false",
             ),
             (
-                r#"{"usb":{"passthrough":"disabled"}}"#,
+                r#","usb":{"passthrough":"disabled"}"#,
                 "usb.passthrough = \"disabled\"",
             ),
         ] {
-            let kept = prospect(text, Some(Choice::LegacyEnable)).expect("prospect");
+            let text = complete_config(text);
+            let kept = prospect(&text, Some(Choice::LegacyEnable)).expect("prospect");
             assert_eq!(kept.write, None, "{text}: the file is kept");
             assert!(!kept.outcome.enabled && !kept.outcome.requested, "{text}");
             assert!(
@@ -1113,14 +1134,15 @@ pub(crate) mod tests {
                 kept.notes
             );
             // The new spelling accepts the broader policy explicitly.
-            let accepted = prospect(text, Some(Choice::Enable)).expect("prospect");
+            let accepted = prospect(&text, Some(Choice::Enable)).expect("prospect");
             let edited = accepted.write.expect("rewritten");
             assert!(accepted.outcome.enabled && accepted.outcome.requested);
             assert!(policy(&edited).expect("policy").restrictions.is_empty());
         }
         // Without a restriction the old flag still enables, as in 0.24.0.
-        for text in [r#"{"usb":{"native_tablet":"disabled"}}"#, "{}"] {
-            let enabled = prospect(text, Some(Choice::LegacyEnable)).expect("prospect");
+        for text in [r#","usb":{"native_tablet":"disabled"}"#, ""] {
+            let text = complete_config(text);
+            let enabled = prospect(&text, Some(Choice::LegacyEnable)).expect("prospect");
             assert!(
                 enabled.outcome.enabled && enabled.outcome.requested,
                 "{text}"
@@ -1134,7 +1156,7 @@ pub(crate) mod tests {
 
     #[test]
     fn check_and_install_resolve_the_same_prospective_configuration() {
-        let site = r#"{"usb":{"passthrough":"disabled"}}"#.to_owned();
+        let site = complete_config(r#","usb":{"passthrough":"disabled"}"#);
         // --force replaces the site file with the template: enabled.
         let forced =
             kept_config(true, || unreachable!("--force never reads the site file")).expect("force");
@@ -1155,6 +1177,27 @@ pub(crate) mod tests {
         );
         assert!(kept_config(false, || Err("unreadable".to_owned())).is_err());
         assert!(kept_config(false, || Ok(Some(vec![0xff]))).is_err());
+    }
+
+    #[test]
+    fn prospect_validates_the_usb_edit_after_legacy_quic_migration() {
+        use arcen_session::pier_config::linux::PierFileConfig;
+
+        let legacy = complete_config(
+            r#","listen":{"port":18443,"quic_port":19444},"usb":{"native_tablet":"disabled"}"#,
+        )
+        .replace("TLS1.3", "TLS1.2");
+        let prospect = prospect(&legacy, Some(Choice::Enable)).expect("prospect");
+        let edited = prospect.write.expect("USB edit");
+        let pier: PierFileConfig = serde_json::from_str(&edited).expect("complete configuration");
+        assert_eq!(pier.listen.port, Some(19444));
+        assert_eq!(pier.listen.quic_port, None);
+        assert_eq!(pier.tls.minimum_version.as_deref(), Some("TLS1.3"));
+        assert_eq!(
+            prospect.outcome.enabled,
+            pier.usb.passthrough().policy.enabled
+        );
+        assert!(prospect.outcome.requested);
     }
 
     #[test]
@@ -1194,23 +1237,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn check_fails_where_the_install_would_stop() {
-        let refused = r#"{"usb":{"passthrough":"disabled","passthrough":"enabled"}}"#;
-        assert!(describe(None, false, Ok(refused)).is_err());
-        assert!(describe(None, false, Err("/etc/arcen/pier.json: not a regular file")).is_err());
-        assert!(describe(None, false, Ok(r#"{"usb":{"passthrough":"disabled"}}"#)).is_ok());
-    }
-
-    #[test]
     fn a_key_written_twice_is_refused_as_the_pier_refuses_it() {
         for text in [
-            r#"{"usb":{"passthrough":"disabled","passthrough":"enabled"}}"#,
-            r#"{"usb":{"passthrough":"disabled"},"usb":{"passthrough":"enabled"}}"#,
+            r#","usb":{"passthrough":"disabled","passthrough":"enabled"}"#,
+            r#","usb":{"passthrough":"disabled"},"usb":{"passthrough":"enabled"}"#,
         ] {
-            assert!(policy(text).is_err(), "{text}");
-            assert!(!explicitly_enabled(text), "{text}: no package authorised");
+            let text = complete_config(text);
+            assert!(policy(&text).is_err(), "{text}");
+            assert!(!explicitly_enabled(&text), "{text}: no package authorised");
             for choice in [None, Some(Choice::Enable)] {
-                assert!(prospect(text, choice).is_err(), "{text}");
+                assert!(prospect(&text, choice).is_err(), "{text}");
             }
         }
     }
@@ -1224,25 +1260,30 @@ pub(crate) mod tests {
         assert!(unreadable.contains("/etc/arcen/pier.json"), "{unreadable}");
         // An invalid value, a broken document, and a non-object.
         for text in [
-            r#"{"usb": {"passthrough": "on"}}"#,
-            r#"{"usb": {"native_tablet": "off"}}"#,
-            r#"{"usb": "disabled"}"#,
-            "{\"usb\": {",
-            "[]",
-            "",
+            complete_config(r#","usb":{"passthrough":"on"}"#),
+            complete_config(r#","usb":{"native_tablet":"off"}"#),
+            complete_config(r#","usb":"disabled""#),
+            "{\"usb\": {".to_owned(),
+            "[]".to_owned(),
+            String::new(),
         ] {
-            assert!(configured(text).is_err(), "{text}");
-            assert!(policy_for_check(Ok(text.to_owned())).is_err(), "{text}");
+            assert!(configured(&text).is_err(), "{text}");
+            assert!(policy_for_check(Ok(text.clone())).is_err(), "{text}");
         }
         // No file (a new install) or no usb section: the default, enabled.
         let (text, missing) =
             policy_for_check(Err(Error::from(ErrorKind::NotFound))).expect("missing file");
         assert_eq!(text, crate::CONFIG_TEMPLATE);
         assert!(missing.policy.enabled);
-        assert!(configured("{}").expect("policy").policy.enabled);
+        assert!(
+            configured(&complete_config(""))
+                .expect("policy")
+                .policy
+                .enabled
+        );
         // A readable disabled policy is read as such.
         let (_, disabled) =
-            policy_for_check(Ok(r#"{"usb": {"passthrough": "disabled"}}"#.to_owned()))
+            policy_for_check(Ok(complete_config(r#","usb":{"passthrough":"disabled"}"#)))
                 .expect("readable");
         assert!(!disabled.policy.enabled);
     }
@@ -1282,25 +1323,27 @@ pub(crate) mod tests {
     #[test]
     fn only_an_explicit_enable_asks_for_the_controller_package() {
         assert!(!explicitly_enabled(include_str!("../../arcen-pier.json")));
-        assert!(!explicitly_enabled("{}"));
-        assert!(!explicitly_enabled("not json"));
-        assert!(explicitly_enabled(r#"{"usb": {"passthrough": "enabled"}}"#));
-        assert!(!explicitly_enabled(
-            r#"{"usb": {"passthrough": "disabled"}}"#
-        ));
+        let enabled = |fields| explicitly_enabled(&complete_config(fields));
+        assert!(!enabled(""));
+        assert!(enabled(r#","usb":{"passthrough":"enabled"}"#));
+        assert!(!enabled(r#","usb":{"passthrough":"disabled"}"#));
         // 0.24.0's opt-in still asks for it; a disabled key beside it wins.
-        assert!(explicitly_enabled(
-            r#"{"usb": {"native_tablet": "enabled"}}"#
+        assert!(enabled(r#","usb":{"native_tablet":"enabled"}"#));
+        assert!(!enabled(
+            r#","usb":{"native_tablet":"enabled","hid_devices":{"enabled":false}}"#
         ));
-        assert!(!explicitly_enabled(
-            r#"{"usb": {"native_tablet": "enabled", "hid_devices": {"enabled": false}}}"#
+        assert!(!enabled(
+            r#","usb":{"passthrough":"disabled","native_tablet":"enabled"}"#
         ));
-        assert!(!explicitly_enabled(
-            r#"{"usb": {"passthrough": "disabled", "native_tablet": "enabled"}}"#
-        ));
-        assert!(!explicitly_enabled(
-            r#"{"usb": {"hid_devices": {"enabled": true}}}"#
-        ));
+        assert!(!enabled(r#","usb":{"hid_devices":{"enabled":true}}"#));
+    }
+
+    pub(crate) fn complete_config(extra: &str) -> String {
+        format!(
+            "{{\"audio\":{{\"enabled\":true,\"compressed\":false}},\
+             \"microphone_input\":{{\"enabled\":false}},\"platform\":{{}},\
+             \"tls\":{{\"minimum_version\":\"TLS1.3\"}}{extra}}}\n"
+        )
     }
 
     /// v0.24.0's `packaging/linux/arcen-pier.json`: today's template with the

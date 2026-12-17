@@ -114,8 +114,13 @@ fn build_archive<W: Write + Seek>(
         NoticeKind::Unavailable,
         NoticeCode::DriverQueryUnavailable,
     )?;
-    // No crash-report source on this Pier yet (GAP-040).
-    collector.crash_report_choice(sources.include_crash_dumps, false)?;
+    // The installer sets no stack-only WER LocalDumps policy for the Pier (the
+    // Deck's does), so a dump here may hold process memory: no proved source
+    // (GAP-040), and a request is recorded as not collected.
+    collector.collect_pier_crash_reports(
+        sources.include_crash_dumps,
+        &arcen_observability::support_bundle::PierCrashSource::NotProven,
+    )?;
 
     collector.collect_pier_logs(log_listing(sources.logs))?;
     collector.collect_pier_config(&sources.pier_config)?;

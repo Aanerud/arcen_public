@@ -75,6 +75,38 @@ which requires a nonzero generation, unique nonzero monitor ids, valid
 rectangles, a valid desktop bounding rectangle, and **exactly one media plan
 per applied monitor** with ids matching the descriptors.
 
+## What each display is told (ED-0009)
+
+Each applied media plan states the plan that display is served, not the
+session's: its own codec and chroma from the roster's plan for that monitor,
+its own reason (`arcen_outputs::published_region_reason`) and the cursor
+settled at sign-in. The cursor is resolved once, from the sign-in's
+preference, automatic-cursor request and image support, before any display is
+admitted; the displays, the hello, the capture and the input result read that
+one decision. `encoder_class` stays empty ("unknown") because no encoder
+exists for the display at the hello; the measured class is the `encoded stream
+truth` line.
+
+Admission checks every requested monitor's own quality intent against its
+roster plan (`arcen_media::admit_served_region_chroma`), before any virtual
+display is made. One video plan serves all macOS monitors, so a display that
+requires 4:4:4 in a session served 4:2:0 refuses the whole request, naming that
+display by its session id (`multi_monitor_refused: monitor 2 cannot be served
+its colour: required_chroma_444_not_served`), never by what the Deck called it.
+The preset's marks are dropped only on evidence that a 4:4:4 preset was served
+as another contract: the request asked for 4:4:4 and the plan is visibly
+degraded (`arcen_media::preset_served_quality_intent`). A plan degraded for an
+unrelated reason (a codec or exact-contract downgrade of an Auto or Speed
+request) clears nothing: an independent requirement stands. The same check runs
+before any display is made (every requested monitor) and on the final roster
+(the monitors shown, which at a lock screen is the primary alone). A
+bandwidth display in a 4:4:4 session is served 4:4:4 and says so.
+
+A hello this host cannot build (a topology that does not fit it, or a hello
+that does not serialize) is never replaced by one that states only its type:
+the admitted Deck is refused with a reason through the authenticated
+before-hello hand-back, which locks the session first and releases the slot.
+
 ## Region frames
 
 Frame type is chosen by whether the monitor id is nonzero. For HEVC that is

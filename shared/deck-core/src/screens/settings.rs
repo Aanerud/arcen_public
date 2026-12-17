@@ -1067,11 +1067,19 @@ pub fn render_settings(
                             }
                             help_line(
                                 ui,
-                                &format!(
-                                    "What the host serves, what {} shows, and whether the \
-                                     code values arrive exactly.",
-                                    platform.this_machine()
-                                ),
+                                &match platform {
+                                    DeckPlatform::Mac => format!(
+                                        "What the host serves, what {} shows, and whether the \
+                                         code values arrive exactly.",
+                                        platform.this_machine()
+                                    ),
+                                    // A PC Deck does not measure the code values it shows.
+                                    DeckPlatform::Pc => format!(
+                                        "What the host serves, and what {} shows and whether \
+                                         it keeps the picture's bit depth.",
+                                        platform.this_machine()
+                                    ),
+                                },
                                 Ink::Quiet,
                             );
                         }
@@ -2576,7 +2584,10 @@ mod tests {
             *component.devices.lock().unwrap() = vec![tablet.clone()];
             let services: Arc<dyn DeckServices> = component.clone();
             let mut control = NativeTabletComponent::default();
-            assert_eq!(read_devices(&mut control, &services), [tablet.clone()]);
+            assert_eq!(
+                read_devices(&mut control, &services).as_slice(),
+                std::slice::from_ref(&tablet)
+            );
             // The session ends and the tablet is unplugged; the next session
             // shows its devices, then captures a tablet of that model.
             crate::runtime::usb::release_held_devices();

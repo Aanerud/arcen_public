@@ -1208,6 +1208,84 @@ pub struct RegionChroma {
     pub refusal: Option<DisplayChromaRefusal>,
 }
 
+/// A display whose actual encoder plan cannot satisfy its colour contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegionChromaAdmissionError {
+    /// This display explicitly requires 4:4:4, but its encoder serves 4:2:0.
+    FullColorRequired(SessionMonitorId),
+    /// Grading/HDR requires 4:4:4 on every display, including bandwidth-optimized ones.
+    FullColorContract(SessionMonitorId),
+    /// The ten-bit contract cannot be served by this display's eight-bit encoder.
+    FullColorDepth(SessionMonitorId),
+}
+
+impl RegionChromaAdmissionError {
+    /// The affected display, rather than the session's primary display.
+    #[must_use]
+    pub const fn monitor_id(self) -> SessionMonitorId {
+        match self {
+            Self::FullColorRequired(id)
+            | Self::FullColorContract(id)
+            | Self::FullColorDepth(id) => id,
+        }
+    }
+
+    /// Stable setup-refusal reason for the affected display.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::FullColorRequired(_) => "required_chroma_444_not_served",
+            Self::FullColorContract(_) => "full_color_contract_chroma_444_not_served",
+            Self::FullColorDepth(_) => "full_color_contract_depth_10_not_served",
+        }
+    }
+}
+
+/// Checks a display's *actual* selected encoder against its resolved session
+/// contract, after any documented preset fallback has adjusted the intent via
+/// [`served_quality_intent`]. Bandwidth optimization allows 4:2:0 under an
+/// eight-bit contract, but never requires it: an available 4:4:4 stream is valid.
+/// Transfer/PQ proof remains the separate resolved media contract check; bit
+/// depth and chroma alone never establish HDR.
+///
+/// # Errors
+///
+/// Refuses a 4:2:0 assignment to a full-colour-required display or any
+/// display in a ten-bit 4:4:4 contract, and an eight-bit assignment to such
+/// a contract. The error carries that display's id.
+pub fn admit_served_region_chroma(
+    intent: MonitorQualityIntentMsg,
+    contract_chroma: crate::ChromaSubsampling,
+    contract_bit_depth: crate::BitDepth,
+    served: RegionMediaPlan,
+) -> Result<RegionChroma, RegionChromaAdmissionError> {
+    let expected = region_chroma(intent, contract_chroma, contract_bit_depth);
+    if served.video.chroma != crate::ChromaSubsampling::Yuv444 {
+        if intent == MonitorQualityIntentMsg::FullColorRequired {
+            return Err(RegionChromaAdmissionError::FullColorRequired(
+                served.session_monitor_id,
+            ));
+        }
+        if expected.chroma == crate::ChromaSubsampling::Yuv444 {
+            return Err(RegionChromaAdmissionError::FullColorContract(
+                served.session_monitor_id,
+            ));
+        }
+    }
+    if contract_bit_depth == crate::BitDepth::Ten
+        && contract_chroma == crate::ChromaSubsampling::Yuv444
+        && served.video.bit_depth == crate::BitDepth::Eight
+    {
+        return Err(RegionChromaAdmissionError::FullColorDepth(
+            served.session_monitor_id,
+        ));
+    }
+    Ok(RegionChroma {
+        chroma: served.video.chroma,
+        refusal: expected.refusal,
+    })
+}
+
 /// The quality intent one display is planned with once the Pier has
 /// resolved the contract it serves (`served_chroma`).
 ///
@@ -1232,6 +1310,31 @@ pub fn served_quality_intent(
             MonitorQualityIntentMsg::HostDefault
         }
         intent => intent,
+    }
+}
+
+/// [`served_quality_intent`] for a Pier that can tell a preset-wide mark from
+/// an independent one: the marks went with the preset only when the Deck asked
+/// for a 4:4:4 preset (`requested_chroma`), the resolved plan is a documented,
+/// visibly degraded fallback (`plan_degraded`), and it is served another
+/// chroma (`served_chroma`).
+///
+/// A plan's degradation alone is not that evidence: a codec or colour
+/// downgrade of an ordinary 4:2:0 (Auto, Speed) request also sets it, and a
+/// display that requires 4:4:4 there is an independent requirement the plan
+/// still cannot serve. The intent stands, and
+/// [`admit_served_region_chroma`] refuses it.
+#[must_use]
+pub fn preset_served_quality_intent(
+    intent: MonitorQualityIntentMsg,
+    requested_chroma: crate::ChromaSubsampling,
+    served_chroma: crate::ChromaSubsampling,
+    plan_degraded: bool,
+) -> MonitorQualityIntentMsg {
+    if plan_degraded && requested_chroma == crate::ChromaSubsampling::Yuv444 {
+        served_quality_intent(intent, served_chroma)
+    } else {
+        intent
     }
 }
 
@@ -2185,6 +2288,120 @@ mod tests {
     }
 
     #[test]
+    fn a_required_display_is_checked_against_its_own_served_encoder() {
+        let plan = |id, video| {
+            RegionMediaPlan::new(
+                SessionMonitorId::new(id).unwrap(),
+                MediaStreamEpoch::new(1).unwrap(),
+                EncoderBackend::NativeNvenc,
+                video,
+                1920,
+                1080,
+                60,
+                BitrateBudgetKbps::nominal_for_geometry(1920, 1080, 60),
+            )
+            .unwrap()
+        };
+        let primary = plan(1, crate::VideoConfiguration::grading_reference());
+        let secondary = plan(2, crate::VideoConfiguration::legacy_h264());
+        assert!(
+            admit_served_region_chroma(
+                MonitorQualityIntentMsg::HostDefault,
+                ChromaSubsampling::Yuv444,
+                crate::BitDepth::Ten,
+                primary
+            )
+            .is_ok()
+        );
+        let refusal = admit_served_region_chroma(
+            MonitorQualityIntentMsg::FullColorRequired,
+            ChromaSubsampling::Yuv444,
+            crate::BitDepth::Ten,
+            secondary,
+        )
+        .unwrap_err();
+        assert_eq!(
+            refusal,
+            RegionChromaAdmissionError::FullColorRequired(secondary.session_monitor_id)
+        );
+        assert_eq!(refusal.monitor_id().get(), 2);
+        assert_eq!(refusal.token(), "required_chroma_444_not_served");
+        assert_eq!(
+            admit_served_region_chroma(
+                MonitorQualityIntentMsg::BandwidthOptimized,
+                ChromaSubsampling::Yuv444,
+                crate::BitDepth::Ten,
+                secondary
+            ),
+            Err(RegionChromaAdmissionError::FullColorContract(
+                secondary.session_monitor_id
+            ))
+        );
+        let eight_bit_444 = plan(
+            3,
+            crate::VideoConfiguration {
+                chroma: ChromaSubsampling::Yuv444,
+                ..crate::VideoConfiguration::legacy_h264()
+            },
+        );
+        assert_eq!(
+            admit_served_region_chroma(
+                MonitorQualityIntentMsg::HostDefault,
+                ChromaSubsampling::Yuv444,
+                crate::BitDepth::Ten,
+                eight_bit_444
+            ),
+            Err(RegionChromaAdmissionError::FullColorDepth(
+                eight_bit_444.session_monitor_id
+            ))
+        );
+    }
+
+    #[test]
+    fn bandwidth_is_permission_not_an_order_to_downgrade() {
+        let plan = |id, video| {
+            RegionMediaPlan::new(
+                SessionMonitorId::new(id).unwrap(),
+                MediaStreamEpoch::new(1).unwrap(),
+                EncoderBackend::NativeNvenc,
+                video,
+                1920,
+                1080,
+                60,
+                BitrateBudgetKbps::nominal_for_geometry(1920, 1080, 60),
+            )
+            .unwrap()
+        };
+        let wide = plan(1, crate::VideoConfiguration::grading_reference());
+        let narrow = plan(2, crate::VideoConfiguration::legacy_h264());
+        for served in [wide, narrow] {
+            assert_eq!(
+                admit_served_region_chroma(
+                    MonitorQualityIntentMsg::BandwidthOptimized,
+                    ChromaSubsampling::Yuv420,
+                    crate::BitDepth::Eight,
+                    served
+                )
+                .unwrap()
+                .chroma,
+                served.video.chroma
+            );
+        }
+        assert!(
+            admit_served_region_chroma(
+                served_quality_intent(
+                    MonitorQualityIntentMsg::FullColorRequired,
+                    ChromaSubsampling::Yuv420
+                ),
+                ChromaSubsampling::Yuv420,
+                crate::BitDepth::Eight,
+                narrow
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn a_full_color_mark_goes_with_a_preset_served_420() {
         // #596: Grading (every display marked full-colour) served as Auto.
         assert_eq!(
@@ -2211,6 +2428,38 @@ mod tests {
                 ChromaSubsampling::Yuv420
             ),
             MonitorQualityIntentMsg::BandwidthOptimized
+        );
+    }
+
+    #[test]
+    fn only_a_degraded_444_preset_takes_its_marks_with_it() {
+        use ChromaSubsampling::{Yuv420, Yuv444};
+        use MonitorQualityIntentMsg::{BandwidthOptimized, FullColorRequired, HostDefault};
+        // Grading asked, served 4:2:0 and said so: the preset-wide mark goes.
+        assert_eq!(
+            preset_served_quality_intent(FullColorRequired, Yuv444, Yuv420, true),
+            HostDefault
+        );
+        // Auto/Speed asked, an unrelated degradation (codec, exact contract)
+        // on the plan: the display's own requirement stands.
+        assert_eq!(
+            preset_served_quality_intent(FullColorRequired, Yuv420, Yuv420, true),
+            FullColorRequired
+        );
+        // A 4:4:4 preset not degraded (or still served 4:4:4) keeps every mark.
+        assert_eq!(
+            preset_served_quality_intent(FullColorRequired, Yuv444, Yuv420, false),
+            FullColorRequired
+        );
+        for intent in [FullColorRequired, HostDefault, BandwidthOptimized] {
+            assert_eq!(
+                preset_served_quality_intent(intent, Yuv444, Yuv444, true),
+                intent
+            );
+        }
+        assert_eq!(
+            preset_served_quality_intent(BandwidthOptimized, Yuv444, Yuv420, true),
+            BandwidthOptimized
         );
     }
 

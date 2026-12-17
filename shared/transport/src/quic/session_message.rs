@@ -21,8 +21,9 @@ use tokio_tungstenite::tungstenite::{Error as WebSocketError, Message};
 
 use super::{
     ControlLaneEnd, LaneConnection, LaneExit, LaneSendError, LaneSender, SessionLaneSocket,
-    control_lane_end, session_record_bytes,
+    control_exit_detail, control_lane_end, session_record_bytes,
 };
+use crate::lanes::ConnectionEnd;
 
 /// Converts a session message to its lane record. `None` for raw frames,
 /// which the session protocol never sends.
@@ -131,15 +132,23 @@ pub fn lane_exit_message_error(
     exit: &LaneExit,
     on_mismatch: TransportMismatchReport,
 ) -> WebSocketError {
-    let detail = match exit {
-        LaneExit::ConnectionLost {
-            mismatch: Some(mismatch),
-        } => {
-            on_mismatch(mismatch);
-            mismatch.message()
-        }
-        other => format!("control lane ended: {other:?}"),
-    };
+    lane_exit_message_error_with_cause(exit, None, on_mismatch)
+}
+
+/// [`lane_exit_message_error`] for a socket that observed how its QUIC
+/// connection ended.
+fn lane_exit_message_error_with_cause(
+    exit: &LaneExit,
+    cause: Option<ConnectionEnd>,
+    on_mismatch: TransportMismatchReport,
+) -> WebSocketError {
+    if let LaneExit::ConnectionLost {
+        mismatch: Some(mismatch),
+    } = exit
+    {
+        on_mismatch(mismatch);
+    }
+    let detail = control_exit_detail(exit, cause);
     WebSocketError::Io(std::io::Error::new(
         std::io::ErrorKind::ConnectionAborted,
         ControlLaneEnded {
@@ -231,11 +240,13 @@ impl futures_core::Stream for SessionMessageSocket {
     fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         let on_mismatch = this.on_mismatch;
-        Pin::new(&mut this.socket).poll_next(context).map(|item| {
+        let item = Pin::new(&mut this.socket).poll_next(context);
+        item.map(|item| {
             item.map(|result| {
-                result
-                    .map(record_to_message)
-                    .map_err(|exit| lane_exit_message_error(&exit, on_mismatch))
+                result.map(record_to_message).map_err(|exit| {
+                    let cause = this.socket.lanes().close_cause();
+                    lane_exit_message_error_with_cause(&exit, cause, on_mismatch)
+                })
             })
         })
     }
@@ -317,6 +328,23 @@ mod tests {
             |_| {},
         );
         assert!(error.to_string().contains(&mismatch.message()));
+        // A lost connection with an observed cause names it, still a departure.
+        let error = lane_exit_message_error_with_cause(
+            &LaneExit::ConnectionLost { mismatch: None },
+            Some(ConnectionEnd::IdleTimeout),
+            count_mismatch,
+        );
+        assert!(error.to_string().ends_with("idle_timeout"));
+        assert_eq!(
+            message_error_lane_end(&error),
+            Some(ControlLaneEnd::ConnectionLost)
+        );
+        let failed = lane_exit_message_error_with_cause(
+            &LaneExit::Finished,
+            Some(ConnectionEnd::IdleTimeout),
+            count_mismatch,
+        );
+        assert!(failed.to_string().contains("Finished"));
         // A failed send, or any other error, is not a lane end.
         let full = lane_send_error(&LaneSendError::Full(Bytes::new()));
         assert_eq!(message_error_lane_end(&full), None);

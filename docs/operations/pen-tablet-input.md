@@ -218,6 +218,7 @@ or Real-Time Stylus — the same Windows path under other names):
 | Maya | Preferences › Interface › Tablet API: **Windows Ink** (or Automatic). |
 | Substance 3D Painter | Uses Windows Ink since 2019.3; nothing to change. Adobe documents Windows Ink as unsupported in virtual machines, so a Pier that is a VM may give it no pressure. |
 | Houdini 21 | Uses Windows Ink unless `HOUDINI_ENABLE_WINTAB=1` is set in its environment; leave that unset. |
+| DaVinci Resolve (Fusion page) | Reported to read Wintab only, so it is expected to get no pressure; not tried with Arcen. |
 | Mari 4.7 and earlier | Wintab only: not supported, no pressure through Arcen. Mari 4.8 and later support Windows Ink. |
 
 The settings come from each application's own documentation and were not all
@@ -445,6 +446,9 @@ explicitly with `--usb-passthrough` (opt out with
 cannot be loaded. An enabled Pier loads `vhci-hcd` once, when it starts; connections only check that
 it is present. After installing `kernel-modules-internal` on a running host,
 restart the Pier (or run `modprobe vhci-hcd`) before Native tablet is offered.
+Run `install-arcen-pier --check` before an install or upgrade and keep other
+tools from writing `pier.json` while it runs; see
+[USB passthrough](pier-administration.md#usb-passthrough-usbpassthrough).
 
 1. `arcen-pier validate-config` prints `Native tablet: off: …` while
    `usb.passthrough` is `"disabled"`; otherwise `Native tablet: vhci-hcd is loaded
@@ -574,6 +578,22 @@ open). Tilt is exact in Chrome and Firefox.
   The Native values are libinput's own pressure, which starts at its 1 %
   contact threshold. A GNOME pressure-curve setting cannot undo Mutter's
   squaring near zero; do not try.
+
+## 5f. Professional applications on a Linux Pier: Autodesk Flame
+
+Flame, with `TabletDriver wacom` in its configuration, reads Arcen's pen
+with pressure, barrel buttons and correct placement while the desktop drives
+the pen with xf86-input-libinput, which is the default. Leave it there;
+Arcen installs no rule that binds the pen to the Wacom driver.
+
+If an administrator binds Arcen's pen to xf86-input-wacom on purpose, Flame
+applies its pointer margin to the stylus. Its default is about 5 % off each
+side of the screen: `xsetwacom --get "<stylus>" Area` then shows an area
+smaller than the screen, and the pen lands further from the centre than
+the hand does. Arcen's pen reports exact screen positions, so any such area
+scales them. Set the margins to 0 in Flame's input-device preferences, or run
+`xsetwacom set "<stylus>" ResetArea`; Flame may apply the margin again while
+it runs.
 
 ## Native tablet: one path
 

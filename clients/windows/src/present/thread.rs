@@ -111,6 +111,9 @@ struct Shared {
     scrgb_fallback: AtomicBool,
     visible: AtomicBool,
     presented_any: AtomicBool,
+    /// DWM's composition path of the last presents that had statistics, as
+    /// [`composition_code`]; zero until one did.
+    composition: AtomicU8,
     mode: Mutex<Option<PresentMode>>,
     events: Mutex<Vec<PresenterEvent>>,
 }
@@ -252,7 +255,12 @@ struct PathWatch {
 impl PathWatch {
     const EVERY: u32 = 60;
 
-    fn after_present(&mut self, swapchain: &VideoSwapchain, timing: PresentTiming) {
+    fn after_present(
+        &mut self,
+        swapchain: &VideoSwapchain,
+        timing: PresentTiming,
+        published: &AtomicU8,
+    ) {
         self.presents = self.presents.wrapping_add(1);
         if self.presents % Self::EVERY != 1 {
             return;
@@ -263,6 +271,7 @@ impl PathWatch {
             // unsupported: no reading.
             return;
         }
+        published.store(composition_code(path), Ordering::Relaxed);
         let name = reading.split(" (").next().unwrap_or_default().to_owned();
         if self.last.as_deref() != Some(name.as_str()) {
             tracing::info!(
@@ -279,6 +288,15 @@ impl PathWatch {
 
 // SAFETY: see `Owned`.
 unsafe impl Send for Owned {}
+
+const fn composition_code(path: super::depth::CompositionPath) -> u8 {
+    use super::depth::CompositionPath;
+    match path {
+        CompositionPath::Unknown => 0,
+        CompositionPath::Composed => 1,
+        CompositionPath::Direct => 2,
+    }
+}
 
 const fn timing_code(timing: PresentTiming) -> u8 {
     match timing {
@@ -404,6 +422,18 @@ impl PresenterHandle {
         *lock(&self.shared.mode)
     }
 
+    /// How DWM showed the last presents it had statistics for; unknown
+    /// until it had some.
+    #[must_use]
+    pub fn composition(&self) -> super::depth::CompositionPath {
+        use super::depth::CompositionPath;
+        match self.shared.composition.load(Ordering::Relaxed) {
+            1 => CompositionPath::Composed,
+            2 => CompositionPath::Direct,
+            _ => CompositionPath::Unknown,
+        }
+    }
+
     /// Events since the last call.
     #[must_use]
     pub fn take_events(&self) -> Vec<PresenterEvent> {
@@ -434,6 +464,7 @@ impl PresenterThread {
             scrgb_fallback: AtomicBool::new(false),
             visible: AtomicBool::new(true),
             presented_any: AtomicBool::new(false),
+            composition: AtomicU8::new(0),
             mode: Mutex::new(None),
             events: Mutex::new(Vec::new()),
         });
@@ -623,7 +654,9 @@ fn run(mut owned: Owned, shared: &Shared) {
             Ok(_) => {
                 note_in_flight(&owned, shared);
                 shared.presented_any.store(true, Ordering::Relaxed);
-                owned.path.after_present(&owned.swapchain, shared.timing());
+                owned
+                    .path
+                    .after_present(&owned.swapchain, shared.timing(), &shared.composition);
                 shared.counters.note_present(represent, arrival);
             }
             Err(error) => {

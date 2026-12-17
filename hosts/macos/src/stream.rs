@@ -966,7 +966,7 @@ where
 }
 
 /// What an incoming message means for the stream loop.
-enum Incoming {
+pub(crate) enum Incoming {
     /// Handled; keep streaming.
     Continue,
     /// Transport path signal injected by a split service relay.
@@ -1165,7 +1165,7 @@ async fn take_keymap_notice(
 /// feature, not its desktop, so unsupported kinds are counted by name rather
 /// than ending the session — counting is what makes the gap visible instead of
 /// silent.
-fn handle_incoming(
+pub(crate) fn handle_incoming(
     message: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
     stats: &mut StreamStats,
     clipboard: Option<(
@@ -1231,7 +1231,12 @@ fn handle_incoming(
             }
             Ok(Incoming::Continue)
         }
-        Some(Ok(Message::Close(_))) | None => Ok(Incoming::PeerLeft),
+        Some(Ok(Message::Close(_))) => Ok(Incoming::PeerLeft),
+        // A Deck that left in order sent its close record; a stream that just
+        // ends is a Deck that crashed or went silent (as the Linux Pier reads it).
+        None => Err(StreamError::PeerGone(
+            "the connection ended without a close record".to_owned(),
+        )),
         Some(Ok(Message::Binary(bytes))) => {
             match dispatch_binary(&bytes, reassembler.zip(worker), microphone) {
                 BinaryOutcome::Handled => {}
@@ -2069,6 +2074,21 @@ impl HealthStatsReporter {
             transition: observation.transition,
         }
     }
+}
+
+/// The session's committed health for the network service
+/// (`AgentMessage::CommittedHealth`), sent on every health tick beside the
+/// Deck's `health_stats`: the same state the session's `HEALTH_*` transitions
+/// and its own `HEALTH_SNAPSHOT` report, so the service's minute snapshot is
+/// the worst of them (`ServiceHealth`) and not a second judgement. The
+/// service consumes it; it never reaches the Deck. `None` while the session
+/// has not settled on a state: that says nothing, so nothing is sent.
+fn committed_health_message(state: Option<arcen_telemetry::HealthState>) -> Option<String> {
+    let committed = state?;
+    serde_json::to_string(&arcen_session::agent_relay::AgentMessage::CommittedHealth {
+        committed: Some(committed),
+    })
+    .ok()
 }
 
 /// Logs a committed health state change (`HEALTH_OK`, `HEALTH_DEGRADED`,
@@ -2920,6 +2940,12 @@ pub async fn stream(
                         enqueue(&priority, Message::Text(text)).await?;
                         stats.health_stats_sent += 1;
                     }
+                    // Best effort and never waiting: the next tick says it
+                    // again, and a service-only metric must not hold the
+                    // session loop behind a full lane.
+                    if let Some(text) = committed_health_message(health_stats.committed().state) {
+                        let _ = priority.try_send(Message::Text(text));
+                    }
                     continue;
                 }
                 _ = health_tick.tick() => {
@@ -3762,6 +3788,12 @@ pub async fn stream_multi(
                     if let Ok(text) = serde_json::to_string(&report.message) {
                         enqueue(&priority, Message::Text(text)).await?;
                         stats.health_stats_sent += 1;
+                    }
+                    // Best effort and never waiting: the next tick says it
+                    // again, and a service-only metric must not hold the
+                    // session loop behind a full lane.
+                    if let Some(text) = committed_health_message(health_stats.committed().state) {
+                        let _ = priority.try_send(Message::Text(text));
                     }
                     continue;
                 }
@@ -6108,6 +6140,20 @@ fn read_clipboard_offer(text: &str) -> Option<arcen_protocol::messages::Clipboar
 #[cfg(test)]
 mod tests {
     #[test]
+    fn committed_health_is_sent_only_once_the_session_has_settled() {
+        use arcen_session::agent_relay::AgentMessage;
+        assert_eq!(super::committed_health_message(None), None);
+        let text = super::committed_health_message(Some(arcen_telemetry::HealthState::Critical))
+            .expect("a settled state is sent");
+        assert_eq!(
+            serde_json::from_str::<AgentMessage>(&text).expect("decodes"),
+            AgentMessage::CommittedHealth {
+                committed: Some(arcen_telemetry::HealthState::Critical)
+            }
+        );
+    }
+
+    #[test]
     fn each_display_reports_its_own_rate_and_a_busy_one_that_falls_behind_is_named() {
         let first = arcen_media::SessionMonitorId::new(1).expect("id");
         let second = arcen_media::SessionMonitorId::new(2).expect("id");
@@ -7708,6 +7754,22 @@ mod tests {
         }
         assert!(result.is_err(), "the sink was supposed to fail");
         assert_eq!(sent, 3, "the three delivered packets must still be counted");
+    }
+
+    #[test]
+    fn a_close_frame_is_a_departure_and_a_vanished_connection_is_not() {
+        let mut stats = StreamStats::default();
+        let mut incoming =
+            |message| handle_incoming(message, &mut stats, None, None, None, None, None, None);
+        assert!(matches!(
+            incoming(Some(Ok(Message::Close(None)))),
+            Ok(Incoming::PeerLeft)
+        ));
+        let lost = incoming(None).err().expect("no close frame is a lost Deck");
+        assert_eq!(
+            lost.end_cause(),
+            arcen_session::console_session::stream_end::StreamEndCause::PeerGone
+        );
     }
 
     #[test]

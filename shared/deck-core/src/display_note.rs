@@ -105,6 +105,11 @@ pub fn served_layout_note(
     if report.matches() {
         return None;
     }
+    if report.sign_in_surface {
+        return Some(
+            "The host is showing its sign-in screen on its existing display, so it could not match your layout.",
+        );
+    }
     if report.host_kept_layout {
         return Some("This desktop keeps its own layout; your displays show it as it is.");
     }
@@ -198,6 +203,7 @@ mod tests {
             requested: 2,
             served: 2,
             host_kept_layout: false,
+            sign_in_surface: false,
             streams: Vec::new(),
             mismatches: Vec::new(),
         };
@@ -213,6 +219,9 @@ mod tests {
                 "The host couldn\u{2019}t match your display sizes; the picture is scaled to fit."
             )
         );
+        report.sign_in_surface = true;
+        assert!(served_layout_note(&report).is_some_and(|note| note.contains("sign-in screen")));
+        report.sign_in_surface = false;
         report.host_kept_layout = true;
         assert_eq!(
             served_layout_note(&report),
@@ -240,6 +249,7 @@ mod tests {
             requested: 3,
             served: 2,
             host_kept_layout: false,
+            sign_in_surface: false,
             streams: Vec::new(),
             mismatches: vec![LayoutMismatch::Omitted {
                 display: "c".into(),

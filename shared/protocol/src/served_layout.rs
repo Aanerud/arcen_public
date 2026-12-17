@@ -279,6 +279,10 @@ pub struct ServedLayoutReport {
     /// The host keeps its desktop's own layout (`fixed_topology`): each
     /// display is shown as it is, and the differences below are expected.
     pub host_kept_layout: bool,
+    /// The host serves its sign-in or lock screen on the display it already
+    /// has (the hello's `login_window`), so it cannot make the displays the
+    /// Deck asked for.
+    pub sign_in_surface: bool,
     /// The size each decoded stream must have.
     pub streams: Vec<ExpectedStream>,
     /// Every difference, in request order. Empty: the request was served
@@ -315,6 +319,9 @@ impl ServedLayoutReport {
                 " stream[{id}]={}",
                 size([stream.width_px, stream.height_px])
             ));
+        }
+        if self.sign_in_surface && !self.matches() {
+            line.push_str(" reason=sign_in_surface");
         }
         for mismatch in &self.mismatches {
             line.push_str(&format!(" [{mismatch}]"));
@@ -363,6 +370,12 @@ impl ServedLayoutReport {
 /// Compares the layout `hello` serves with `request`.
 #[must_use]
 pub fn served_layout(request: &LayoutRequest, hello: &ServerHelloMsg) -> ServedLayoutReport {
+    let mut report = compare_layout(request, hello);
+    report.sign_in_surface = hello.login_window;
+    report
+}
+
+fn compare_layout(request: &LayoutRequest, hello: &ServerHelloMsg) -> ServedLayoutReport {
     match request {
         LayoutRequest::Single {
             width_px,
@@ -384,6 +397,7 @@ fn single(width_px: u32, height_px: u32, hello: &ServerHelloMsg) -> ServedLayout
         requested: 1,
         served: 1,
         host_kept_layout,
+        sign_in_surface: false,
         streams: vec![ExpectedStream {
             session_monitor_id: None,
             width_px: served[0],
@@ -403,6 +417,7 @@ fn monitors(topology: &RequestedMonitorTopologyMsg, hello: &ServerHelloMsg) -> S
         requested: requested.len(),
         served: 1,
         host_kept_layout,
+        sign_in_surface: false,
         streams: vec![ExpectedStream {
             session_monitor_id: None,
             width_px: hello.screen_width,
@@ -488,6 +503,7 @@ fn monitors(topology: &RequestedMonitorTopologyMsg, hello: &ServerHelloMsg) -> S
         requested: requested.len(),
         served: applied.len(),
         host_kept_layout,
+        sign_in_surface: false,
         streams: applied
             .iter()
             .map(|shown| ExpectedStream {
@@ -986,6 +1002,27 @@ mod tests {
         assert!(report.host_kept_layout);
         assert!(!report.matches());
         assert!(report.summary().contains("verdict=host_layout_kept"));
+    }
+
+    #[test]
+    fn a_sign_in_surface_is_named_when_it_cannot_match_the_request() {
+        let request = LayoutRequest::Single {
+            width_px: 1800,
+            height_px: 1130,
+        };
+        let mut locked = hello(1800, 1012);
+        locked.login_window = true;
+        let report = served_layout(&request, &locked);
+        assert!(report.sign_in_surface);
+        assert!(report.summary().contains("verdict=mismatch"));
+        assert!(report.summary().contains("reason=sign_in_surface"));
+        let desktop = served_layout(&request, &hello(1800, 1012));
+        assert!(!desktop.sign_in_surface);
+        assert!(!desktop.summary().contains("sign_in_surface"));
+        locked.screen_height = 1130;
+        assert!(!served_layout(&request, &locked)
+            .summary()
+            .contains("sign_in_surface"));
     }
 
     #[test]

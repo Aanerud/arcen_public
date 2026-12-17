@@ -127,7 +127,7 @@ fn cross_component_fixture_freezes_state_and_physical_endpoints() {
                 delta_x: event["delta_x"].as_i64().unwrap(),
                 delta_y: event["delta_y"].as_i64().unwrap(),
                 unit: match event["unit"].as_str() {
-                    Some("point") => ScrollUnit::Point,
+                    Some("pixel") => ScrollUnit::Pixel,
                     _ => ScrollUnit::Line,
                 },
                 phase: match event["phase"].as_str() {
@@ -262,6 +262,21 @@ fn button_edges_require_the_latest_authoritative_position() {
     ));
     assert_eq!(state.last_sequence(), 1);
 
+    assert_eq!(
+        state.apply(
+            &regions,
+            RegionInputEvent::PointerButton {
+                generation: regions.generation(),
+                position: position(60, 120),
+                button: 6,
+                pressed: true,
+                sequence: 2,
+            }
+        ),
+        Err(RegionInputStateError::UnsupportedButton(6))
+    );
+    assert_eq!(state.last_sequence(), 1);
+    assert_eq!(state.held_buttons().count(), 0);
     state
         .apply(
             &regions,

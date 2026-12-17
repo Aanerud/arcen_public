@@ -294,6 +294,7 @@ pub(crate) use super::video_layer_status::*;
 use arcen_media::presentation::{
     FramePacer, FramePacerCounters, FramePacerDropReason, FramePacerRefresh, NewestPresentDepth,
 };
+use arcen_media::refine::hub::{ReadbackRequest, RefineReadbackTicket};
 use arcen_media::video::PresentTiming;
 use block2::RcBlock;
 use objc2::rc::{autoreleasepool, Retained};
@@ -309,11 +310,11 @@ use objc2_core_video::{
 };
 use objc2_foundation::{MainThreadMarker, NSNumber, NSString};
 use objc2_metal::{
-    MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue,
-    MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable, MTLLibrary, MTLLoadAction,
-    MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor,
-    MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLResourceOptions, MTLStoreAction,
-    MTLTexture,
+    MTLBuffer, MTLClearColor, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable, MTLLibrary,
+    MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
+    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState,
+    MTLResourceOptions, MTLStoreAction, MTLTexture,
 };
 use objc2_quartz_core::{
     kCAFilterLinear, kCAFilterNearest, kCAFilterTrilinear, kCAGravityResize, CAEDRMetadata,
@@ -975,8 +976,9 @@ pub struct DedicatedVideoLayer {
 /// What a refined frame's command buffer must keep alive and report.
 struct RefineInFlight {
     tag: RefineFrameTag,
-    readbacks: Vec<(
-        arcen_media::refine::hub::ReadbackRequest,
+    readback: Option<(
+        RefineReadbackTicket,
+        ReadbackRequest,
         Retained<ProtocolObject<dyn MTLBuffer>>,
     )>,
     _keep: Vec<Retained<ProtocolObject<dyn MTLBuffer>>>,
@@ -1538,8 +1540,10 @@ impl DedicatedVideoLayer {
             matches
         });
         let mut refine_work = super::refine_overlay::OverlayWork::default();
-        let refine_active = refine_tag
-            .is_some_and(|tag| tag.hub.compose(&mut refine_work, tag.monitor_id, tag.fence));
+        let (refine_active, refine_ticket) = refine_tag.map_or((false, None), |tag| {
+            tag.hub
+                .compose_tracked(&mut refine_work, tag.monitor_id, tag.fence)
+        });
         self.refine_composed = refine_tag.is_some();
         let mut refine_keep = Vec::new();
         if refine_tag.is_some() && self.refine.is_none() {
@@ -1617,10 +1621,13 @@ impl DedicatedVideoLayer {
         // Verification levels 2 and 3: the overlay itself, or an unscaled
         // composite drawn exactly as the drawable was, read back after the
         // GPU finished.
-        let mut refine_readbacks = Vec::new();
+        let mut refine_readback = None;
         let mut refine_textures = Vec::new();
         if refined {
-            for request in std::mem::take(&mut refine_work.readbacks) {
+            for (request, ticket) in std::mem::take(&mut refine_work.readbacks)
+                .into_iter()
+                .zip(refine_ticket)
+            {
                 if !super::refine_overlay::inside(&request.blocks, source_grid) {
                     continue;
                 }
@@ -1674,9 +1681,11 @@ impl DedicatedVideoLayer {
                     &source,
                     &request,
                 ) {
-                    refine_readbacks.push((request, buffer));
+                    refine_readback = Some((ticket, request, buffer));
                 }
             }
+        } else {
+            drop(refine_ticket);
         }
         let drawable_for_present: &ProtocolObject<dyn MTLDrawable> =
             ProtocolObject::from_ref(&*drawable);
@@ -1706,16 +1715,16 @@ impl DedicatedVideoLayer {
         let refine_in_flight =
             Arc::new(Mutex::new(refine_tag.cloned().map(|tag| RefineInFlight {
                 tag,
-                readbacks: refine_readbacks,
+                readback: refine_readback,
                 _keep: refine_keep,
                 _textures: refine_textures,
             })));
         let completion = RcBlock::new(
-            move |_buffer: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                retained_frame
-                    .lock()
-                    .expect("retained frame poisoned")
-                    .take();
+            move |buffer: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+                drop(match retained_frame.lock() {
+                    Ok(mut frame) => frame.take(),
+                    Err(poisoned) => poisoned.into_inner().take(),
+                });
                 // The frame carrying this fence is on its way to the glass:
                 // report it, then deliver any readback (ADR 0016 R4).
                 let in_flight = refine_in_flight
@@ -1723,12 +1732,15 @@ impl DedicatedVideoLayer {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .take();
                 if let Some(in_flight) = in_flight {
+                    // SAFETY: Metal passes the live command buffer invoking this handler.
+                    if unsafe { buffer.as_ref() }.status() != MTLCommandBufferStatus::Completed {
+                        return;
+                    }
                     let tag = &in_flight.tag;
                     tag.hub.presented(tag.monitor_id, tag.fence);
-                    for (request, buffer) in &in_flight.readbacks {
-                        let result =
-                            super::refine_overlay::readback_result(request.clone(), buffer);
-                        let _ = tag.hub.complete_readback(&result);
+                    if let Some((ticket, request, buffer)) = in_flight.readback {
+                        let result = super::refine_overlay::readback_result(request, &buffer);
+                        let _ = ticket.complete(&result);
                     }
                 }
             },

@@ -242,6 +242,35 @@ fn a_pointer_sample_emits_one_edge_per_changed_button_after_placing_the_pointer(
 }
 
 #[test]
+fn all_five_buttons_hold_and_release_without_repeating_an_edge() {
+    let regions = regions();
+    let mut emitter = RegionInputEmitter::new();
+    let held = emitter
+        .pointer_sample(
+            &regions,
+            position(1, 60, 60),
+            &[
+                (1, true),
+                (2, true),
+                (3, true),
+                (4, true),
+                (5, true),
+                (5, true),
+            ],
+            9_000,
+        )
+        .unwrap();
+    assert_eq!(held.len(), 6, "enter plus five distinct presses");
+    assert_eq!(
+        emitter.state().held_buttons().collect::<Vec<_>>(),
+        vec![1, 2, 3, 4, 5]
+    );
+    let released = emitter.release_all();
+    assert_eq!(released.buttons, vec![1, 2, 3, 4, 5]);
+    assert_eq!(emitter.state().held_buttons().count(), 0);
+}
+
+#[test]
 fn a_button_at_the_latest_position_never_moves_the_pointer() {
     let regions = regions();
     let mut emitter = RegionInputEmitter::new();

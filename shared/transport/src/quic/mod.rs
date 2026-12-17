@@ -118,13 +118,13 @@ pub use priority::{
     write_priority_frame,
 };
 pub use session_lanes::{
-    ADMISSION_DEADLINE_CLOSE_REASON, ControlLaneEnd, LaneGrantError, LaneRecoveryStep,
+    ADMISSION_DEADLINE_CLOSE_REASON, ControlEnd, ControlLaneEnd, LaneGrantError, LaneRecoveryStep,
     LaneSenderSlot, LaneTerminal, LaneWriteOutcome, LocalLaneWriter, PeerLaneEvent, PeerLaneReader,
     SESSION_CONTROL_LINGER, SESSION_LINGER_CAPACITY, SESSION_LINGER_DISCARD_BYTES, SessionLane,
     SessionLaneReader, SessionLaneSetupError, SessionLaneSocket, accept_attachment,
-    accept_session_lanes, closed_in_order, connect_session_lanes, control_lane_end,
-    follow_lane_exit, grant_attachment, lane_terminal, next_attachment_generation, preauth_end,
-    session_record_bytes,
+    accept_session_lanes, closed_in_order, connect_session_lanes, control_exit_detail,
+    control_lane_end, follow_lane_exit, grant_attachment, lane_terminal,
+    next_attachment_generation, preauth_end, session_record_bytes,
 };
 #[cfg(feature = "session-message")]
 pub use session_message::{

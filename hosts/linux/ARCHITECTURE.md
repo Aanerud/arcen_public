@@ -224,10 +224,10 @@ XFixes, hands them to the shared `arcen_input::cursor::HostCursor` and sends
 
 ## Region-scoped input
 
-Committed Match My Layout attachments require input protocol v4 and mutual
+Committed Match My Layout attachments require input protocol v5 and mutual
 `input_capabilities.region_input = available`. Linux advertises that capability
 only when the attachment has successfully constructed its shared region
-adapter and native uinput backend; a client lacking the same v4 capability is
+adapter and native input backend; a client lacking the same capability is
 disconnected during `ClientHello`.
 
 `RegionPointer*` and `RegionPenEvent` messages remain in region-local logical
@@ -237,6 +237,34 @@ coordinates through shared decoding and `RegionInputState` validation inside
 applied pixel index into the dedicated Xorg virtual raster axes. Legacy `mouse_move`, `mouse_button`,
 `mouse_move_relative`, `mouse_scroll`, and `pen_event` DTOs are rejected
 whenever that adapter is active; keyboard/reset messages remain separate.
+
+## Scroll, buttons and the input revision
+
+Every Deck must report the current input protocol revision in `ClientHello`
+(`arcen_protocol::messages::require_current_input_protocol`); any other
+revision is closed with the mismatch reason before input is accepted. The
+shared `arcen_input::host_scroll::HostScrollTranslator` does the one
+conversion for both wires (the single-display `mouse_scroll` and the region
+wire), so equal canonical travel injects equal totals; `input/edges.rs::LinuxScroll`
+adds only the native legacy detents. Line and wheel travel are 120 units per
+notch. The hello's `pixel_scroll` is `Emulated`, stated only where an injector
+exists: a continuous pixel takes the wheel fallback of one high-resolution
+unit per pixel, fractions kept below a unit, and the application's scroll
+distance stays the OS wheel policy's. This Pier never offers native pixels, and
+a native-pixel result is refused rather than cast to wheel units. Fractions are
+cleared when a gesture begins, ends or is cancelled, on a unit switch, a region
+or monitor switch, topology replacement and reset; a rejected sample changes
+nothing. A phase-only or sub-unit sample injects nothing and warps nothing,
+on both providers and in absolute mode; a Wayland session sends `finish` only
+for a continuous sequence it began, as a separate command after any travel of
+the ending sample, and also when a new gesture begins, a region is crossed, or
+input is reset or dropped while one is open. The hello offers input only
+where the attachment has an injector (`session::handshake::offer_injected_input`):
+then pointer and key facts, a pinch as an emulated
+Control + wheel shortcut with the other gestures refused, back and
+forward buttons (`BTN_SIDE`, `BTN_EXTRA`) on the same uinput device and Mutter
+`NotifyPointerButton` path as the three standard buttons, and the pixel
+fallback; pen support comes from the typed pen facts only.
 
 ## Typed pen/tablet input
 

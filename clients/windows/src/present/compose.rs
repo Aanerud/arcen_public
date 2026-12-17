@@ -16,6 +16,9 @@ use arcen_deck_core::present::confirmation::{
     PresentConfirmation, PresentStatistics, confirm_present,
 };
 use arcen_media::refine::compositor::{OverlayWork, composites_over, inside, needs_composite};
+use arcen_media::refine::hub::RefineReadbackTicket;
+#[cfg(test)]
+use arcen_media::refine::hub::{ReadbackRequest, ReadbackResult};
 use arcen_media::refine::tile::RefineGrid;
 use arcen_media::video::present::{VideoColorContract, VideoUniform};
 use std::collections::VecDeque;
@@ -52,7 +55,7 @@ struct InFlight {
     /// When it was presented ([`FrameComposer::submitted`]).
     presented_at: Option<Instant>,
     tag: Option<RefineFrameTag>,
-    readbacks: Vec<PendingReadback>,
+    readbacks: Vec<(PendingReadback, RefineReadbackTicket)>,
     _keep: Vec<ID3D11Texture2D>,
 }
 
@@ -65,6 +68,11 @@ pub struct FrameComposer {
     /// Pictures from the decoder's own device (`super::handover`).
     reads: SharedReads,
     pub refine_refusals: u64,
+    #[cfg(test)]
+    pub(super) encode_readback:
+        fn(&Gpu, &ID3D11Texture2D, ReadbackRequest) -> Result<PendingReadback>,
+    #[cfg(test)]
+    pub(super) complete_readback: fn(PendingReadback, &Gpu) -> Result<ReadbackResult>,
 }
 
 /// Whether a generation's tiles may be composited over this frame (the
@@ -91,6 +99,10 @@ impl FrameComposer {
             scratch: None,
             reads: SharedReads::default(),
             refine_refusals: 0,
+            #[cfg(test)]
+            encode_readback: D3d11RefineOverlay::encode_readback,
+            #[cfg(test)]
+            complete_readback: PendingReadback::complete,
         })
     }
 
@@ -141,7 +153,10 @@ impl FrameComposer {
             ok
         });
         let mut work = OverlayWork::default();
-        let active = tag.is_some_and(|tag| tag.hub.compose(&mut work, tag.monitor_id, tag.fence));
+        let (active, mut ticket) = tag.map_or((false, None), |tag| {
+            tag.hub
+                .compose_tracked(&mut work, tag.monitor_id, tag.fence)
+        });
         let domain = tag.and_then(|tag| {
             tag.hub.contract(tag.monitor_id).map(|bytes| {
                 if bytes.domain == arcen_protocol::refine::RefineDomain::YCbCr.wire() {
@@ -215,8 +230,14 @@ impl FrameComposer {
                         None => continue,
                     }
                 };
-                if let Ok(pending) = D3d11RefineOverlay::encode_readback(gpu, &source, request) {
-                    readbacks.push(pending);
+                #[cfg(not(test))]
+                let encode_readback = D3d11RefineOverlay::encode_readback;
+                #[cfg(test)]
+                let encode_readback = self.encode_readback;
+                if let Ok(pending) = encode_readback(gpu, &source, request)
+                    && let Some(ticket) = ticket.take()
+                {
+                    readbacks.push((pending, ticket));
                 }
             }
         }
@@ -288,9 +309,13 @@ impl FrameComposer {
             };
             if let Some(tag) = done.tag {
                 tag.hub.presented(tag.monitor_id, tag.fence);
-                for pending in done.readbacks {
-                    if let Ok(result) = pending.complete(gpu) {
-                        let _ = tag.hub.complete_readback(&result);
+                for (pending, ticket) in done.readbacks {
+                    #[cfg(not(test))]
+                    let complete_readback = PendingReadback::complete;
+                    #[cfg(test)]
+                    let complete_readback = self.complete_readback;
+                    if let Ok(result) = complete_readback(pending, gpu) {
+                        let _ = ticket.complete(&result);
                     }
                 }
             }

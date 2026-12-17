@@ -49,6 +49,17 @@ Grading is precision and chroma resolution, not a wider gamut. HDR is a
 different transfer, and is claimed only when the captured display reports
 headroom above SDR white. See `STREAMING.md`, "Four pipelines".
 
+## The session's agent starts when a Deck needs it
+
+launchd holds a new login session's `RunAtLoad`/`KeepAlive` agents while that
+session's `gui/<uid>` domain is in on-demand-only mode, about 60 s after
+login (`pending spawn, domain in on-demand-only mode: pier.arcen.tech.agent`,
+then `exiting ondemand mode`; measured on a lab Mac, #965). An event still starts
+one: the agent's `LaunchEvents` match `AGENT_WAKE_NOTIFICATION`, and the
+service posts it (`service::wake_agents`) whenever a Deck waits for the
+console session's agent, and while it follows a streamed sign-in. Keep both
+sides; without them a remote-first sign-in waits a minute for its desktop.
+
 ## Structured logging is how latency is proven
 
 The Pier emits the same schema-validated lifecycle records the Linux host does,

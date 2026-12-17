@@ -6,6 +6,83 @@ All notable changes to Arcen are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.24.2] — 2026-12-17
+
+A fixes release. Scrolling, gestures and display colour now agree across every
+Pier and Deck, the first key of a connection reaches a GNOME Wayland desktop,
+a Mac signed in remotely lands in its desktop instead of Home, and a Pier's
+log says which side ended each connection.
+
+### Windows Pier
+
+- Small scroll movements add up instead of rounding up on every event, and lifting your fingers no longer adds a vertical step.
+- A Windows host with required or pinned desk privacy now refuses new sign-ins because it cannot confirm protection before sign-in or block local pen and touch input.
+- With the default privacy setting you can still connect, but the Deck warns that someone at the desk may see or control the session.
+- Match My Layout with HDR on a wide-plus-portrait arrangement starts several seconds sooner.
+- An image copied in Paint or another Windows app reaches the Deck with its pixels in place.
+
+### Linux Pier
+
+- A small trackpad movement no longer turns into a large jump in Match My Layout.
+- On a joined GNOME Wayland desktop the host compares the displays before and after your connection without changing the layout.
+- The host distinguishes a confirmed sign-out from a service stop or shutdown in the session log.
+- With required desk privacy, the host refuses to start a new desktop through the login screen if it cannot confirm protection before sign-in.
+- `install-arcen-pier --check` reads `pier.json` once, so its desktop decision and USB preview always describe the same file.
+- The first key of a connection now reaches the focused app on a GNOME Wayland desktop.
+- Pinch and Control-scroll zoom reach Wayland apps as zoom instead of plain scrolling.
+- With Match My Layout on a shared Xorg desktop, a sign-in that arrives while the previous layout is still being restored counts every display. When the layout does not settle, the Deck shows the host's reason and you can retry.
+- The note about an eight-bit shared desktop no longer tells you to sign out.
+
+### macOS Pier
+
+- Match My Layout tells you when a display's required colour format cannot be served.
+- The service reports the worst health recorded by its active sessions.
+- Update the service and desktop agent together so they can exchange health reports.
+- The preview refuses connections that require desk privacy because it cannot confirm that every local input device is blocked.
+- A restarted host leaves a time zone you set after an interrupted session alone.
+- The host records when its service stops and when a stopped desktop agent interrupts a stream.
+- Fast user switching is not supported. When the Mac's console records still disagree after a switch, the preview refuses every connection with a clear reason instead of unlocking a session without a Deck; sign the other account out or restart the Mac.
+- After you sign out of the Mac, the preview accepts connections again without a restart.
+- A remote-first sign-in lands in your desktop instead of Home.
+- A Deck that crashes or loses its connection is logged as a lost connection, not a completed session.
+
+### Every Pier
+
+- The Pier's log names which side began closing a connection.
+
+### All Piers and Decks
+
+- Update both ends together: a Deck and Pier that handle scrolling differently now refuse to connect and tell you why.
+- Trackpad gesture support and mouse back and forward buttons now follow what the remote computer can handle.
+- A stalled connection stops accepting input before it can build up a long queue of old actions.
+- A slow optional USB device no longer holds up the desktop while it waits to send a reply.
+- A pending clipboard copy continues as soon as space returns, without waiting for another event.
+
+### Windows Deck
+
+- The picture and pointer now follow the same pixel boundaries when a window is scaled.
+- Stream Statistics shows whether the display preserves ten-bit colour or the output is still unverified.
+- Test Connection and Colour Check help diagnose connection and display problems.
+- Paste as Keystrokes can type clipboard text into a session when the host allows it.
+
+### macOS Deck
+
+- Scrolling follows your Mac's scroll direction, including in secondary windows in Match My Layout.
+- Stream Statistics distinguishes a ten-bit picture from a verified ten-bit display path.
+
+### macOS Deck and Windows Deck
+
+- When a locked Mac cannot match your layout, the Deck says the host is showing its sign-in screen on its existing display.
+
+### Documentation
+
+- The pen guide covers the Flame pointer margin and the Resolve tablet note.
+
+### Known limits
+
+- Linux Pier: with Match My Layout on a shared Xorg desktop, two sign-ins in quick succession can still be served fewer displays than you asked for. Connect again if the Deck shows fewer.
+- Windows Pier: two NVIDIA headless displays take 27–29 seconds to connect, close to the 30-second setup limit, so a slower host may refuse them.
+
 ## [0.24.1] — 2026-12-12
 
 A pen and USB release. The pen works fully again on a Linux desktop with the
@@ -3676,7 +3753,8 @@ exist.
   and SmartScreen prompts.
 - The macOS Pier, a Linux Deck and a Windows Deck do not exist yet.
 
-[Unreleased]: https://github.com/Aanerud/arcen_public/compare/v0.24.1...HEAD
+[Unreleased]: https://github.com/Aanerud/arcen_public/compare/v0.24.2...HEAD
+[0.24.2]: https://github.com/Aanerud/arcen_public/compare/v0.24.1...v0.24.2
 [0.24.1]: https://github.com/Aanerud/arcen_public/compare/v0.24.0...v0.24.1
 [0.24.0]: https://github.com/Aanerud/arcen_public/compare/v0.23.2...v0.24.0
 [0.23.2]: https://github.com/Aanerud/arcen_public/compare/v0.23.1...v0.23.2

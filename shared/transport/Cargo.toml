@@ -26,6 +26,7 @@ quic = [
     "dep:quinn-proto",
     "dep:tokio",
     "dep:tokio-util",
+    "dep:tracing",
 ]
 # A Pier's session socket (`quic::SessionMessageSocket`): the control lane
 # as a Stream and Sink of tungstenite session messages, which the Piers'
@@ -55,6 +56,7 @@ subtle.workspace = true
 time = { version = "0.3.47", default-features = false, features = ["std"], optional = true }
 tokio = { workspace = true, optional = true }
 tokio-util = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
 # The version every Pier and arcen-deck-core already build with.
 tokio-tungstenite = { version = "0.24", default-features = false, optional = true }
 x509-parser.workspace = true
@@ -69,6 +71,8 @@ serde_json.workspace = true
 # this crate or its dependents): used solely to prove the Carrier A
 # `Notify`-based drain suspends rather than busy-polling while idle.
 tokio = { workspace = true, features = ["test-util"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [[example]]
 name = "quic_multi_monitor_carrier_bench"

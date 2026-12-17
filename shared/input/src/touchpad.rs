@@ -59,10 +59,9 @@ impl ContentTransform {
 /// What to send.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TouchpadOutput {
-    /// A precise scroll of `dx`/`dy` window pixels, signed as a wheel's
-    /// (`deck_wheel`): vertical positive up, horizontal positive right. The
-    /// content follows the fingers as the user's touchpad settings make it,
-    /// so a scroll here is the wheel Windows itself would have produced.
+    /// Content translation in window pixels, mapped once to canonical scroll:
+    /// positive vertical up, positive horizontal right. It is not wheel
+    /// travel; an injector may explicitly fall back to wheel emulation.
     Scroll {
         dx: f64,
         dy: f64,
@@ -161,10 +160,21 @@ impl TouchpadTracker {
             self.status,
             ManipulationStatus::Running | ManipulationStatus::Inertia
         );
-        if !moving || !now.scale.is_finite() || !now.x.is_finite() || !now.y.is_finite() {
+        if !moving
+            || !now.scale.is_finite()
+            || now.scale <= 0.0
+            || !now.x.is_finite()
+            || !now.y.is_finite()
+        {
             return out;
         }
         let last = self.last;
+        if !(now.x - last.x).is_finite()
+            || !(now.y - last.y).is_finite()
+            || !(now.scale / last.scale).is_finite()
+        {
+            return out;
+        }
         self.last = now;
         let scaled = last.scale > 0.0 && (now.scale / last.scale - 1.0).abs() > SCALE_EPSILON;
         let inertia = self.status == ManipulationStatus::Inertia;
@@ -188,7 +198,7 @@ impl TouchpadTracker {
         if self.pinched {
             return out;
         }
-        let (dx, dy) = (-(now.x - last.x), now.y - last.y);
+        let (dx, dy) = content_translation_to_scroll(now.x - last.x, now.y - last.y);
         if dx == 0.0 && dy == 0.0 {
             return out;
         }
@@ -219,9 +229,34 @@ impl TouchpadTracker {
     }
 }
 
+/// Canonical direction for content translated right/down by the OS:
+/// negative horizontal and positive vertical scroll.
+#[must_use]
+pub fn content_translation_to_scroll(x: f64, y: f64) -> (f64, f64) {
+    (-x, y)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn right_and_down_content_movement_has_canonical_sign() {
+        assert_eq!(content_translation_to_scroll(2.0, 3.0), (-2.0, 3.0));
+        assert_eq!(content_translation_to_scroll(-2.0, -3.0), (2.0, -3.0));
+        let mut pad = TouchpadTracker::new();
+        pad.status(ManipulationStatus::Running);
+        assert_eq!(
+            pad.content(at(1.0, 2.0, 3.0)),
+            [scroll(-2.0, 3.0, ScrollPhase::Began)]
+        );
+        assert!(pad.content(at(0.0, 10.0, 10.0)).is_empty());
+        assert!(pad.content(at(1.0, f64::NAN, 10.0)).is_empty());
+        assert_eq!(
+            pad.content(at(1.0, 3.0, 3.0)),
+            [scroll(-1.0, 0.0, ScrollPhase::Changed)]
+        );
+    }
 
     fn at(scale: f64, x: f64, y: f64) -> ContentTransform {
         ContentTransform { scale, x, y }

@@ -10,8 +10,75 @@ use arcen_input::keyboard::{
     DeckShortcut, KeyboardCapturePolicy, KeyboardOwner, KeyboardStatus, KeyboardSwitchChord,
     KeyboardSwitchPreset, SendKey, SwitchChordCheck,
 };
+use arcen_protocol::messages::InputCapabilitiesMsg;
 
 use super::wording::{DeckPlatform, chord};
+
+/// One truthful route summary for both Decks' input help. Describes only
+/// what the host does *if the Deck sends* a gesture: no assumption that this
+/// Deck or its current input device can capture one.
+#[must_use]
+pub fn input_route_notices(
+    capabilities: InputCapabilitiesMsg,
+    routes: crate::input::HostInputRoutes,
+) -> Vec<String> {
+    use arcen_protocol::messages::GestureRouteMsg;
+    let mut notices = vec![
+        host_text_route_note(capabilities).to_owned(),
+        crate::input::pixel_scroll_route_note(routes.pixel_scroll).to_owned(),
+    ];
+    for (name, route) in [
+        ("pinch", routes.gestures.magnify),
+        ("rotation", routes.gestures.rotate),
+        ("smart zoom", routes.gestures.smart_zoom),
+        ("swipe", routes.gestures.swipe),
+    ] {
+        let detail = match route {
+            GestureRouteMsg::Native => "native when sent by the Deck",
+            GestureRouteMsg::Emulated if name == "pinch" => {
+                "Control+wheel shortcut when sent by the Deck"
+            }
+            GestureRouteMsg::Emulated => "host shortcut when sent by the Deck",
+            GestureRouteMsg::Refused => "not supported by this host",
+            GestureRouteMsg::Unknown => "not proved by this host",
+        };
+        notices.push(format!("Host {name}: {detail}."));
+    }
+    for (name, button) in [("left", 1), ("middle", 2), ("right", 3)] {
+        if !routes.mouse_buttons.accepts(button) {
+            notices.push(format!("Host {name} mouse button: not offered."));
+        }
+    }
+    if !routes.mouse_buttons.accepts(4) || !routes.mouse_buttons.accepts(5) {
+        for (name, button) in [("back", 4), ("forward", 5)] {
+            let status = if routes.mouse_buttons.accepts(button) {
+                "available"
+            } else {
+                "not offered"
+            };
+            notices.push(format!("Host {name} mouse button: {status}."));
+        }
+    }
+    notices
+}
+
+/// What the host can do with the Deck's committed text. This is separate
+/// from key events and from the Deck's local keyboard capture permission.
+#[must_use]
+pub fn host_text_route_note(capabilities: InputCapabilitiesMsg) -> &'static str {
+    let text = crate::input::host_text_truth(capabilities);
+    match (text.text_commit, text.unicode) {
+        (true, true) => {
+            "The remote computer accepts committed text, including characters outside its keyboard layout."
+        }
+        (true, false) => {
+            "The remote computer accepts committed text when its keyboard layout can type it."
+        }
+        _ => {
+            "The remote computer does not offer committed text; key events use its keyboard layout."
+        }
+    }
+}
 
 /// The keyboard switch's chord as this Deck spells it: "Ctrl+Alt+Home" on a
 /// PC, "Control-Option-Home" on a Mac.
@@ -432,35 +499,247 @@ pub fn render_keyboard_shortcuts(
     switch: KeyboardSwitchChord,
     open: &mut bool,
 ) {
+    render_keyboard_shortcuts_with_notices(ctx, platform, capture, switch, &[], open);
+}
+
+const KEYBOARD_SHORTCUTS_WINDOW: &str = "keyboard_shortcuts_window";
+
+/// The room a Help window may take: the screen less its title bar and
+/// margins, and the share of it a section of notes may take.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct NoticeRoom {
+    width: f32,
+    body_height: f32,
+    notes_height: f32,
+}
+
+impl NoticeRoom {
+    fn of(screen: egui::Rect) -> Self {
+        let body_height = (screen.height() - 70.0).max(60.0);
+        Self {
+            width: (screen.width() - 40.0).clamp(160.0, 440.0),
+            body_height,
+            notes_height: (body_height * 0.4).clamp(24.0, 180.0),
+        }
+    }
+}
+
+/// [`render_keyboard_shortcuts`] with what this host does with the Deck's
+/// input (`notices`, from [`input_route_notices`]) above the shortcuts:
+/// wrapped, in a height-bounded scrollable section of its own, inside a
+/// window that never grows beyond the screen, so the shortcuts stay
+/// reachable by scrolling in a small window. With no notices the window is exactly [`render_keyboard_shortcuts`].
+pub fn render_keyboard_shortcuts_with_notices(
+    ctx: &egui::Context,
+    platform: DeckPlatform,
+    capture: bool,
+    switch: KeyboardSwitchChord,
+    notices: &[String],
+    open: &mut bool,
+) {
     if !*open {
         return;
     }
-    egui::Window::new("Keyboard Shortcuts")
+    let window = egui::Window::new("Keyboard Shortcuts")
+        .id(egui::Id::new(KEYBOARD_SHORTCUTS_WINDOW))
         .open(open)
         .collapsible(false)
         .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .show(ctx, |ui| {
-            for (title, rows) in keyboard_shortcut_sheet(platform, capture, switch) {
-                ui.add_space(6.0);
-                ui.label(egui::RichText::new(title).strong());
-                egui::Grid::new(title)
-                    .num_columns(2)
-                    .spacing([18.0, 4.0])
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO);
+    if notices.is_empty() {
+        window.show(ctx, |ui| {
+            paint_shortcut_sheet(ui, platform, capture, switch);
+        });
+        return;
+    }
+    let room = NoticeRoom::of(ctx.content_rect());
+    window.show(ctx, |ui| {
+        ui.set_max_width(room.width);
+        egui::ScrollArea::vertical()
+            .id_salt("keyboard_help_body")
+            .max_height(room.body_height)
+            .show(ui, |ui| {
+                // First, so it is seen without scrolling the long sheet; a
+                // bounded section of its own, then the shortcuts.
+                ui.label(egui::RichText::new("This host's input").strong());
+                egui::ScrollArea::vertical()
+                    .id_salt("keyboard_help_notices")
+                    .max_height(room.notes_height)
                     .show(ui, |ui| {
-                        for row in rows {
-                            ui.label(egui::RichText::new(row.keys).monospace());
-                            ui.label(row.action);
-                            ui.end_row();
+                        for notice in notices {
+                            ui.add(egui::Label::new(notice.as_str()).wrap());
                         }
                     });
-            }
-        });
+                ui.add_space(4.0);
+                ui.separator();
+                paint_shortcut_sheet(ui, platform, capture, switch);
+            });
+    });
+}
+
+fn paint_shortcut_sheet(
+    ui: &mut egui::Ui,
+    platform: DeckPlatform,
+    capture: bool,
+    switch: KeyboardSwitchChord,
+) {
+    for (title, rows) in keyboard_shortcut_sheet(platform, capture, switch) {
+        ui.add_space(6.0);
+        ui.label(egui::RichText::new(title).strong());
+        egui::Grid::new(title)
+            .num_columns(2)
+            .spacing([18.0, 4.0])
+            .show(ui, |ui| {
+                for row in rows {
+                    ui.label(egui::RichText::new(row.keys).monospace());
+                    ui.label(row.action);
+                    ui.end_row();
+                }
+            });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One pass of the window on a `width` x `height` screen: the text drawn
+    /// and the rectangle the window takes.
+    fn pass_on(
+        ctx: &egui::Context,
+        (width, height): (f32, f32),
+        notices: &[String],
+    ) -> (Vec<String>, Option<egui::Rect>) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(width, height),
+            )),
+            focused: true,
+            ..egui::RawInput::default()
+        };
+        let mut open = true;
+        let output = ctx.run_ui(input, |ui| {
+            render_keyboard_shortcuts_with_notices(
+                ui.ctx(),
+                DeckPlatform::Pc,
+                true,
+                KeyboardSwitchChord::DEFAULT,
+                notices,
+                &mut open,
+            );
+        });
+        let text = output
+            .shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+        let area = ctx.memory(|memory| memory.area_rect(egui::Id::new(KEYBOARD_SHORTCUTS_WINDOW)));
+        (text, area)
+    }
+
+    fn settled(screen: (f32, f32), notices: &[String]) -> (Vec<String>, Option<egui::Rect>) {
+        let ctx = egui::Context::default();
+        let _ = pass_on(&ctx, screen, notices);
+        let _ = pass_on(&ctx, screen, notices);
+        pass_on(&ctx, screen, notices)
+    }
+
+    #[test]
+    fn host_notes_appear_only_when_given_and_never_stay_behind() {
+        let notes = vec!["The remote computer accepts committed text.".to_owned()];
+        let (with, _) = settled((1280.0, 800.0), &notes);
+        assert!(
+            with.iter().any(|text| text == "This host's input"),
+            "{with:?}"
+        );
+        assert!(with.iter().any(|text| text.contains("committed text")));
+        // Outside a session there are none: the window is as it always was.
+        let (without, _) = settled((1280.0, 800.0), &[]);
+        assert!(!without.iter().any(|text| text == "This host's input"));
+        assert!(!without.iter().any(|text| text.contains("committed text")));
+        assert!(without.iter().any(|text| text == "Keyboard Shortcuts"));
+    }
+
+    #[test]
+    fn a_small_window_keeps_the_help_inside_the_screen_and_scrollable() {
+        let notes: Vec<String> = (0..12)
+            .map(|index| format!("Host gesture {index}: native when sent by the Deck."))
+            .collect();
+        for screen in [(320.0, 240.0), (240.0, 160.0), (1280.0, 800.0)] {
+            let (text, area) = settled(screen, &notes);
+            let area = area.expect("the window is open");
+            assert!(
+                area.width() <= screen.0 + 0.5 && area.height() <= screen.1 + 0.5,
+                "{screen:?}: {area:?}"
+            );
+            assert!(
+                text.iter().any(|text| text == "Keyboard Shortcuts"),
+                "{screen:?}: the title and its close button stay reachable"
+            );
+        }
+        let room = NoticeRoom::of(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(240.0, 160.0),
+        ));
+        assert!(room.body_height <= 90.0 && room.notes_height <= room.body_height);
+    }
+    use arcen_protocol::messages::{
+        GestureRouteMsg, GestureRoutesMsg, InputCapabilityAvailability, MouseButtonsMsg,
+    };
+
+    #[test]
+    fn route_notices_separate_shortcuts_missing_gestures_and_one_sided_buttons() {
+        let available = InputCapabilityAvailability::Available;
+        let buttons = MouseButtonsMsg {
+            left: available,
+            middle: available,
+            right: available,
+            back: available,
+            ..Default::default()
+        };
+        let routes = crate::input::HostInputRoutes {
+            pixel_scroll: GestureRouteMsg::Emulated,
+            gestures: GestureRoutesMsg {
+                magnify: GestureRouteMsg::Emulated,
+                rotate: GestureRouteMsg::Refused,
+                smart_zoom: GestureRouteMsg::Unknown,
+                swipe: GestureRouteMsg::Native,
+            },
+            mouse_buttons: buttons,
+        };
+        let host = InputCapabilitiesMsg {
+            gestures: available,
+            ..Default::default()
+        };
+        let notices = input_route_notices(host, routes).join(" ");
+        assert!(notices.contains("wheel settings"));
+        assert!(notices.contains("pinch: Control+wheel shortcut"));
+        assert!(notices.contains("rotation: not supported"));
+        assert!(notices.contains("smart zoom: not proved"));
+        assert!(notices.contains("swipe: native when sent by the Deck"));
+        assert!(notices.contains("back mouse button: available"));
+        assert!(notices.contains("forward mouse button: not offered"));
+        assert!(!notices.contains("left mouse button"));
+        let no_text = InputCapabilitiesMsg {
+            text_commit_unicode: available,
+            ..Default::default()
+        };
+        assert!(input_route_notices(no_text, routes)[0].contains("does not offer"));
+    }
+
+    #[test]
+    fn text_route_never_promises_characters_outside_the_advertised_layout() {
+        let mut capabilities = InputCapabilitiesMsg::default();
+        assert!(host_text_route_note(capabilities).contains("does not offer"));
+        capabilities.text_commit = InputCapabilityAvailability::Available;
+        assert!(host_text_route_note(capabilities).contains("when its keyboard layout"));
+        capabilities.text_commit_unicode = InputCapabilityAvailability::Available;
+        assert!(host_text_route_note(capabilities).contains("outside its keyboard layout"));
+    }
 
     #[test]
     fn the_indicator_says_who_has_the_keyboard() {

@@ -602,6 +602,7 @@ fn preflight(options: &Options, plan: Option<InstallPlan>) -> Result<(), String>
 /// the installer stops with the explanation.
 fn detect_desktop(
     options: &Options,
+    existing: desktop::ExistingConfig,
     log: &mut desktop::InstallLog,
 ) -> Result<Option<InstallPlan>, String> {
     if !is_root_prefix(&options.prefix) {
@@ -615,7 +616,6 @@ fn detect_desktop(
         // it either way.
         desktop::PierRuntime::LoaderRefused(_) | desktop::PierRuntime::Unchecked(_) => true,
     };
-    let existing = existing_config(options, log);
     // The Pier refuses to start with a prefix it may not execute from; the
     // installer reports it and runs nothing from it.
     if let Some(refusal) = desktop::compositor_prefix_refusal(&existing) {
@@ -684,7 +684,15 @@ fn existing_config(options: &Options, log: &mut desktop::InstallLog) -> desktop:
     }
     // Read as every other site-file read: no link followed, regular file
     // only, never blocking on a FIFO.
-    match native_tablet::read_site(&path).map(|bytes| bytes.map(String::from_utf8)) {
+    existing_config_from(native_tablet::read_site(&path), &path, log)
+}
+
+fn existing_config_from(
+    site: Result<Option<Vec<u8>>, String>,
+    path: &Path,
+    log: &mut desktop::InstallLog,
+) -> desktop::ExistingConfig {
+    match site.map(|bytes| bytes.map(String::from_utf8)) {
         Ok(Some(Ok(text))) => desktop::parse_existing_config(&text).unwrap_or_else(|error| {
             log.note(format!(
                 "warning: {}: {error}; deciding as for capture.provider = \"auto\"",
@@ -712,11 +720,22 @@ fn existing_config(options: &Options, log: &mut desktop::InstallLog) -> desktop:
 /// The configuration `--check` previews, read once: the packaged template
 /// under `--force` (the site file is not opened) or without a site file,
 /// otherwise one safe read of it (no link followed, regular file only,
-/// never blocking).
-fn config_snapshot(options: &Options) -> Result<String, String> {
+/// never blocking). Preview the same migration and USB edit as the install.
+fn config_snapshot(
+    options: &Options,
+    log: &mut desktop::InstallLog,
+) -> Result<(String, native_tablet::Prospect, desktop::ExistingConfig), String> {
     let path = map_path(&options.prefix, "/etc/arcen/pier.json");
     native_tablet::refuse_non_regular_site(&path)?;
-    native_tablet::kept_config(options.force, || native_tablet::read_site(&path))
+    let site = if options.force {
+        Ok(None)
+    } else {
+        native_tablet::read_site(&path)
+    };
+    let snapshot = native_tablet::kept_config(options.force, || site.clone())?;
+    let usb = native_tablet::prospect(&snapshot, options.native_tablet)?;
+    let existing = existing_config_from(site, &path, log);
+    Ok((snapshot, usb, existing))
 }
 
 /// `--check`: what this host has and what the installer would do. Writes
@@ -726,7 +745,9 @@ fn check(options: &Options) -> Result<(), String> {
         return Err("--check describes this machine and takes no --prefix".to_string());
     }
     let mut log = desktop::InstallLog::default();
-    let plan = detect_desktop(options, &mut log)?;
+    let (snapshot, usb, existing) = config_snapshot(options, &mut log)
+        .map_err(|error| format!("the installer would stop: {error} (nothing was written)"))?;
+    let plan = detect_desktop(options, existing, &mut log)?;
     let (missing, recommended) = missing_commands(plan);
     for absent in &missing {
         println!("missing (required): {absent}");
@@ -734,15 +755,10 @@ fn check(options: &Options) -> Result<(), String> {
     for absent in &recommended {
         println!("missing (recommended): {absent}");
     }
-    let snapshot = config_snapshot(options);
-    let usb = native_tablet::describe(
-        options.native_tablet,
-        options.no_native_tablet_modules,
-        snapshot.as_deref().map_err(String::as_str),
-    );
+    native_tablet::describe(&usb, options.no_native_tablet_modules);
     display_convention::describe(
         matches!(plan, Some(InstallPlan::Xorg { .. })),
-        snapshot.as_deref().ok(),
+        Some(&snapshot),
         &mut log,
     );
     println!();
@@ -762,11 +778,7 @@ fn check(options: &Options) -> Result<(), String> {
         ),
         None => {}
     }
-    if let Err(error) = usb {
-        Err(format!(
-            "the installer would stop: {error} (nothing was written)"
-        ))
-    } else if missing.is_empty() {
+    if missing.is_empty() {
         println!("Nothing was written.");
         Ok(())
     } else {
@@ -1224,11 +1236,16 @@ fn install(options: &Options) -> Result<(), String> {
 fn install_logged(options: &Options, log: &mut desktop::InstallLog) -> Result<(), String> {
     use arcen_session::install_lifecycle::{InstallEvent, InstallTransaction};
     let mut transaction = InstallTransaction::new();
-    let plan = detect_desktop(options, log)?;
-    preflight(options, plan)?;
-    // Decided from the site file's original bytes, before any write or
-    // migration re-serialises it: a file the Pier would refuse stops here.
+    // Check the original bytes and the complete prospective configuration
+    // before probing the desktop or writing any files.
     let usb_decision = native_tablet::decide(options, options.native_tablet)?;
+    let existing = if is_root_prefix(&options.prefix) {
+        existing_config(options, log)
+    } else {
+        desktop::ExistingConfig::default()
+    };
+    let plan = detect_desktop(options, existing, log)?;
+    preflight(options, plan)?;
     transaction
         .apply(InstallEvent::PreflightPassed)
         .map_err(|error| format!("installer transaction: {error}"))?;
@@ -4607,8 +4624,62 @@ mod tests {
     }
 
     #[test]
-    fn an_install_refuses_a_pier_json_the_pier_refuses_before_migrating_it() {
-        let prefix = test_prefix("usb-duplicate-before-migration");
+    fn existing_config_from_interprets_site_bytes_and_warns_on_errors() {
+        use arcen_session::desktop_provider::ProviderPreference;
+
+        let prefix = test_prefix("existing-config-from");
+        fs::create_dir_all(&prefix).unwrap();
+        let path = map_path(&prefix, "/etc/arcen/pier.json");
+        let log_path = prefix.join("install.log");
+        for (site, preference, warning) in [
+            (Ok(None), None, None),
+            (
+                Ok(Some(br#"{"capture":{"provider":"xorg"}}"#.to_vec())),
+                Some(ProviderPreference::Xorg),
+                None,
+            ),
+            (Ok(Some(vec![0xff])), None, Some("utf-8")),
+            (Ok(Some(b"{".to_vec())), None, Some("not valid JSON")),
+            (Err("boom".to_owned()), None, Some("boom")),
+        ] {
+            let mut log = desktop::InstallLog::default();
+            let existing = existing_config_from(site, &path, &mut log);
+            assert_eq!(
+                existing,
+                desktop::ExistingConfig {
+                    preference,
+                    ..Default::default()
+                }
+            );
+            log.append_to(&log_path, "check").unwrap();
+            if let Some(warning) = warning {
+                let text = fs::read_to_string(&log_path).unwrap();
+                let mut notes = text.lines().skip(1);
+                let note = notes.next().expect("warning note");
+                assert!(
+                    note.starts_with("warning: ") && note.contains(warning),
+                    "{note}"
+                );
+                assert!(
+                    note.ends_with("deciding as for capture.provider = \"auto\""),
+                    "{note}"
+                );
+                assert_eq!(notes.next(), None);
+                fs::remove_file(&log_path).unwrap();
+            } else {
+                assert!(!log_path.exists());
+            }
+        }
+        fs::remove_dir_all(&prefix).unwrap();
+    }
+
+    #[test]
+    fn check_and_install_reject_invalid_pier_config_without_writing() {
+        use arcen_session::desktop_provider::ProviderPreference;
+        use arcen_session::pier_config::linux::PierFileConfig;
+        use native_tablet::tests::complete_config;
+
+        let prefix = test_prefix("invalid-pier-config");
         let mut options = Options {
             prefix: prefix.clone(),
             dry_run: false,
@@ -4629,21 +4700,50 @@ mod tests {
         };
         let path = map_path(&prefix, "/etc/arcen/pier.json");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        // A pre-QUIC port the migration would rewrite, and a USB switch
-        // written twice that re-serialising would resolve to "enabled".
-        for site in [
-            "{\"listen\":{\"port\":18443},\"usb\":{\"passthrough\":\"disabled\",\
-             \"passthrough\":\"enabled\"}}\n",
-            "{\"listen\":{\"port\":18443},\"audio\":{\"enabled\":true,\"enabled\":false},\
-             \"usb\":{\"passthrough\":\"enabled\"}}\n",
+        // The pre-QUIC port causes migration to re-serialize the document.
+        let valid = complete_config(
+            r#","capture":{"provider":"xorg"},"listen":{"port":18443},"usb":{"passthrough":"disabled"}"#,
+        );
+        for (site, duplicate) in [
+            (
+                valid.replace(
+                    r#""passthrough":"disabled""#,
+                    r#""passthrough":"disabled","passthrough":"enabled""#,
+                ),
+                true,
+            ),
+            (
+                valid.replace(r#""enabled":true"#, r#""enabled":true,"enabled":false"#),
+                true,
+            ),
+            (
+                valid.replace(r#""enabled":true"#, r#""enabled":null"#),
+                false,
+            ),
+            (
+                valid.replace(r#""enabled":true"#, r#""enabled":"operator-value""#),
+                false,
+            ),
+            (valid.replace(r#""enabled":true,"#, ""), false),
+            (
+                valid.replace(
+                    r#""platform":{}"#,
+                    r#""platform":{"session":{"login_display":100}}"#,
+                ),
+                false,
+            ),
+            (format!("{valid}{{}}"), false),
         ] {
-            fs::write(&path, site).unwrap();
+            assert!(serde_json::from_str::<PierFileConfig>(&site).is_err());
+            fs::write(&path, &site).unwrap();
             let mut log = desktop::InstallLog::default();
+            let check_error = config_snapshot(&options, &mut log).expect_err("check refused");
             let error = install_logged(&options, &mut log).expect_err("refused");
-            assert!(
-                error.contains("written twice") || error.contains("duplicate field"),
-                "{error}"
-            );
+            if duplicate {
+                assert!(error.contains("written twice"), "{error}");
+            }
+            assert!(!check_error.contains("operator-value"));
+            assert!(!error.contains("operator-value"));
             assert!(
                 error.contains("nothing was changed or installed"),
                 "{error}"
@@ -4660,11 +4760,30 @@ mod tests {
         options.force = true;
         let decision = native_tablet::decide(&options, None).expect("force");
         assert!(decision.outcome.enabled && !decision.outcome.requested);
+
+        options.force = false;
+        fs::write(&path, &valid).unwrap();
+        let pier = serde_json::from_str::<PierFileConfig>(&valid).unwrap();
+        let mut log = desktop::InstallLog::default();
+        let (snapshot, preview, existing) =
+            config_snapshot(&options, &mut log).expect("check accepted");
+        assert_eq!(snapshot, valid);
+        assert_eq!(existing.preference, Some(ProviderPreference::Xorg));
+        let decision = native_tablet::decide(&options, None).expect("install accepted");
+        assert_eq!(preview.outcome, decision.outcome);
+        assert_eq!(
+            decision.outcome.enabled,
+            pier.usb.passthrough().policy.enabled
+        );
+        assert!(!decision.outcome.requested);
+        assert_eq!(fs::read_to_string(&path).unwrap(), valid);
         let _ = fs::remove_dir_all(&prefix);
     }
 
     #[test]
     fn a_usb_decision_is_not_applied_over_a_file_changed_since() {
+        use native_tablet::tests::complete_config;
+
         let prefix = test_prefix("usb-stale-decision");
         let options = Options {
             prefix: prefix.clone(),
@@ -4688,35 +4807,30 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let mut log = desktop::InstallLog::default();
         // The opt-in revoked, and a deny rule added, after the decision.
+        let enabled = complete_config(r#","usb":{"passthrough":"enabled"}"#);
+        let defaults = complete_config("");
+        let changed_audio = |text: &str| text.replace(r#""enabled":true"#, r#""enabled":false"#);
         for (before, after, choice) in [
+            (&enabled, changed_audio(&defaults), None),
             (
-                "{\"usb\":{\"passthrough\":\"enabled\"}}\n",
-                "{\"audio\":{}}\n",
-                None,
-            ),
-            (
-                "{\"audio\":{}}\n",
-                "{\"usb\":{\"hid_devices\":{\"deny\":[\"vendor\"]}}}\n",
+                &defaults,
+                complete_config(r#","usb":{"hid_devices":{"deny":["vendor"]}}"#),
                 Some(native_tablet::Choice::Enable),
             ),
         ] {
             fs::write(&path, before).unwrap();
             let decision = native_tablet::decide(&options, choice).expect("decided");
             assert!(decision.outcome.enabled && decision.outcome.requested);
-            fs::write(&path, after).unwrap();
+            fs::write(&path, &after).unwrap();
             let error = native_tablet::apply_decision(&options, choice, decision, &mut log)
                 .expect_err("stale");
             assert!(error.contains("usb section changed"), "{error}");
             assert_eq!(fs::read_to_string(&path).unwrap(), after, "not overwritten");
         }
         // Unchanged (other sections may change): applied.
-        fs::write(&path, "{\"usb\":{\"passthrough\":\"enabled\"}}\n").unwrap();
+        fs::write(&path, &enabled).unwrap();
         let decision = native_tablet::decide(&options, None).expect("decided");
-        fs::write(
-            &path,
-            "{\"audio\":{},\"usb\":{\"passthrough\":\"enabled\"}}\n",
-        )
-        .unwrap();
+        fs::write(&path, changed_audio(&enabled)).unwrap();
         let outcome =
             native_tablet::apply_decision(&options, None, decision, &mut log).expect("applied");
         assert!(outcome.enabled && outcome.requested);
@@ -4748,6 +4862,7 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let target = prefix.join("elsewhere.json");
         fs::write(&target, b"{}").unwrap();
+        let mut log = desktop::InstallLog::default();
         for make in ["symlink", "fifo"] {
             if make == "symlink" {
                 std::os::unix::fs::symlink(&target, &path).unwrap();
@@ -4761,10 +4876,9 @@ mod tests {
                 );
             }
             // --check --force: its snapshot, and the install's decision.
-            let error = config_snapshot(&options).expect_err(make);
+            let error = config_snapshot(&options, &mut log).expect_err(make);
             assert!(error.contains("not a regular file"), "{make}: {error}");
             assert!(native_tablet::decide(&options, None).is_err(), "{make}");
-            let mut log = desktop::InstallLog::default();
             assert!(install_logged(&options, &mut log).is_err(), "{make}");
             assert!(
                 !map_path(&prefix, PIER_PATH).exists(),
@@ -4774,9 +4888,13 @@ mod tests {
         }
         assert_eq!(fs::read(&target).unwrap(), b"{}");
         // A regular file, or none, is replaced under --force as before.
-        assert_eq!(config_snapshot(&options).unwrap(), CONFIG_TEMPLATE);
-        fs::write(&path, b"{\"usb\":{\"passthrough\":\"disabled\"}}").unwrap();
-        assert_eq!(config_snapshot(&options).unwrap(), CONFIG_TEMPLATE);
+        let (snapshot, _, existing) = config_snapshot(&options, &mut log).unwrap();
+        assert_eq!(snapshot, CONFIG_TEMPLATE);
+        assert_eq!(existing, desktop::ExistingConfig::default());
+        fs::write(&path, br#"{"capture":{"provider":"xorg"}}"#).unwrap();
+        let (snapshot, _, existing) = config_snapshot(&options, &mut log).unwrap();
+        assert_eq!(snapshot, CONFIG_TEMPLATE);
+        assert_eq!(existing, desktop::ExistingConfig::default());
         let _ = fs::remove_dir_all(&prefix);
     }
 

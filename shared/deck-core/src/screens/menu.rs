@@ -84,7 +84,12 @@ impl MenuCommand {
         }
         match self {
             Self::About => "About Arcen Deck",
-            Self::ToggleHealth => "Connection Health",
+            // The Windows Deck greys it and says so instead of a bare grey
+            // item: it does not draw the health overlay yet (GAP-032).
+            Self::ToggleHealth => match platform {
+                DeckPlatform::Mac => "Connection Health",
+                DeckPlatform::Pc => "Connection Health (not on Windows yet)",
+            },
             Self::ToggleStreamStats => "Stream Statistics",
             Self::ToggleLosslessTiles => "Lossless Tile View",
             Self::ReleaseModifiers => "Release Stuck Keys",
@@ -94,13 +99,7 @@ impl MenuCommand {
             Self::ToggleTabletMonitor => "Tablet Monitor",
             Self::StopTyping => "Stop Typing",
             Self::ToggleNegotiatedTruth => "Negotiated Truth",
-            // The Windows Deck greys it: its Colour check needs display
-            // facts, a frame readback and a report folder it does not have
-            // yet (GAP-024). The title says so instead of a bare grey item.
-            Self::ToggleColourCheck => match platform {
-                DeckPlatform::Mac => "Colour Check…",
-                DeckPlatform::Pc => "Colour Check… (not on Windows yet)",
-            },
+            Self::ToggleColourCheck => "Colour Check…",
             Self::CycleTestPattern => "Cycle Test Pattern Readout",
             // Each box is titled with its device's name.
             Self::SetDevice { .. }
@@ -638,15 +637,38 @@ mod tests {
     }
 
     #[test]
-    fn a_greyed_colour_check_says_why_on_the_pc_only() {
+    fn an_unavailable_health_overlay_says_so_on_the_pc_only() {
         assert_eq!(
-            MenuCommand::ToggleColourCheck.title(DeckPlatform::Mac),
-            "Colour Check…"
+            MenuCommand::ToggleHealth.title(DeckPlatform::Mac),
+            "Connection Health"
         );
         assert_eq!(
-            MenuCommand::ToggleColourCheck.title(DeckPlatform::Pc),
-            "Colour Check… (not on Windows yet)"
+            MenuCommand::ToggleHealth.title(DeckPlatform::Pc),
+            "Connection Health (not on Windows yet)"
         );
+        // The Stream Statistics and Lossless Tile View it sits beside are
+        // real on both Decks and keep their plain titles.
+        for platform in [DeckPlatform::Mac, DeckPlatform::Pc] {
+            assert_eq!(
+                MenuCommand::ToggleStreamStats.title(platform),
+                "Stream Statistics"
+            );
+            assert_eq!(
+                MenuCommand::ToggleLosslessTiles.title(platform),
+                "Lossless Tile View"
+            );
+        }
+    }
+
+    #[test]
+    fn the_colour_check_is_the_same_item_on_both_decks_and_needs_no_session() {
+        for platform in [DeckPlatform::Mac, DeckPlatform::Pc] {
+            assert_eq!(
+                MenuCommand::ToggleColourCheck.title(platform),
+                "Colour Check…"
+            );
+        }
+        assert!(MenuCommand::ToggleColourCheck.available_without_session());
     }
 
     #[test]

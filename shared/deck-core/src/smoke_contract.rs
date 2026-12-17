@@ -640,6 +640,7 @@ mod tests {
             requested: 2,
             served: 2,
             host_kept_layout: false,
+            sign_in_surface: false,
             streams: vec![
                 arcen_protocol::served_layout::ExpectedStream {
                     session_monitor_id: Some(1),

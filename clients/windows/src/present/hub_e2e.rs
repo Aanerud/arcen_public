@@ -321,6 +321,171 @@ super::opaque_debug!(Scenario);
 mod tests {
     use super::*;
     use crate::present::device::AdapterChoice;
+    use crate::present::refine::D3d11RefineOverlay;
+    use arcen_media::refine::deck::VerificationLevel;
+
+    fn target(gpu: &Gpu) -> ID3D11RenderTargetView {
+        let texture = gpu
+            .texture(
+                32,
+                32,
+                DXGI_FORMAT_R10G10B10A2_UNORM,
+                D3D11_BIND_RENDER_TARGET,
+                None,
+            )
+            .expect("target");
+        gpu.rtv(&texture).expect("target view")
+    }
+
+    fn draw(
+        gpu: &Gpu,
+        composer: &mut FrameComposer,
+        frame: &DecodedFrame,
+        rtv: &ID3D11RenderTargetView,
+    ) {
+        composer
+            .draw(gpu, frame, rtv, OutputKind::Codes)
+            .expect("draw");
+    }
+
+    fn finish(gpu: &Gpu, composer: &mut FrameComposer) {
+        gpu.flush_and_wait().expect("GPU completed");
+        assert_eq!(composer.poll(gpu, || None), (0, 1));
+    }
+
+    fn ready(
+        gpu: &Gpu,
+        scenario: &mut Scenario,
+        composer: &mut FrameComposer,
+        rtv: &ID3D11RenderTargetView,
+    ) -> u64 {
+        let fence = scenario.access_unit();
+        draw(gpu, composer, &scenario.frame(fence), rtv);
+        composer.submitted(gpu, None).expect("submit base frame");
+        finish(gpu, composer);
+        assert!(scenario.send_tiles().expect("tiles") > 0);
+        assert!(scenario.wait_committed(Duration::from_secs(60)));
+        let fence = scenario.access_unit();
+        draw(gpu, composer, &scenario.frame(fence), rtv);
+        composer.submitted(gpu, None).expect("submit overlay");
+        finish(gpu, composer);
+        scenario.send_digest().expect("digest");
+        assert_verdict(scenario, fence, VerificationLevel::SourceCodes);
+        fence
+    }
+
+    fn assert_verdict(scenario: &Scenario, fence: u64, level: VerificationLevel) {
+        let verdict = scenario
+            .hub
+            .status(PRIMARY_MONITOR)
+            .verdict
+            .expect("verdict");
+        assert_eq!((verdict.fence, verdict.level), (fence, level));
+    }
+
+    #[test]
+    fn failed_readback_encode_or_completion_can_retry_the_same_fence() {
+        let gpu = Gpu::create(&AdapterChoice::Warp).expect("WARP device");
+        let rtv = target(&gpu);
+        for fail_encode in [true, false] {
+            let mut scenario = Scenario::new(&gpu, RefineDomain::YCbCr, 32, 32).expect("scenario");
+            let mut composer = FrameComposer::new(&gpu).expect("composer");
+            let fence = ready(&gpu, &mut scenario, &mut composer, &rtv);
+            let frame = scenario.frame(fence);
+            let (encode, complete) = (composer.encode_readback, composer.complete_readback);
+            if fail_encode {
+                composer.encode_readback = |gpu, source, mut request| {
+                    request.blocks.clear();
+                    D3d11RefineOverlay::encode_readback(gpu, source, request)
+                };
+            } else {
+                composer.complete_readback = |_, _| Err("injected completion failure".into());
+            }
+            draw(&gpu, &mut composer, &frame, &rtv);
+            composer
+                .submitted(&gpu, None)
+                .expect("submit draw with failed readback");
+            finish(&gpu, &mut composer);
+            assert_verdict(&scenario, fence, VerificationLevel::SourceCodes);
+
+            composer.encode_readback = encode;
+            composer.complete_readback = complete;
+            draw(&gpu, &mut composer, &frame, &rtv);
+            composer.submitted(&gpu, None).expect("submit retry");
+            finish(&gpu, &mut composer);
+            assert_verdict(&scenario, fence, VerificationLevel::GpuOverlay);
+        }
+    }
+
+    #[test]
+    fn discarded_or_abandoned_draw_can_retry_the_same_fence() {
+        let gpu = Gpu::create(&AdapterChoice::Warp).expect("WARP device");
+        let rtv = target(&gpu);
+        for discard in [true, false] {
+            let mut scenario = Scenario::new(&gpu, RefineDomain::YCbCr, 32, 32).expect("scenario");
+            let mut composer = FrameComposer::new(&gpu).expect("composer");
+            let fence = ready(&gpu, &mut scenario, &mut composer, &rtv);
+            let frame = scenario.frame(fence);
+            draw(&gpu, &mut composer, &frame, &rtv);
+            if discard {
+                composer
+                    .submitted(&gpu, None)
+                    .expect("submit discarded draw");
+                composer.discard();
+            } else {
+                composer.abandon_unsubmitted();
+            }
+            assert_verdict(&scenario, fence, VerificationLevel::SourceCodes);
+
+            draw(&gpu, &mut composer, &frame, &rtv);
+            composer.submitted(&gpu, None).expect("submit retry");
+            finish(&gpu, &mut composer);
+            assert_verdict(&scenario, fence, VerificationLevel::GpuOverlay);
+        }
+    }
+
+    #[test]
+    fn a_pending_draw_does_not_duplicate_the_readback() {
+        let gpu = Gpu::create(&AdapterChoice::Warp).expect("WARP device");
+        let rtv = target(&gpu);
+        let mut scenario = Scenario::new(&gpu, RefineDomain::YCbCr, 32, 32).expect("scenario");
+        let mut composer = FrameComposer::new(&gpu).expect("composer");
+        let fence = ready(&gpu, &mut scenario, &mut composer, &rtv);
+        let frame = scenario.frame(fence);
+        draw(&gpu, &mut composer, &frame, &rtv);
+        composer.submitted(&gpu, None).expect("submit first draw");
+        composer.encode_readback = |_, _, _| panic!("the pending readback was duplicated");
+        draw(&gpu, &mut composer, &frame, &rtv);
+        finish(&gpu, &mut composer);
+        assert_verdict(&scenario, fence, VerificationLevel::GpuOverlay);
+    }
+
+    #[test]
+    fn an_obsolete_readback_cannot_verify_a_reissued_request() {
+        let gpu = Gpu::create(&AdapterChoice::Warp).expect("WARP device");
+        let rtv = target(&gpu);
+        let mut old = Scenario::new(&gpu, RefineDomain::YCbCr, 32, 32).expect("old scenario");
+        let mut old_composer = FrameComposer::new(&gpu).expect("old composer");
+        let fence = ready(&gpu, &mut old, &mut old_composer, &rtv);
+        draw(&gpu, &mut old_composer, &old.frame(fence), &rtv);
+        old_composer.submitted(&gpu, None).expect("submit old draw");
+
+        // Replay the same scope, fence and pixels through the same hub.
+        old.hub.set_accepting(false);
+        old.hub.set_accepting(true);
+        let mut new = Scenario::new(&gpu, RefineDomain::YCbCr, 32, 32).expect("new scenario");
+        new.hub = old.hub.clone();
+        let mut new_composer = FrameComposer::new(&gpu).expect("new composer");
+        let new_fence = ready(&gpu, &mut new, &mut new_composer, &rtv);
+        assert_eq!(new_fence, fence);
+        draw(&gpu, &mut new_composer, &new.frame(fence), &rtv);
+        new_composer.submitted(&gpu, None).expect("submit new draw");
+
+        finish(&gpu, &mut old_composer);
+        assert_verdict(&new, fence, VerificationLevel::SourceCodes);
+        finish(&gpu, &mut new_composer);
+        assert_verdict(&new, fence, VerificationLevel::GpuOverlay);
+    }
 
     /// ADR 0016 end to end on WARP: the shared hub reaches the top level
     /// each domain allows through the D3D11 compositor.

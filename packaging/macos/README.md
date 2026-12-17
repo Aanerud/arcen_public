@@ -170,6 +170,31 @@ written, tested, packaged, signed, installed, and then measured still failing
 because the binary inside the package predated the fix. The script now runs
 `cargo build --locked --release -p arcen-pier-macos` before assembly.
 
+### Fast user switching is not supported
+
+The macOS Pier serves the one account whose session is on the Mac's screen.
+Fast user switching, where a second account signs in while the first stays
+signed in, is not supported. Serve one signed-in account at a time. This
+matches other remote-desktop products on macOS, which also serve only the
+console user or ask admins to turn fast user switching off.
+
+macOS has no single switch that disables fast user switching; hiding its
+controls removes the usual way in. On macOS 14 and 15, open System Settings ›
+Control Center, find **Fast User Switching**, set **Show in Menu Bar** to
+**Don't Show** and turn **Show in Control Center** off. On macOS 26, open
+System Settings › Menu Bar and remove the Fast User Switching control. Neither
+stops a second account signing in from the login window while the first is
+still signed in, so on a shared Mac the previous user logs out (Apple menu ›
+Log Out), rather than locking the screen or switching, or the Mac is
+restarted, before the next user signs in.
+
+If the Mac's console records disagree (the login window holds the console but
+a signed-in account's session is still on it, as seen after fast user
+switching on macOS 26.5.2), the Pier reads them twice, 500 ms apart. If they
+still disagree it refuses every Deck with `console_sessions_unreadable`
+instead of relaying it to a desktop. Sign that account out at the Mac, or restart it.
+See [Troubleshooting](../../docs/operations/troubleshooting.md#macos-pier-preview).
+
 macOS still does not have the Linux/Windows host install contract. The package
 is a development artefact, not a Release/Security-reviewed distribution with
 completed cold-boot LoginWindow qualification, upgrade/rollback acceptance,

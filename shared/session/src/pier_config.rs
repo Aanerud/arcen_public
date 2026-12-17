@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use arcen_telemetry::{OperationalProfile, QosTargets};
 
+pub mod linux;
+
 /// Common Pier configuration plus one required platform-specific section.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]

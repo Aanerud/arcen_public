@@ -45,6 +45,7 @@ path = [
     "shared/usb-bridge/fixtures/wacom-intuos5-touch-l/report-interface0.bin",
     "shared/usb-bridge/fixtures/wacom-intuos5-touch-l/report-interface1.bin",
     "shared/usb-bridge/fixtures/wacom-intuos5-touch-l/report-interface2.bin",
+    "shared/media/src/clipboard/testdata/windows-synthesised-dibv5-64x48.bin",
 ]
 precedence = "closest"
 SPDX-FileCopyrightText = "2026 TUTTIFRUTTI AS"

@@ -104,6 +104,36 @@ impl PictureRect {
         }
     }
 
+    /// The exact snapped picture in a Win32 client area (physical pixels).
+    /// Use the returned bounds for both video scaling and pointer inversion:
+    /// rounding only the offset leaves the far edge on a fractional pixel.
+    #[must_use]
+    pub fn pixel_fit(source: (u32, u32), client: (u32, u32)) -> Self {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "window dimensions are below 2^24"
+        )]
+        let container = Self {
+            left: 0.0,
+            top: 0.0,
+            width: client.0 as f32,
+            height: client.1 as f32,
+        };
+        Self::aspect_fit(container, Some([source.0 as usize, source.1 as usize]), 1.0)
+    }
+
+    /// Inverse of the picture bounds used to draw `source` pixels, including
+    /// independently snapped far edges. Returns `None` for an empty source or
+    /// picture; the result is not clamped outside the picture.
+    #[must_use]
+    pub fn source_point(self, source: (u32, u32), x: f32, y: f32) -> Option<(f64, f64)> {
+        if source.0 == 0 || source.1 == 0 {
+            return None;
+        }
+        let (fx, fy) = self.fraction(x, y)?;
+        Some((fx * f64::from(source.0), fy * f64::from(source.1)))
+    }
+
     /// Where a layer showing this picture goes in a view `view_height`
     /// points tall whose y axis points `y_axis`: it covers exactly the
     /// points [`Self::fraction`] maps into `0.0..=1.0`.
@@ -288,6 +318,45 @@ mod tests {
         assert_eq!(PictureRect::aspect_fit(empty, Some([16, 9]), 2.0), empty);
         assert_eq!(empty.fraction(1.0, 1.0), None);
         assert_eq!(empty.clamped_fraction(1.0, 1.0), None);
+    }
+
+    #[test]
+    #[expect(
+        clippy::float_cmp,
+        reason = "Pixel edges must be integral; positive and negative zero are equivalent"
+    )]
+    fn pixel_fit_snaps_both_edges_and_inverse_uses_the_shown_bounds() {
+        let picture = PictureRect::pixel_fit((1920, 1080), (1000, 1000));
+        assert_eq!(
+            picture,
+            PictureRect {
+                left: 0.0,
+                top: 219.0,
+                width: 1000.0,
+                height: 562.0,
+            }
+        );
+        assert_eq!(
+            picture.source_point((1920, 1080), 0.0, 219.0),
+            Some((0.0, 0.0))
+        );
+        assert_eq!(
+            picture.source_point((1920, 1080), picture.right(), picture.bottom()),
+            Some((1920.0, 1080.0))
+        );
+        assert!(!picture.contains(500.0, 781.5));
+        let odd = PictureRect::pixel_fit((1801, 1167), (1121, 761));
+        for edge in [odd.left, odd.top, odd.right(), odd.bottom()] {
+            assert_eq!(edge, edge.round());
+        }
+        let center = odd.source_point(
+            (1801, 1167),
+            odd.left + odd.width / 2.0,
+            odd.top + odd.height / 2.0,
+        );
+        assert_eq!(center, Some((900.5, 583.5)));
+        assert_eq!(PictureRect::pixel_fit((0, 1), (100, 100)).width, 100.0);
+        assert_eq!(picture.source_point((0, 1080), 1.0, 1.0), None);
     }
 
     #[test]

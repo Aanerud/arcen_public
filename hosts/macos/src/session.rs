@@ -294,6 +294,33 @@ impl SessionPolicy {
         desk_privacy_plan(self.users_desk_privacy(), deck)
     }
 
+    /// What the hello says of the desk, decided before it is sent: the
+    /// desk's own status where nothing is armed, `not_private` for a desk
+    /// whose arming is still to read back, and for a desk this Mac cannot
+    /// prove private (a required one) the refusal that ends the attachment
+    /// instead of a hello (`HandshakeError::DeskPrivacyRefused`). The
+    /// login window's sign-in is judged the same way, as the one console
+    /// transition a Deck can cause; `serve` has no desk.
+    ///
+    /// # Errors
+    ///
+    /// The shared gate's refusal for a required desk.
+    pub fn desk_privacy_hello(
+        &self,
+        deck: arcen_session::console_session::desk_privacy::DeckDeskPrivacy,
+    ) -> Result<
+        Option<arcen_session::console_session::desk_privacy::DeskPrivacyStatus>,
+        arcen_session::console_session::desk_privacy::DeskPrivacyRefusal,
+    > {
+        match self.desk_privacy_plan(deck) {
+            Some(plan) => crate::desk_privacy::hello_status(plan).map(Some),
+            None if self.login_window => {
+                crate::desk_privacy::sign_in_exposure(self.desk_privacy, deck)
+            }
+            None => Ok(None),
+        }
+    }
+
     /// The administrator's desk privacy when this agent serves the console
     /// owner's own desktop; `None` at the login window and in `serve`.
     #[must_use]
@@ -876,6 +903,48 @@ pub enum HandshakeError {
     SetupRefused(arcen_session::session_setup::SetupRefusal),
     /// No measured encoder can serve even the compatibility stream.
     EncoderUnavailable(String),
+    /// The Deck's input revision is not this build's: its scroll units,
+    /// buttons and gestures would mean something else, so no input is
+    /// accepted from it (input v5, no compatibility mode). The Deck proved
+    /// its account and was admitted, so it ends as any authenticated
+    /// departure before the hello does: the session is locked, and
+    /// `admission` is this session's slot, held until that hand-back is
+    /// done (as [`Self::LeftBeforeHello`]).
+    InputProtocol {
+        /// What the Deck reported, and what this build needs.
+        mismatch: arcen_protocol::messages::InputProtocolMismatch,
+        /// The session slot the Deck was admitted to.
+        admission: Option<AdmissionGuard>,
+    },
+    /// The Deck's `client_hello` did not offer the transport its connection
+    /// runs on (empty, unknown or mismatched, shared
+    /// `arcen_protocol::select_active_transport`). It ends as the input
+    /// revision mismatch does: the Deck proved its account and was admitted,
+    /// so the session is locked and `admission` is held until that
+    /// hand-back is done.
+    TransportOffer {
+        /// Which input failed.
+        refusal: arcen_protocol::TransportRefusal,
+        /// The session slot the Deck was admitted to.
+        admission: Option<AdmissionGuard>,
+    },
+    /// The host could not build its own `server_hello` for an admitted Deck
+    /// (a topology that does not fit it, or a hello that does not serialize).
+    /// It ends as the input revision mismatch does, with the Deck told
+    /// [`HelloError::deck_reason`]: the session is locked and `admission` is
+    /// held until that hand-back is done.
+    HelloUnavailable {
+        /// What could not be built.
+        error: HelloError,
+        /// The session slot the Deck was admitted to.
+        admission: Option<AdmissionGuard>,
+    },
+    /// The account was proved but the desk cannot meet the policy. No
+    /// session was claimed or display changed for this request.
+    DeskPrivacyRefused {
+        /// What the shared gate found unproved.
+        refusal: arcen_session::console_session::desk_privacy::DeskPrivacyRefusal,
+    },
     /// The display arranged for the Deck stayed another display's mirror
     /// (#842); the Deck is told so, never the generic capture failure.
     DisplayMirrored(arcen_outputs::display_mirror::MirroredDisplay),
@@ -919,11 +988,61 @@ impl std::fmt::Display for HandshakeError {
             Self::SetupRefused(refusal) => write!(formatter, "session setup refused: {refusal}"),
             Self::EncoderUnavailable(detail) => write!(formatter, "encoder unavailable: {detail}"),
             Self::DisplayMirrored(mirrored) => write!(formatter, "{}", mirrored.message()),
+            Self::InputProtocol { mismatch, .. } => write!(formatter, "{mismatch}"),
+            Self::TransportOffer { refusal, .. } => write!(formatter, "{refusal}"),
+            Self::HelloUnavailable { error, .. } => write!(formatter, "{error}"),
+            Self::DeskPrivacyRefused { refusal, .. } => {
+                write!(formatter, "desk privacy not proved: {}", refusal.token())
+            }
         }
     }
 }
 
 impl std::error::Error for HandshakeError {}
+
+impl HandshakeError {
+    /// Splits off the refusal of an admitted Deck's hello (input revision,
+    /// transport offer): what the Deck is told, the session slot to carry
+    /// through the one authenticated before-hello hand-back, and the error
+    /// to report once the slot is no longer in it. Any other error is
+    /// returned as it is.
+    ///
+    /// # Errors
+    ///
+    /// The error itself when it is not such a refusal.
+    pub fn into_hello_refusal(self) -> Result<(String, Option<AdmissionGuard>, Self), Self> {
+        match self {
+            Self::InputProtocol {
+                mismatch,
+                admission,
+            } => Ok((
+                mismatch.to_string(),
+                admission,
+                Self::InputProtocol {
+                    mismatch,
+                    admission: None,
+                },
+            )),
+            Self::TransportOffer { refusal, admission } => Ok((
+                arcen_protocol::TRANSPORT_REFUSAL_REASON.to_owned(),
+                admission,
+                Self::TransportOffer {
+                    refusal,
+                    admission: None,
+                },
+            )),
+            Self::HelloUnavailable { error, admission } => Ok((
+                error.deck_reason(),
+                admission,
+                Self::HelloUnavailable {
+                    error,
+                    admission: None,
+                },
+            )),
+            other => Err(other),
+        }
+    }
+}
 
 /// Reads what this Mac can actually offer.
 ///
@@ -1029,8 +1148,53 @@ pub fn advertise_with_config(
     })
 }
 
-/// Builds the `server_hello` for `capabilities`.
-#[must_use]
+/// Why a `server_hello` could not be built.
+///
+/// Never answered with a hello that states only its type: a Deck cannot tell
+/// that from a host with nothing to offer, and would read an incomplete
+/// success as a real plan. The caller refuses the Deck with this reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelloError {
+    /// The applied multi-monitor topology did not fit the hello.
+    MultiMonitor(arcen_protocol::messages::MultiMonitorValidationError),
+    /// The hello could not be serialized.
+    Serialize(String),
+}
+
+impl HelloError {
+    /// What the Deck is told: the shared multi-monitor refusal for a
+    /// topology, a bounded host-side reason otherwise (never a serializer's
+    /// text).
+    #[must_use]
+    pub fn deck_reason(&self) -> String {
+        match self {
+            Self::MultiMonitor(error) => {
+                arcen_session::session_setup::SetupRefusal::multi_monitor(error).message()
+            }
+            Self::Serialize(_) => HELLO_SERIALIZE_DECK_REASON.to_owned(),
+        }
+    }
+}
+
+/// What the Deck is told when the host could not serialize its own hello.
+const HELLO_SERIALIZE_DECK_REASON: &str =
+    "session_setup_failed: the host could not describe its session to the Deck.";
+
+impl std::fmt::Display for HelloError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MultiMonitor(error) => {
+                write!(formatter, "the applied multi-monitor topology: {error}")
+            }
+            Self::Serialize(detail) => {
+                write!(formatter, "the server_hello did not serialize: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for HelloError {}
+
 /// Builds the `server_hello` this host will send.
 ///
 /// This is constructed from the shared `ServerHelloMsg` rather than
@@ -1040,7 +1204,14 @@ pub fn advertise_with_config(
 /// had been hand-written to match. A real Deck refuses a hello whose
 /// transport does not match the socket it selected, so the omission alone
 /// ended every real session.
-pub fn server_hello_json(capabilities: &AdvertisedCapabilities, os_user: &str) -> String {
+///
+/// # Errors
+///
+/// [`HelloError`] when the hello cannot be built.
+pub fn server_hello_json(
+    capabilities: &AdvertisedCapabilities,
+    os_user: &str,
+) -> Result<String, HelloError> {
     server_hello_json_for(
         capabilities,
         os_user,
@@ -1203,13 +1374,16 @@ fn encoder_class_token(hardware: Option<bool>) -> String {
 /// is capable of. Those are different questions and conflating them is how a
 /// Deck is told 4:4:4 and shown 4:2:0: the capability flags below say what
 /// could be negotiated, the `active_*` fields say what was.
-#[must_use]
+///
+/// # Errors
+///
+/// [`HelloError`] when the hello cannot be built.
 pub fn server_hello_json_for(
     capabilities: &AdvertisedCapabilities,
     os_user: &str,
     plan: arcen_media::session_plan::ResolvedVideoPlan,
     codec: crate::encode::EncoderCodec,
-) -> String {
+) -> Result<String, HelloError> {
     server_hello_json_for_multi(
         capabilities,
         os_user,
@@ -1274,7 +1448,11 @@ pub fn lossless_refine_status(
 
 /// Builds the `server_hello`, optionally attaching the applied multi-monitor
 /// topology that was admitted for this session.
-#[must_use]
+///
+/// # Errors
+///
+/// [`HelloError`] when the topology does not fit the hello or the hello does
+/// not serialize.
 pub fn server_hello_json_for_multi(
     capabilities: &AdvertisedCapabilities,
     os_user: &str,
@@ -1285,7 +1463,7 @@ pub fn server_hello_json_for_multi(
     picture: (u32, u32),
     lossless_refine: Option<arcen_protocol::refine::LosslessRefineStatusMsg>,
     stream_rate: Option<arcen_protocol::messages::StreamRateMsg>,
-) -> String {
+) -> Result<String, HelloError> {
     use arcen_protocol::messages::{
         InputCapabilitiesMsg, InputCapabilityAvailability, SERVER_HELLO, ServerColorCaps,
         ServerHelloMsg, TabletModeCapabilitiesMsg,
@@ -1302,6 +1480,7 @@ pub fn server_hello_json_for_multi(
         available
     };
 
+    let gesture_routes = crate::input_session::advertised_gesture_routes(capabilities.login_window);
     let mut hello = ServerHelloMsg {
         msg_type: SERVER_HELLO.to_owned(),
         server_name: "Arcen Pier (macOS)".to_owned(),
@@ -1338,8 +1517,11 @@ pub fn server_hello_json_for_multi(
         // captures its tablet only for a host that says so.
         usb_hard_v1: capabilities.native_tablet.is_ok(),
         supports_display_update: false,
-        // Point-unit, phased scrolling is injected as continuous pixel
-        // scroll with its phase, so applications run their own momentum.
+        // Wheel travel (whole notches, its fraction kept) and phased scroll
+        // are accepted. What a pixel becomes is `input_capabilities`'s
+        // `pixel_scroll`: native pixels on a desktop, a wheel fallback of 120
+        // pixels to a notch at the login window, whose virtual pointer has
+        // no pixel travel.
         precise_scroll_v1: true,
         login_window: capabilities.login_window,
         requires_auth: true,
@@ -1414,7 +1596,23 @@ pub fn server_hello_json_for_multi(
             } else {
                 unavailable
             },
-            gestures: available,
+            // The gesture messages are accepted wherever some route works;
+            // `gesture_routes` says which gestures do what, none natively.
+            gestures: if gesture_routes.magnify.accepted()
+                || gesture_routes.rotate.accepted()
+                || gesture_routes.smart_zoom.accepted()
+                || gesture_routes.swipe.accepted()
+            {
+                available
+            } else {
+                unavailable
+            },
+            gesture_routes,
+            // Native on a desktop, where `CGEvent` posts logical content
+            // pixels with their phase; an explicit wheel fallback at the
+            // login window, whose virtual pointer has only a wheel.
+            pixel_scroll: crate::input::pixel_scroll_route(capabilities.login_window),
+            mouse_buttons: crate::input_session::ADVERTISED_MOUSE_BUTTONS,
             // Basic Tablet terminates locally: the Deck's tablet driver reads
             // the pen and this host injects finished samples as CGEvent
             // tablet events. Every field below is one the injector actually
@@ -1507,17 +1705,19 @@ pub fn server_hello_json_for_multi(
     hello = hello.with_usb_out_written_v1();
 
     if let Some(multi_monitor) = multi_monitor {
-        hello = match hello.with_multi_monitor_v1(&multi_monitor.server_capability) {
-            Ok(hello) => hello,
-            Err(_) => return format!(r#"{{"type":"{SERVER_HELLO}"}}"#),
-        };
+        hello = hello
+            .with_multi_monitor_v1(&multi_monitor.server_capability)
+            .map_err(|error| match error {
+                arcen_protocol::messages::MultiMonitorCapabilityError::Validation(error) => {
+                    HelloError::MultiMonitor(error)
+                }
+                arcen_protocol::messages::MultiMonitorCapabilityError::Serialize(error) => {
+                    HelloError::Serialize(error.to_string())
+                }
+            })?;
     }
 
-    serde_json::to_string(&hello).unwrap_or_else(|_| {
-        // Every field is plain data, so this cannot fail in practice. Falling
-        // back to a minimal hello is still better than panicking in a session.
-        format!(r#"{{"type":"{SERVER_HELLO}"}}"#)
-    })
+    serde_json::to_string(&hello).map_err(|error| HelloError::Serialize(error.to_string()))
 }
 
 /// Failed sign-ins, per source address and per account, shared by every
@@ -1991,7 +2191,7 @@ async fn perform_application_handshake(
         policy
             .relay_carrier
             .filter(|_| policy.service_checks_sign_in),
-        policy.users_desk_privacy(),
+        policy,
     )
     .await?;
     let Some(mut advertised) = offer.into_ready() else {
@@ -2167,11 +2367,6 @@ async fn perform_application_handshake(
     )
     .await;
     advertised.native_tablet = native_tablet_offer(policy, &advertised.virtual_hid);
-    // The hello states the plan's own status; what arming the desk cannot
-    // do follows as `desk_privacy_update` (`DeskPrivacy::arm`).
-    advertised.desk_privacy = policy
-        .desk_privacy_plan(deck_desk_privacy)
-        .map(arcen_session::console_session::desk_privacy::DeskPrivacyPlan::status);
 
     let refine = lossless_refine_plan(
         deck_refine.as_ref(),
@@ -2190,21 +2385,23 @@ async fn perform_application_handshake(
         "{}",
         arcen_telemetry::names::refine::PLAN
     );
-    let greeted = exchange_hellos(
-        socket,
-        server_hello_json_for_multi(
-            &advertised,
-            &user,
-            plan,
-            codec,
-            active_pipeline.clone(),
-            multi_monitor.as_ref(),
-            (capture_width, capture_height),
-            lossless_refine_status(deck_refine.as_ref(), &refine),
-            Some(stream_rate.wire()),
-        ),
-    )
-    .await?;
+    let server_hello = match server_hello_json_for_multi(
+        &advertised,
+        &user,
+        plan,
+        codec,
+        active_pipeline.clone(),
+        multi_monitor.as_ref(),
+        (capture_width, capture_height),
+        lossless_refine_status(deck_refine.as_ref(), &refine),
+        Some(stream_rate.wire()),
+    ) {
+        Ok(hello) => hello,
+        // Never a hello that states only its type: the admitted Deck is told
+        // why through the one authenticated before-hello hand-back.
+        Err(error) => return Err(HandshakeError::HelloUnavailable { error, admission }),
+    };
+    let greeted = exchange_hellos(socket, server_hello).await?;
     let reply = match greeted {
         HelloRead::Hello(reply) => reply,
         HelloRead::Left { passed_over } => {
@@ -2225,6 +2422,25 @@ async fn perform_application_handshake(
     // tap is ever created.
     let client_hello =
         serde_json::from_str::<arcen_protocol::messages::ClientHelloMsg>(&reply).ok();
+    // Before any input, mode or stream is accepted: a Deck on another input
+    // revision (or one whose hello cannot be read) would send scroll units,
+    // buttons and gestures this build reads differently. The Deck is already
+    // admitted, so the slot goes with the error to the one authenticated
+    // hand-back (lock first, restore, hand-over).
+    if let Err(mismatch) = check_input_protocol(client_hello.as_ref()) {
+        return Err(HandshakeError::InputProtocol {
+            mismatch,
+            admission,
+        });
+    }
+    // The hello must offer the transport this connection runs on; the same
+    // shared decision as the Linux and Windows Piers, and the same hand-back.
+    if let Err(refusal) = check_transport_offer(
+        socket.get_ref().transport_capability(),
+        client_hello.as_ref(),
+    ) {
+        return Err(HandshakeError::TransportOffer { refusal, admission });
+    }
     let echoed_timezone = client_hello
         .as_ref()
         .and_then(|hello| hello.timezone.as_deref());
@@ -2236,14 +2452,20 @@ async fn perform_application_handshake(
             "ClientHello timezone differs from authenticated decision; retaining AuthResponse value"
         );
     }
+    if client_hello
+        .as_ref()
+        .is_some_and(|hello| hello.cursor_automatic_v1 != authenticated_cursor.automatic)
+    {
+        tracing::warn!(
+            target: arcen_telemetry::names::target::SESSION,
+            authenticated = authenticated_cursor.automatic,
+            "ClientHello automatic-cursor echo differs from the sign-in; retaining the sign-in value"
+        );
+    }
     let mut input_mode_results = negotiate_input_modes(
-        authenticated_cursor.preference,
+        authenticated_cursor,
         client_hello.as_ref(),
         &advertised.native_tablet,
-        host_sends_cursor_images(
-            authenticated_cursor.draws_images,
-            crate::cursor_probe::desktop_cursor_images_readable,
-        ),
     );
     input_mode_results.forwarding = forwarding_terms(client_hello.as_ref(), &advertised);
     let client_audio = client_hello
@@ -2410,6 +2632,36 @@ async fn receive_client_hello(socket: &mut PierSocket) -> Result<HelloRead, Hand
     }
 }
 
+/// Whether the Deck speaks this build's input revision. A hello that could
+/// not be read states none and is refused as revision 0.
+///
+/// # Errors
+///
+/// Returns the mismatch, whose text names the revision both peers need.
+pub fn check_input_protocol(
+    client_hello: Option<&arcen_protocol::messages::ClientHelloMsg>,
+) -> Result<(), arcen_protocol::messages::InputProtocolMismatch> {
+    arcen_protocol::messages::require_current_input_protocol(
+        client_hello.map_or(0, |hello| hello.input_protocol_version),
+    )
+}
+
+/// Whether the Deck's hello offers the transport this connection runs on
+/// (`active`, from the socket). A hello that could not be read offers none.
+///
+/// # Errors
+///
+/// The shared refusal: an empty, unknown or mismatched offer.
+pub fn check_transport_offer(
+    active: &str,
+    client_hello: Option<&arcen_protocol::messages::ClientHelloMsg>,
+) -> Result<&'static str, arcen_protocol::TransportRefusal> {
+    arcen_protocol::select_active_transport(
+        client_hello.map_or(&[][..], |hello| hello.transport_capabilities.as_slice()),
+        active,
+    )
+}
+
 /// Whether a session tells the Deck its keyboard layout: the host types
 /// committed text and the Deck said it sends it (and so reads the notice).
 #[must_use]
@@ -2423,24 +2675,24 @@ pub fn tells_host_keymap(
         })
 }
 
-/// Settles the cursor and tablet modes of a session from the Deck's hello,
-/// including Native tablet (`native_tablet` is what this host's hello
-/// offered) and `cursor_images` whether this session sends the desktop
-/// cursor's images ([`host_sends_cursor_images`]). Exactly what the
-/// handshake runs; public so the end-to-end test can drive a real client
-/// hello through it without the credential gate.
+/// Settles the tablet modes of a session from the Deck's hello, including
+/// Native tablet (`native_tablet` is what this host's hello offered), around
+/// the `cursor` the session already settled at sign-in ([`cursor_result`]):
+/// the one decision the displays' descriptors, the hello, the capture and
+/// the input result all state. Exactly what the handshake runs; public so
+/// the end-to-end test can drive a real client hello through it without the
+/// credential gate.
 #[must_use]
 pub fn negotiate_input_modes(
-    cursor_mode: arcen_protocol::messages::CursorMode,
+    cursor: arcen_protocol::messages::CursorModeResultMsg,
     client_hello: Option<&arcen_protocol::messages::ClientHelloMsg>,
     native_tablet: &Result<(), String>,
-    cursor_images: bool,
 ) -> crate::stream::InputModeResults {
     let host = host_tablet_mode_capabilities(native_tablet.is_ok());
     let mut results = client_hello.map_or_else(
         || {
             input_mode_results(
-                cursor_mode,
+                cursor.clone(),
                 arcen_protocol::messages::TabletModeMsg::LocalTermination,
                 arcen_protocol::messages::TabletModeCapabilitiesMsg::default(),
                 host,
@@ -2448,22 +2700,12 @@ pub fn negotiate_input_modes(
         },
         |hello| {
             input_mode_results(
-                cursor_mode,
+                cursor.clone(),
                 hello.tablet_mode_requested,
                 hello.effective_tablet_mode_capabilities(),
                 host,
             )
         },
-    );
-    // The automatic cursor, when the Deck asked for it (its hello echoes the
-    // authenticated request, like `cursor_position_v1`): it decides whatever
-    // the stored preference says. An older Deck never asks, so it gets its
-    // preference as before and never a pointer drawn into the video it did
-    // not ask for.
-    results.cursor = cursor_result(
-        cursor_mode,
-        client_hello.is_some_and(|hello| hello.cursor_automatic_v1),
-        cursor_images,
     );
     // A forwarded HID device in the hello takes the forwarding path as
     // device 0 (`forwarding_terms`); the tablet negotiation never sees it.
@@ -2519,11 +2761,14 @@ pub fn host_sends_cursor_images(deck_draws_images: bool, readable: impl FnOnce()
 }
 
 /// The cursor result for `requested`, by the shared rules: the automatic
-/// cursor (`resolve_automatic_cursor_mode`) when the Deck asked for it, which
-/// ignores the stored request, otherwise the request as it is
+/// cursor (`resolve_automatic_cursor_mode`) when the Deck asked for it at
+/// sign-in, which ignores the stored request, otherwise the request as it is
 /// (`resolve_cursor_mode`). This host can always draw the pointer into the
 /// video. Cursor images are sent only while the Deck draws the pointer.
-fn cursor_result(
+/// Settled once, at sign-in, so that every later statement of the cursor
+/// (displays, hello, capture, input result) is this one.
+#[must_use]
+pub fn cursor_result(
     requested: arcen_protocol::messages::CursorMode,
     automatic: bool,
     host_sends_cursor_images: bool,
@@ -2636,13 +2881,13 @@ const MACOS_TABLET_REFUSALS: arcen_input::TabletRefusalNotices<'static> =
     };
 
 fn input_mode_results(
-    requested_cursor: arcen_protocol::messages::CursorMode,
+    cursor: CursorModeResultMsg,
     requested_tablet: arcen_protocol::messages::TabletModeMsg,
     client_capabilities: arcen_protocol::messages::TabletModeCapabilitiesMsg,
     host_capabilities: arcen_protocol::messages::TabletModeCapabilitiesMsg,
 ) -> crate::stream::InputModeResults {
     crate::stream::InputModeResults {
-        cursor: cursor_result(requested_cursor, false, false),
+        cursor,
         tablet: arcen_input::tablet_mode_result(
             requested_tablet,
             client_capabilities,
@@ -2880,6 +3125,28 @@ struct AdmittedInitialVideo {
 }
 
 impl AdmittedInitialVideo {
+    /// The chroma the Deck's request asked for; 4:2:0 when it asked nothing.
+    /// With the resolved plan, the evidence that a 4:4:4 preset was served as
+    /// another contract (`crate::multi_monitor::ServedVideo`).
+    fn requested_chroma(&self) -> arcen_media::ChromaSubsampling {
+        self.request
+            .as_ref()
+            .map_or(arcen_media::ChromaSubsampling::Yuv420, |(client, _)| {
+                client.video.chroma
+            })
+    }
+
+    /// The resolved plan with what the request asked for.
+    fn served(
+        &self,
+        plan: arcen_media::session_plan::ResolvedVideoPlan,
+    ) -> crate::multi_monitor::ServedVideo {
+        crate::multi_monitor::ServedVideo {
+            plan,
+            requested_chroma: self.requested_chroma(),
+        }
+    }
+
     /// The rate the session's display is arranged for: the resolved one,
     /// or sixty, what a display mode wants when nobody has said otherwise.
     fn session_fps(&self) -> u32 {
@@ -3105,16 +3372,6 @@ fn resolve_initial_video(
     ))
 }
 
-/// The cursor the Deck asked for when it signed in.
-#[derive(Debug, Clone, Copy)]
-struct AuthenticatedCursor {
-    /// Its stored cursor preference.
-    preference: arcen_protocol::messages::CursorMode,
-    /// It draws host cursor images (`AuthResponse::cursor_image_v1`; the
-    /// authenticated value wins over the hello's echo).
-    draws_images: bool,
-}
-
 /// Extracts the credentials a client supplied, if the method is one this host
 /// offered.
 ///
@@ -3183,6 +3440,7 @@ fn admit_multi_monitor(
     request: Option<&arcen_protocol::messages::AuthMultiMonitorRequestMsg>,
     video: &AdmittedInitialVideo,
     desk: arcen_session::console_session::attached_desk::DeskDisplays,
+    cursor_mode: arcen_protocol::messages::CursorMode,
 ) -> Result<AdmittedMultiMonitor, String> {
     if request.is_none() {
         return Ok(None);
@@ -3206,12 +3464,13 @@ fn admit_multi_monitor(
     crate::multi_monitor::admit_virtual_request(
         capabilities.multi_monitor_v1.as_ref(),
         request,
-        resolved.plan,
+        video.served(resolved.plan),
         resolved.codec,
         &monitor_fps,
         pq_requested,
         force_sdr_panel(),
         desk,
+        cursor_mode,
     )
     .map(|admitted| admitted.map(|(plan, displays)| (plan, Some(displays))))
     .map_err(|error| error.to_string())
@@ -3235,6 +3494,7 @@ async fn admit_multi_monitor_off_runtime(
     request: Option<&arcen_protocol::messages::AuthMultiMonitorRequestMsg>,
     video: &AdmittedInitialVideo,
     desk: arcen_session::console_session::attached_desk::DeskDisplays,
+    cursor_mode: arcen_protocol::messages::CursorMode,
 ) -> Result<AdmittedMultiMonitor, String> {
     if request.is_none() {
         return Ok(None);
@@ -3264,6 +3524,7 @@ async fn admit_multi_monitor_off_runtime(
                 request.as_ref(),
                 &video,
                 desk,
+                cursor_mode,
             )
         },
     )
@@ -3283,6 +3544,7 @@ fn admit_lock_screen_monitor(
     capabilities: &AdvertisedCapabilities,
     request: Option<&arcen_protocol::messages::AuthMultiMonitorRequestMsg>,
     video: &AdmittedInitialVideo,
+    cursor_mode: arcen_protocol::messages::CursorMode,
 ) -> Result<AdmittedMultiMonitor, String> {
     if request.is_none() {
         return Ok(None);
@@ -3309,10 +3571,11 @@ fn admit_lock_screen_monitor(
     crate::multi_monitor::admit_on_existing_display(
         capabilities.multi_monitor_v1.as_ref(),
         request,
-        resolved.plan,
+        video.served(resolved.plan),
         resolved.codec,
         &monitor_fps,
         main,
+        cursor_mode,
     )
     .map(|plan| plan.map(|plan| (plan, None)))
     .map_err(|error| error.to_string())
@@ -3373,7 +3636,7 @@ async fn authenticate(
     admission: Option<&std::sync::Arc<arcen_session::session_admission::SessionAdmissionRuntime>>,
     relay_carrier: Option<u64>,
     service_check: Option<u64>,
-    users_desk_privacy: Option<arcen_session::console_session::desk_privacy::DeskPrivacyPolicy>,
+    policy: &SessionPolicy,
 ) -> Result<
     (
         String,
@@ -3381,7 +3644,7 @@ async fn authenticate(
         Option<arcen_protocol::messages::AuthMultiMonitorRequestMsg>,
         RequestedDesktop,
         Option<arcen_protocol::messages::ClientMonitor>,
-        AuthenticatedCursor,
+        CursorModeResultMsg,
         Option<String>,
         Option<AdmissionGuard>,
         Option<arcen_protocol::refine::LosslessRefineCapability>,
@@ -3474,6 +3737,31 @@ async fn authenticate(
         },
         (None, None) => Err(crate::auth::AuthFailure::InvalidCredentials),
     };
+    // Reject an unprovable request before a switch, display wake, slot
+    // takeover or either display arrangement. No hand-back is owed yet.
+    let deck_desk_privacy =
+        arcen_session::console_session::desk_privacy::DeckDeskPrivacy::from_request(
+            response.desk_privacy_request.as_deref(),
+        );
+    let desk_status = if outcome.is_ok() {
+        match policy.desk_privacy_hello(deck_desk_privacy) {
+            Ok(status) => status,
+            Err(refusal) => {
+                let result = serde_json::to_string(&AuthResult::session_setup_refused(
+                    refusal.deck_reason(),
+                ))
+                .map_err(|error| {
+                    HandshakeError::Transport(format!("encode auth_result: {error}"))
+                })?;
+                net::send_json(socket, result)
+                    .await
+                    .map_err(HandshakeError::Transport)?;
+                return Err(HandshakeError::DeskPrivacyRefused { refusal });
+            }
+        }
+    } else {
+        None
+    };
     // Another account proved its password and its Deck can confirm a change
     // of account: the service decides (`crate::handover`), not this agent,
     // which shows that account nothing and ends here.
@@ -3506,6 +3794,9 @@ async fn authenticate(
                 .await
                 .map_err(HandshakeError::Transport)?;
             return Err(error);
+        }
+        if let Offer::Ready(advertised) = offer {
+            advertised.desk_privacy = desk_status;
         }
     }
     // Read whenever the account is proved (above); only a proved sign-in
@@ -3575,23 +3866,36 @@ async fn authenticate(
     // is answered, as the Linux Pier admits its topology: a layout this host
     // cannot build is refused with its reason (`multi_monitor_refused`), not
     // closed without a word after "authenticated".
+    // The cursor, settled once from what the Deck authenticated with and before
+    // anything states it: the admitted displays' descriptors, the hello, the
+    // input result and the capture all read this one decision. The live
+    // readability check runs only for a proved account whose Deck draws images.
+    let cursor = cursor_result(
+        response.cursor_preference,
+        response.cursor_automatic_v1,
+        outcome.is_ok()
+            && host_sends_cursor_images(
+                response.cursor_image_v1,
+                crate::cursor_probe::desktop_cursor_images_readable,
+            ),
+    );
     // Read once the account is proved, before any display is made.
     let lock_screen = outcome.is_ok() && serves_lock_screen(serving_uid).await;
     let outcome = match outcome {
         Ok((authenticated, admission, video)) => match if lock_screen {
             let capabilities = capabilities.ok_or_else(unread)?;
-            admit_lock_screen_monitor(capabilities, response.multi_monitor_v1.as_ref(), &video)
+            admit_lock_screen_monitor(
+                capabilities,
+                response.multi_monitor_v1.as_ref(),
+                &video,
+                cursor.active,
+            )
         } else {
             // The desk around Match My Layout's displays, by the shared rule
             // (#843): the Deck's primary main, the desk's displays mirroring it.
             let desk = arcen_session::console_session::attached_desk::DeskDisplays::for_attachment(
                 true,
-                desk_privacy_plan(
-                    users_desk_privacy,
-                    arcen_session::console_session::desk_privacy::DeckDeskPrivacy::from_request(
-                        response.desk_privacy_request.as_deref(),
-                    ),
-                ),
+                policy.desk_privacy_plan(deck_desk_privacy),
             );
             admit_multi_monitor_off_runtime(
                 capabilities.ok_or_else(unread)?,
@@ -3599,6 +3903,7 @@ async fn authenticate(
                 response.multi_monitor_v1.as_ref(),
                 &video,
                 desk,
+                cursor.active,
             )
             .await
         } {
@@ -3659,18 +3964,13 @@ async fn authenticate(
                 .iter()
                 .find(|monitor| monitor.is_primary)
                 .cloned(),
-            AuthenticatedCursor {
-                preference: response.cursor_preference,
-                draws_images: response.cursor_image_v1,
-            },
+            cursor,
             response.timezone.take(),
             admission,
             response.lossless_refine_v1.take(),
             video,
             multi_monitor,
-            arcen_session::console_session::desk_privacy::DeckDeskPrivacy::from_request(
-                response.desk_privacy_request.as_deref(),
-            ),
+            deck_desk_privacy,
             lock_screen,
         )),
         Err(failure) => Err(HandshakeError::Rejected(failure)),
@@ -3696,6 +3996,58 @@ fn refused_auth_reply(refusal: arcen_protocol::messages::AuthResponseRefusal) ->
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// The fixtures below read a hello that must build; a test of the error
+    /// calls [`super::server_hello_json`] itself.
+    fn server_hello_json(capabilities: &AdvertisedCapabilities, os_user: &str) -> String {
+        super::server_hello_json(capabilities, os_user).expect("the hello builds")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn server_hello_json_for_multi(
+        capabilities: &AdvertisedCapabilities,
+        os_user: &str,
+        plan: arcen_media::session_plan::ResolvedVideoPlan,
+        codec: crate::encode::EncoderCodec,
+        active_pipeline: Option<arcen_protocol::messages::ServedStreamPipeline>,
+        multi_monitor: Option<&crate::multi_monitor::MacOsMultiMonitorPlan>,
+        picture: (u32, u32),
+        lossless_refine: Option<arcen_protocol::refine::LosslessRefineStatusMsg>,
+        stream_rate: Option<arcen_protocol::messages::StreamRateMsg>,
+    ) -> String {
+        super::server_hello_json_for_multi(
+            capabilities,
+            os_user,
+            plan,
+            codec,
+            active_pipeline,
+            multi_monitor,
+            picture,
+            lossless_refine,
+            stream_rate,
+        )
+        .expect("the hello builds")
+    }
+
+    /// A Deck's hello echoes the sign-in's automatic-cursor request, so a
+    /// fixture states the sign-in's from its hello; the handshake settles the
+    /// cursor at sign-in ([`super::cursor_result`]) and hands the result in.
+    fn negotiate_input_modes(
+        cursor_mode: arcen_protocol::messages::CursorMode,
+        client_hello: Option<&arcen_protocol::messages::ClientHelloMsg>,
+        native_tablet: &Result<(), String>,
+        cursor_images: bool,
+    ) -> crate::stream::InputModeResults {
+        super::negotiate_input_modes(
+            cursor_result(
+                cursor_mode,
+                client_hello.is_some_and(|hello| hello.cursor_automatic_v1),
+                cursor_images,
+            ),
+            client_hello,
+            native_tablet,
+        )
+    }
 
     #[test]
     fn an_unparsed_sign_in_reply_is_classified_by_its_type_alone() {
@@ -3894,7 +4246,7 @@ mod tests {
             disabled_mouse_compat: InputCapabilityAvailability::Available,
         };
         let native = input_mode_results(
-            CursorMode::Local,
+            cursor_result(CursorMode::Local, false, false),
             TabletModeMsg::UsbTabletBridge,
             deck,
             host_tablet_mode_capabilities(false),
@@ -3914,7 +4266,7 @@ mod tests {
         );
 
         let typed = input_mode_results(
-            CursorMode::Local,
+            cursor_result(CursorMode::Local, false, false),
             TabletModeMsg::LocalTermination,
             deck,
             host_tablet_mode_capabilities(false),
@@ -4414,6 +4766,315 @@ mod tests {
                 login.pen_proximity,
             ],
             [unavailable; 5]
+        );
+    }
+
+    #[test]
+    fn the_hello_states_each_gesture_route_and_every_button_it_injects() {
+        use arcen_protocol::messages::GestureRouteMsg::{Emulated, Native, Refused};
+        let input = |login_window: bool| {
+            serde_json::from_str::<arcen_protocol::messages::ServerHelloMsg>(&server_hello_json(
+                &AdvertisedCapabilities {
+                    login_window,
+                    ..capabilities()
+                },
+                "",
+            ))
+            .expect("Deck must be able to parse this")
+            .input_capabilities
+        };
+        let desktop = input(false);
+        assert_eq!(desktop.gestures, InputCapabilityAvailability::Available);
+        let routes = desktop.gesture_routes;
+        assert_eq!(
+            [
+                routes.magnify,
+                routes.rotate,
+                routes.smart_zoom,
+                routes.swipe
+            ],
+            [Emulated, Refused, Emulated, Emulated]
+        );
+        assert_ne!(
+            routes.magnify, Native,
+            "a Control-scroll zoom is a shortcut"
+        );
+        assert!((1..=5).all(|button| desktop.mouse_buttons.accepts(button)));
+        assert!(!desktop.mouse_buttons.accepts(6));
+        // A pixel is native on a desktop and an explicit wheel fallback at
+        // the login window; `precise_scroll_v1` says neither.
+        assert_eq!(
+            desktop.pixel_scroll,
+            arcen_protocol::messages::GestureRouteMsg::Native
+        );
+        // The login window creates no CGEvent: nothing is offered there.
+        let login = input(true);
+        assert_eq!(login.gestures, InputCapabilityAvailability::Unavailable);
+        assert_eq!(
+            login.pixel_scroll,
+            arcen_protocol::messages::GestureRouteMsg::Emulated
+        );
+        assert!(
+            [
+                login.gesture_routes.magnify,
+                login.gesture_routes.rotate,
+                login.gesture_routes.smart_zoom,
+                login.gesture_routes.swipe
+            ]
+            .iter()
+            .all(|route| *route == Refused)
+        );
+    }
+
+    #[test]
+    fn a_hello_must_offer_the_transport_the_connection_runs_on() {
+        let quic = arcen_protocol::CAPABILITY_TRANSPORT_QUIC;
+        let hello = |offer: &[&str]| arcen_protocol::messages::ClientHelloMsg {
+            transport_capabilities: offer.iter().map(|id| (*id).to_owned()).collect(),
+            ..Default::default()
+        };
+        assert_eq!(check_transport_offer(quic, Some(&hello(&[quic]))), Ok(quic));
+        assert_eq!(
+            check_transport_offer(quic, Some(&hello(&["transport:wss-v1", quic]))),
+            Ok(quic)
+        );
+        // Missing, unreadable, unknown and mismatched offers are all refused.
+        for refused in [
+            check_transport_offer(quic, Some(&hello(&[]))),
+            check_transport_offer(quic, None),
+            check_transport_offer(quic, Some(&hello(&["transport:wss-v1"]))),
+            check_transport_offer(quic, Some(&hello(&["transport:unknown"]))),
+            check_transport_offer("transport:wss-v1", Some(&hello(&[quic]))),
+        ] {
+            assert!(refused.is_err(), "{refused:?}");
+        }
+        let error = HandshakeError::TransportOffer {
+            refusal: arcen_protocol::TransportRefusal::NoOffer,
+            admission: None,
+        };
+        assert!(error.to_string().contains("offered no transport"));
+    }
+
+    /// A host hello that cannot be built is never replaced by one that states
+    /// only its type: the admitted Deck is told why through the one
+    /// authenticated before-hello hand-back, still holding its session slot
+    /// so the lock comes first and the slot goes back afterwards.
+    #[test]
+    fn a_hello_the_host_cannot_build_is_refused_with_a_reason_and_keeps_the_slot() {
+        use arcen_session::session_admission::{ClaimStep, SessionAdmissionRuntime, SlotClaim};
+        let runtime = SessionAdmissionRuntime::new();
+        let ClaimStep::Admitted(lease) =
+            runtime.claim(&mut SlotClaim::new("uid:501"), Duration::ZERO)
+        else {
+            panic!("a free slot is taken at once");
+        };
+        let guard = AdmissionGuard {
+            runtime: std::sync::Arc::clone(&runtime),
+            lease: Some(lease),
+        };
+        let invalid =
+            arcen_protocol::messages::AuthMultiMonitorOfferMsg::new(0, Vec::new(), Vec::new())
+                .expect_err("an empty offer is invalid");
+        let (reason, admission, reported) = HandshakeError::HelloUnavailable {
+            error: HelloError::MultiMonitor(invalid),
+            admission: Some(guard),
+        }
+        .into_hello_refusal()
+        .expect("an unbuildable hello is a hello refusal");
+        assert!(reason.starts_with("multi_monitor_refused: "), "{reason}");
+        assert!(matches!(
+            reported,
+            HandshakeError::HelloUnavailable {
+                admission: None,
+                ..
+            }
+        ));
+        // Carried out of the error, so the hand-back still owns it.
+        let admission = admission.expect("the slot travels with the refusal");
+        let ClaimStep::Refused(_) = runtime.claim(&mut SlotClaim::new("uid:502"), Duration::ZERO)
+        else {
+            panic!("another account does not get a slot that is still held");
+        };
+        drop(admission);
+        assert!(matches!(
+            runtime.claim(&mut SlotClaim::new("uid:502"), Duration::ZERO),
+            ClaimStep::Admitted(_)
+        ));
+    }
+
+    #[test]
+    fn what_a_deck_is_told_of_an_unbuildable_hello_fits_a_close_reason_and_hides_serializer_text() {
+        let serialize = HelloError::Serialize("recursion limit \u{1F980}".repeat(40));
+        let reason = serialize.deck_reason();
+        assert!(reason.starts_with("session_setup_failed: "), "{reason}");
+        assert!(!reason.contains("recursion"), "{reason}");
+        assert!(reason.len() <= 123, "{reason}");
+        assert!(serialize.to_string().contains("did not serialize"));
+    }
+
+    #[test]
+    fn a_hello_without_a_topology_still_builds() {
+        let json = super::server_hello_json(&capabilities(), "alice").expect("builds");
+        let hello: arcen_protocol::messages::ServerHelloMsg =
+            serde_json::from_str(&json).expect("parses");
+        assert_eq!(hello.msg_type, arcen_protocol::messages::SERVER_HELLO);
+        assert_eq!(hello.screen_width, 1920);
+        assert_eq!(
+            hello.negotiated_transport.as_deref(),
+            Some(arcen_transport::CAPABILITY_TRANSPORT_QUIC)
+        );
+    }
+
+    #[test]
+    fn a_deck_that_asked_for_the_automatic_cursor_at_sign_in_is_settled_once() {
+        use arcen_protocol::messages::{ClientHelloMsg, CursorMode};
+        // Asked at sign-in, nothing readable: the pointer is drawn into the
+        // video, however the hello echoes it afterwards.
+        let settled = cursor_result(CursorMode::Local, true, false);
+        assert_eq!(settled.active, CursorMode::Host);
+        for echo in [false, true] {
+            let hello = ClientHelloMsg::default().with_cursor_automatic_v1(echo);
+            let results = super::negotiate_input_modes(settled.clone(), Some(&hello), &Ok(()));
+            assert_eq!(results.cursor, settled, "echo {echo}");
+        }
+        assert!(super::negotiate_input_modes(settled.clone(), None, &Ok(())).cursor == settled);
+    }
+
+    /// A refused hello of an admitted Deck is split into what the Deck is
+    /// told and the error to report; nothing else is taken for one.
+    #[test]
+    fn a_hello_refusal_after_sign_in_is_split_for_the_one_hand_back() {
+        let mismatch = arcen_protocol::messages::require_current_input_protocol(4).unwrap_err();
+        let (reason, admission, reported) = HandshakeError::InputProtocol {
+            mismatch,
+            admission: None,
+        }
+        .into_hello_refusal()
+        .expect("an input revision mismatch is a hello refusal");
+        assert_eq!(reason, mismatch.to_string());
+        assert!(admission.is_none());
+        assert!(matches!(reported, HandshakeError::InputProtocol { .. }));
+
+        for refusal in [
+            arcen_protocol::TransportRefusal::NoOffer,
+            arcen_protocol::TransportRefusal::NotOffered,
+        ] {
+            let (reason, _, reported) = HandshakeError::TransportOffer {
+                refusal,
+                admission: None,
+            }
+            .into_hello_refusal()
+            .expect("a transport refusal is a hello refusal");
+            assert_eq!(reason, arcen_protocol::TRANSPORT_REFUSAL_REASON);
+            assert!(matches!(
+                reported,
+                HandshakeError::TransportOffer { refusal: kept, .. } if kept == refusal
+            ));
+        }
+
+        for other in [
+            HandshakeError::PeerClosed,
+            HandshakeError::AuthTimeout,
+            HandshakeError::UnexpectedMessage("x".to_owned()),
+        ] {
+            assert!(other.into_hello_refusal().is_err());
+        }
+    }
+
+    #[test]
+    fn the_hello_never_states_a_desk_state_nothing_has_proved() {
+        use arcen_session::console_session::desk_privacy::{
+            DeckDeskPrivacy, DeskPrivacyPlan, DeskPrivacyPolicy, DeskPrivacyRefusal,
+            DeskPrivacySetting, DeskPrivacyStatus,
+        };
+        let user = |setting| SessionPolicy {
+            serving_uid: Some(501),
+            desk_privacy: DeskPrivacyPolicy::resolve(setting),
+            ..SessionPolicy::default()
+        };
+        let login = |setting| SessionPolicy {
+            login_window: true,
+            ..user(setting)
+        };
+        let private = DeckDeskPrivacy::Private;
+        let visible = DeckDeskPrivacy::Visible;
+        // A pending best-effort desk is not private until arming reads it
+        // back; the real status follows as an update.
+        assert_eq!(
+            user(None).desk_privacy_hello(private),
+            Ok(Some(DeskPrivacyStatus::NotPrivate))
+        );
+        // A required desk this Mac cannot prove is refused before a hello,
+        // whatever the Deck asked.
+        for deck in [private, visible] {
+            assert_eq!(
+                user(Some(DeskPrivacySetting::Required)).desk_privacy_hello(deck),
+                Err(DeskPrivacyRefusal::PenTouchUnproved)
+            );
+        }
+        // Visible and off are stated as they are.
+        assert_eq!(
+            user(None).desk_privacy_hello(visible),
+            Ok(Some(DeskPrivacyPlan::DeckVisible.status()))
+        );
+        assert_eq!(
+            user(Some(DeskPrivacySetting::Off)).desk_privacy_hello(private),
+            Ok(Some(DeskPrivacyPlan::OperatorOff.status()))
+        );
+        // The login window's sign-in is judged the same way.
+        assert_eq!(
+            login(Some(DeskPrivacySetting::Required)).desk_privacy_hello(private),
+            Err(DeskPrivacyRefusal::PreExposureUnproved)
+        );
+        assert_eq!(
+            login(None).desk_privacy_hello(private),
+            Ok(Some(DeskPrivacyStatus::NotPrivate))
+        );
+        assert_eq!(login(None).desk_privacy_hello(visible), Ok(None));
+        // `serve` has no desk.
+        assert_eq!(
+            SessionPolicy::default().desk_privacy_hello(private),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn the_one_hello_builder_carries_the_conservative_status_for_every_display_route() {
+        use arcen_session::console_session::desk_privacy::DeskPrivacyStatus;
+        let hello = AdvertisedCapabilities {
+            desk_privacy: Some(crate::desk_privacy::PENDING_STATUS),
+            ..capabilities()
+        };
+        let parsed: arcen_protocol::messages::ServerHelloMsg =
+            serde_json::from_str(&server_hello_json(&hello, "")).expect("a hello");
+        assert_eq!(
+            parsed.desk_privacy.as_deref(),
+            Some(DeskPrivacyStatus::NotPrivate.token())
+        );
+    }
+
+    #[test]
+    fn a_deck_on_another_input_revision_is_refused_before_any_input() {
+        let current = arcen_protocol::messages::ClientHelloMsg::default();
+        assert!(check_input_protocol(Some(&current)).is_ok());
+        for revision in [0, 4, 6] {
+            let hello = arcen_protocol::messages::ClientHelloMsg {
+                input_protocol_version: revision,
+                ..Default::default()
+            };
+            let refusal = check_input_protocol(Some(&hello)).unwrap_err();
+            assert_eq!(refusal.received, revision);
+            let text = HandshakeError::InputProtocol {
+                mismatch: refusal,
+                admission: None,
+            }
+            .to_string();
+            assert!(text.contains("requires v5"), "{text}");
+        }
+        assert_eq!(
+            check_input_protocol(None).unwrap_err().received,
+            0,
+            "a hello that cannot be read states no revision"
         );
     }
 
@@ -5168,6 +5829,53 @@ mod tests {
         assert_eq!(native_tablet_offer(&default, &no_hid), no_hid);
     }
 
+    /// GAP-061: the macOS Pier states device forwarding in its hello only as
+    /// far as it proved virtual HID here. Offered is not accepted and not
+    /// hardware-qualified: this pins the offer, which a Deck then answers
+    /// per device.
+    #[test]
+    fn the_hello_offers_device_forwarding_only_where_virtual_hid_is_proved() {
+        use arcen_protocol::messages::{ClientHelloMsg, ServerHelloMsg, UsbHidForward};
+        let hello = |capabilities: &AdvertisedCapabilities| {
+            serde_json::from_str::<ServerHelloMsg>(&server_hello_json(capabilities, "alice"))
+                .expect("parse")
+        };
+
+        let proved = AdvertisedCapabilities {
+            virtual_hid: Ok(()),
+            ..capabilities()
+        };
+        let offered = hello(&proved);
+        assert_eq!(offered.usb_hid_forward(), UsbHidForward::On);
+        assert!(offered.usb_hard_devices_v1());
+        assert_eq!(
+            offered.usb_hard_devices_max(),
+            usize::from(proved.hid_forward.max_devices())
+        );
+        let terms = forwarding_terms(None, &proved);
+        assert!(terms.offered && terms.unavailable.is_none());
+        // Offered by the Pier, not yet taken by a Deck that did not ask.
+        assert!(!terms.deck_forwards && !terms.records);
+        let deck = ClientHelloMsg::default()
+            .with_usb_hard_devices_v1()
+            .with_usb_hid_forward_v1();
+        let terms = forwarding_terms(Some(&deck), &proved);
+        assert!(terms.offered && terms.records && terms.deck_forwards);
+
+        // Virtual HID not proved: the hello says off, with the reason a Deck
+        // can show, and offers no per-device records.
+        let unproved = capabilities();
+        let refused = hello(&unproved);
+        assert_eq!(refused.usb_hid_forward(), UsbHidForward::Off);
+        assert!(!refused.usb_hard_devices_v1());
+        let terms = forwarding_terms(Some(&deck), &unproved);
+        assert!(!terms.offered);
+        assert_eq!(
+            terms.unavailable.as_deref(),
+            Some(crate::bridged_tablet::NOT_BUILT)
+        );
+    }
+
     #[test]
     fn host_pointer_positions_are_reported_only_for_a_pen_this_host_reads() {
         use arcen_protocol::messages::{
@@ -5338,7 +6046,7 @@ mod tests {
         };
         let settle = |offer: Result<(), String>, client: &ClientHelloMsg| {
             let mut results = input_mode_results(
-                arcen_protocol::messages::CursorMode::Local,
+                cursor_result(arcen_protocol::messages::CursorMode::Local, false, false),
                 TabletModeMsg::UsbTabletBridge,
                 deck,
                 host_tablet_mode_capabilities(offer.is_ok()),
@@ -5493,6 +6201,17 @@ mod tests {
         arcen_protocol::messages::AuthResult,
         Result<(), HandshakeError>,
     ) {
+        sign_in_with_policy(username, password, &SessionPolicy::default()).await
+    }
+
+    async fn sign_in_with_policy(
+        username: &str,
+        password: &str,
+        policy: &SessionPolicy,
+    ) -> (
+        arcen_protocol::messages::AuthResult,
+        Result<(), HandshakeError>,
+    ) {
         use arcen_protocol::messages::{
             AuthResponse, AuthResult, ClientVideoCapabilitiesMsg, InitialVideoRequestMsg,
             QualitySettings, VideoSelectionIntent,
@@ -5538,10 +6257,43 @@ mod tests {
         let capabilities = capabilities();
         let mut offer = Offer::Ready(Box::new(capabilities.clone()));
         let pier_side = authenticate(
-            &mut pier, &mut offer, None, None, false, None, None, None, None, None,
+            &mut pier,
+            &mut offer,
+            None,
+            policy.serving_uid,
+            false,
+            None,
+            None,
+            None,
+            None,
+            policy,
         );
         let (result, outcome) = tokio::join!(deck_side, pier_side);
         (result, outcome.map(|_| ()))
+    }
+
+    #[tokio::test]
+    async fn required_privacy_refuses_after_credentials_before_video_or_session_setup() {
+        use arcen_session::console_session::desk_privacy::{DeskPrivacyPolicy, DeskPrivacySetting};
+        let _turn = SIGN_IN_TESTS.lock().await;
+        for login_window in [true, false] {
+            let policy = SessionPolicy {
+                serving_uid: (!login_window).then_some(501),
+                login_window,
+                desk_privacy: DeskPrivacyPolicy::resolve(Some(DeskPrivacySetting::Required)),
+                ..SessionPolicy::default()
+            };
+            let (result, outcome) = sign_in_with_policy("privacy-test", "valid", &policy).await;
+            assert!(!result.success && result.session_setup_failed);
+            assert!(result.message.starts_with("console_privacy_unavailable:"));
+            assert!(matches!(
+                outcome,
+                Err(HandshakeError::DeskPrivacyRefused { .. })
+            ));
+            let (result, _) = sign_in_with_policy("privacy-test", "wrong", &policy).await;
+            assert!(!result.success && !result.session_setup_failed);
+            assert!(!result.message.contains("privacy"));
+        }
     }
 
     /// A Mac whose displays are asleep still asks for the password, and a
@@ -5578,7 +6330,7 @@ mod tests {
         let policy = SessionPolicy::default();
         let mut offer = Offer::AfterSignIn(&policy);
         let pier_side = authenticate(
-            &mut pier, &mut offer, None, None, false, None, None, None, None, None,
+            &mut pier, &mut offer, None, None, false, None, None, None, None, &policy,
         );
         let (result, outcome) = tokio::join!(deck_side, pier_side);
         assert!(!result.success);
@@ -5618,7 +6370,7 @@ mod tests {
             None,
             None,
             None,
-            None,
+            &SessionPolicy::default(),
         )
         .await;
         assert!(
@@ -5641,7 +6393,7 @@ mod tests {
             None,
             None,
             None,
-            None,
+            &SessionPolicy::default(),
         )
         .await;
         assert!(
@@ -5680,8 +6432,9 @@ mod tests {
             };
             let capabilities = capabilities();
             let mut offer = Offer::Ready(Box::new(capabilities.clone()));
+            let policy = SessionPolicy::default();
             let pier_side = authenticate(
-                &mut pier, &mut offer, None, None, false, None, None, None, None, None,
+                &mut pier, &mut offer, None, None, false, None, None, None, None, &policy,
             );
             let ((), outcome) = tokio::join!(deck_side, pier_side);
             let error = outcome.map(|_| ()).expect_err("refused");
@@ -5719,8 +6472,9 @@ mod tests {
         // This host offered no multi-monitor support at all.
         let capabilities = capabilities();
         let mut offer = Offer::Ready(Box::new(capabilities.clone()));
+        let policy = SessionPolicy::default();
         let pier_side = authenticate(
-            &mut pier, &mut offer, None, None, false, None, None, None, None, None,
+            &mut pier, &mut offer, None, None, false, None, None, None, None, &policy,
         );
         let (result, outcome) = tokio::join!(deck_side, pier_side);
         assert!(!result.success);

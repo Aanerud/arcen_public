@@ -30,6 +30,7 @@
 //!   newest sender of a role across reopenings.
 
 use std::num::{NonZeroU32, NonZeroU64};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -49,7 +50,8 @@ use super::{
     LaneReceiver, LaneRuntimeConfig, LaneSender, LaneWaitError, QuicTransportError,
 };
 use crate::lanes::{
-    LaneEndReason, LaneFailure, LaneRecoveryAction, LaneRegistryError, SupersededLane,
+    ConnectionEnd, LaneEndReason, LaneFailure, LaneRecoveryAction, LaneRegistryError,
+    SupersededLane,
 };
 
 /// Encodes a session record as one lane record (length prefix included).
@@ -1093,6 +1095,25 @@ pub const fn control_lane_end(exit: &LaneExit) -> ControlLaneEnd {
     }
 }
 
+/// The detail a Pier logs for a control lane that ended with `exit`: the
+/// transport-layout mismatch, or, for a lost connection whose close was
+/// observed (`cause`), how it ended; otherwise the exit itself.
+#[must_use]
+pub fn control_exit_detail(exit: &LaneExit, cause: Option<ConnectionEnd>) -> String {
+    match (exit, cause) {
+        (
+            LaneExit::ConnectionLost {
+                mismatch: Some(mismatch),
+            },
+            _,
+        ) => mismatch.message(),
+        (LaneExit::ConnectionLost { mismatch: None }, Some(end)) => {
+            format!("control lane ended: {}", end_detail(end))
+        }
+        (other, _) => format!("control lane ended: {other:?}"),
+    }
+}
+
 /// The control lane of one connection as a `Stream` of received
 /// [`SessionRecord`]s and a `Sink` of records to send, so a product's
 /// existing session code (authentication, hello, attachment dispatch) runs
@@ -1120,6 +1141,7 @@ pub struct SessionLaneSocket {
     read: SocketReadState,
     write: Option<SocketWrite>,
     close_sent: bool,
+    end_log: Arc<ControlEndLog>,
 }
 
 impl std::fmt::Debug for SessionLaneSocket {
@@ -1142,7 +1164,30 @@ impl SessionLaneSocket {
             read: SocketReadState::Idle(control.reader),
             write: None,
             close_sent: false,
+            end_log: Arc::new(ControlEndLog::default()),
         }
+    }
+
+    /// Records why the control lane ended, once, at the boundary where the
+    /// owner learns it: the initiating event first, then the QUIC cause
+    /// when the connection's own close is observed (bounded by
+    /// [`SESSION_CONTROL_LINGER`], off the caller's path). Later calls and
+    /// the drop keep the first initiator. An owner that ends the session
+    /// itself, such as a Deck whose control lane stalled, calls it with
+    /// [`ControlEnd::LocalStall`] before dropping the socket.
+    pub fn record_control_end(&self, initiator: ControlEnd) {
+        self.end_log.initiated(self.lanes.connection(), initiator);
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let connection = self.lanes.connection().clone();
+        let log = self.end_log.clone();
+        // In the caller's span, so a product's session id tags the lines.
+        runtime.spawn(tracing::Instrument::in_current_span(async move {
+            let _ =
+                tokio::time::timeout(SESSION_CONTROL_LINGER, log_close_cause(&connection, &log))
+                    .await;
+        }));
     }
 
     /// The connection's lanes, for the attachment's workers.
@@ -1160,6 +1205,9 @@ impl SessionLaneSocket {
 
 impl Drop for SessionLaneSocket {
     fn drop(&mut self) {
+        // Before any local close, so the cause is not the close that follows.
+        self.end_log
+            .initiated(self.lanes.connection(), ControlEnd::LocalDrop);
         let read = std::mem::replace(&mut self.read, SocketReadState::Done);
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             close_in_order(&self.lanes);
@@ -1167,14 +1215,16 @@ impl Drop for SessionLaneSocket {
         };
         let Some(slot) = session_linger_slot() else {
             close_in_order(&self.lanes);
+            self.record_control_end(ControlEnd::LocalDrop);
             return;
         };
         let lanes = self.lanes.clone();
         let sender = self.sender.clone();
-        runtime.spawn(async move {
-            close_gracefully(lanes, sender, read).await;
+        let log = self.end_log.clone();
+        runtime.spawn(tracing::Instrument::in_current_span(async move {
+            close_gracefully(lanes, sender, read, log).await;
             drop(slot);
-        });
+        }));
     }
 }
 
@@ -1198,7 +1248,12 @@ fn close_in_order(lanes: &LaneConnection) {
 /// close in order. Both endpoints may run this at once without waiting on
 /// each other: each side's wait ends on the other's finish, which comes
 /// first.
-async fn close_gracefully(lanes: LaneConnection, sender: LaneSender, read: SocketReadState) {
+async fn close_gracefully(
+    lanes: LaneConnection,
+    sender: LaneSender,
+    read: SocketReadState,
+    log: Arc<ControlEndLog>,
+) {
     sender.finish();
     let connection = lanes.connection().clone();
     let _ = tokio::time::timeout(SESSION_CONTROL_LINGER, async {
@@ -1210,6 +1265,80 @@ async fn close_gracefully(lanes: LaneConnection, sender: LaneSender, read: Socke
     })
     .await;
     close_in_order(&lanes);
+    log_close_cause(lanes.connection(), &log).await;
+}
+
+/// What ended a session's control lane, as its owner first learned it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlEnd {
+    /// The peer finished its control lane: a clean end of stream.
+    CleanEof,
+    /// The peer closed the connection in order.
+    PeerClosedInOrder,
+    /// The peer sent its control Close record: an explicit departure,
+    /// not a QUIC close code.
+    PeerCloseRecord,
+    /// Reading the control lane failed.
+    ReadError,
+    /// This endpoint's control lane stalled and its owner gave up.
+    LocalStall,
+    /// This endpoint dropped the socket.
+    LocalDrop,
+}
+
+impl ControlEnd {
+    /// Stable token.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::CleanEof => "clean_eof",
+            Self::PeerClosedInOrder => "peer_closed_in_order",
+            Self::PeerCloseRecord => "peer_close_record",
+            Self::ReadError => "read_error",
+            Self::LocalStall => "local_stall",
+            Self::LocalDrop => "local_drop",
+        }
+    }
+}
+
+/// What has been logged for one connection's end: the initiating event and
+/// the QUIC cause, each at most once.
+#[derive(Debug, Default)]
+struct ControlEndLog {
+    initiated: AtomicBool,
+    cause: AtomicBool,
+}
+
+impl ControlEndLog {
+    fn initiated(&self, connection: &Connection, initiator: ControlEnd) {
+        if !self.initiated.swap(true, Ordering::AcqRel) {
+            tracing::info!(
+                target: "arcen::transport",
+                connection = connection.stable_id(),
+                "control lane ended: {}",
+                initiator.token()
+            );
+        }
+    }
+}
+
+/// Logs how `connection` ended, once per `log`.
+async fn log_close_cause(connection: &Connection, log: &ControlEndLog) {
+    let error = connection.closed().await;
+    if !log.cause.swap(true, Ordering::AcqRel) {
+        tracing::info!(
+            target: "arcen::transport",
+            connection = connection.stable_id(),
+            "{}",
+            end_detail(crate::quic::connection_end(&error))
+        );
+    }
+}
+
+/// The text for a control lane whose connection ended as `end`, shared by
+/// the error detail and the close log.
+fn end_detail(end: ConnectionEnd) -> String {
+    format!("QUIC connection ended: {end}")
 }
 
 /// Reads the peer's side of the control lane to its end, discarding what
@@ -1258,6 +1387,9 @@ impl futures_core::Stream for SessionLaneSocket {
                     }
                     Poll::Ready((reader, Ok(record))) => {
                         this.read = SocketReadState::Idle(reader);
+                        if matches!(record, SessionRecord::Close(_)) {
+                            this.record_control_end(ControlEnd::PeerCloseRecord);
+                        }
                         return Poll::Ready(Some(Ok(record)));
                     }
                     Poll::Ready((
@@ -1269,15 +1401,22 @@ impl futures_core::Stream for SessionLaneSocket {
                                 ..
                             },
                         ),
-                    )) => return Poll::Ready(None),
+                    )) => {
+                        this.record_control_end(ControlEnd::CleanEof);
+                        return Poll::Ready(None);
+                    }
                     // Every record the peer sent was read first (a closed
                     // connection still hands out what it received).
                     Poll::Ready((_, Err(LaneExit::ConnectionLost { mismatch: None })))
                         if closed_in_order(this.lanes.connection()) =>
                     {
+                        this.record_control_end(ControlEnd::PeerClosedInOrder);
                         return Poll::Ready(None);
                     }
-                    Poll::Ready((_, Err(exit))) => return Poll::Ready(Some(Err(exit))),
+                    Poll::Ready((_, Err(exit))) => {
+                        this.record_control_end(ControlEnd::ReadError);
+                        return Poll::Ready(Some(Err(exit)));
+                    }
                 },
             }
         }
@@ -1369,5 +1508,28 @@ mod tests {
         for lost in [ConnectionError::TimedOut, ConnectionError::Reset] {
             assert_eq!(preauth_end(Some(&lost)), PreauthEnd::ConnectionLost);
         }
+    }
+
+    #[test]
+    fn a_lost_control_lane_names_its_observed_cause() {
+        let lost = LaneExit::ConnectionLost { mismatch: None };
+        for (cause, text) in [
+            (ConnectionEnd::PeerClosed { code: 7 }, "peer_closed(7)"),
+            (ConnectionEnd::IdleTimeout, "idle_timeout"),
+        ] {
+            assert!(control_exit_detail(&lost, Some(cause)).ends_with(text));
+        }
+        assert_eq!(
+            control_exit_detail(&lost, None),
+            format!("control lane ended: {lost:?}")
+        );
+        let mismatch = PeerTransportMismatch::LaneVersion { received: 2 };
+        let exit = LaneExit::ConnectionLost {
+            mismatch: Some(mismatch),
+        };
+        assert_eq!(
+            control_exit_detail(&exit, Some(ConnectionEnd::Reset)),
+            mismatch.message()
+        );
     }
 }

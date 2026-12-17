@@ -26,6 +26,8 @@
 use super::device::Gpu;
 use super::swapchain::VideoSwapchain;
 use super::{Result, hr};
+use arcen_deck_core::present::fit::PictureRect;
+use arcen_input::deck_pen::ImageRect;
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct3D11::{D3D11_BOX, ID3D11Texture2D};
 use windows::Win32::Graphics::DirectComposition::*;
@@ -35,38 +37,87 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::core::Interface;
 
-/// Where the source picture lands in the client area: uniform scale,
-/// centred (letterbox / pillarbox), in client pixels.
+/// Where the source picture lands in the client area, in client pixels:
+/// the shared [`PictureRect::pixel_fit`], both edges snapped. The composition
+/// scales, the cursor layer, the overlay and every pointer inverse use this
+/// one rectangle.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct VideoFit {
-    pub scale: f32,
-    pub offset_x: f32,
-    pub offset_y: f32,
+    pub rect: PictureRect,
+    pub source: (u32, u32),
 }
 
 impl VideoFit {
     /// Fits `source` into `client` keeping its aspect ratio. A source that
     /// equals the client is placed 1:1 (pixel exact).
     #[must_use]
-    #[allow(clippy::cast_precision_loss, reason = "pixel sizes are far below 2^24")]
     pub fn new(source: (u32, u32), client: (u32, u32)) -> Self {
-        let (sw, sh) = (source.0.max(1) as f32, source.1.max(1) as f32);
-        let (cw, ch) = (client.0 as f32, client.1 as f32);
-        let scale = (cw / sw).min(ch / sh);
+        let source = (source.0.max(1), source.1.max(1));
         Self {
-            scale,
-            offset_x: ((cw - sw * scale) / 2.0).round(),
-            offset_y: ((ch - sh * scale) / 2.0).round(),
+            rect: PictureRect::pixel_fit(source, client),
+            source,
         }
+    }
+
+    /// The horizontal scale the composition applies to the source.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss, reason = "pixel sizes are far below 2^24")]
+    pub fn scale_x(self) -> f32 {
+        self.rect.width / self.source.0 as f32
+    }
+
+    /// The vertical scale the composition applies to the source. Each edge
+    /// snaps on its own, so this may differ from [`Self::scale_x`] by under
+    /// a pixel's worth.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss, reason = "pixel sizes are far below 2^24")]
+    pub fn scale_y(self) -> f32 {
+        self.rect.height / self.source.1 as f32
+    }
+
+    /// The scale of images drawn with the picture (the host cursor).
+    #[must_use]
+    pub fn image_scale(self) -> f32 {
+        self.scale_x()
+    }
+
+    /// Whether the picture is the source pixel for pixel at the origin.
+    #[must_use]
+    #[allow(clippy::cast_precision_loss, reason = "pixel sizes are far below 2^24")]
+    pub fn is_one_to_one(self) -> bool {
+        let exact = |a: f32, b: f32| (a - b).abs() < f32::EPSILON;
+        exact(self.rect.left, 0.0)
+            && exact(self.rect.top, 0.0)
+            && exact(self.rect.width, self.source.0 as f32)
+            && exact(self.rect.height, self.source.1 as f32)
     }
 
     /// A source pixel position in client pixels.
     #[must_use]
+    #[allow(clippy::cast_precision_loss, reason = "pixel sizes are far below 2^24")]
     pub fn to_client(self, x: f32, y: f32) -> (f32, f32) {
         (
-            self.offset_x + x * self.scale,
-            self.offset_y + y * self.scale,
+            self.rect.left + x * self.rect.width / self.source.0 as f32,
+            self.rect.top + y * self.rect.height / self.source.1 as f32,
         )
+    }
+
+    /// A client position in source pixels, unclamped: the inverse of the
+    /// drawn picture.
+    #[must_use]
+    pub fn source_point(self, x: f32, y: f32) -> Option<(f64, f64)> {
+        self.rect.source_point(self.source, x, y)
+    }
+
+    /// The picture as the rectangle the input path maps pointers against.
+    #[must_use]
+    pub fn image_rect(self) -> ImageRect {
+        ImageRect {
+            left: f64::from(self.rect.left),
+            top: f64::from(self.rect.top),
+            width: f64::from(self.rect.width),
+            height: f64::from(self.rect.height),
+        }
     }
 }
 
@@ -181,13 +232,15 @@ impl CompositionTree {
         let fit = VideoFit::new(source, client);
         if self.fit != Some(fit) {
             unsafe {
-                hr("SetScaleX", self.scale.SetScaleX2(fit.scale))?;
-                hr("SetScaleY", self.scale.SetScaleY2(fit.scale))?;
-                hr("SetOffsetX", self.translate.SetOffsetX2(fit.offset_x))?;
-                hr("SetOffsetY", self.translate.SetOffsetY2(fit.offset_y))?;
+                hr("SetScaleX", self.scale.SetScaleX2(fit.scale_x()))?;
+                hr("SetScaleY", self.scale.SetScaleY2(fit.scale_y()))?;
+                hr("SetOffsetX", self.translate.SetOffsetX2(fit.rect.left))?;
+                hr("SetOffsetY", self.translate.SetOffsetY2(fit.rect.top))?;
             }
             // Pixel exact at 1:1: no filtering.
-            let mode = if (fit.scale - 1.0).abs() < f32::EPSILON {
+            let mode = if (fit.scale_x() - 1.0).abs() < f32::EPSILON
+                && (fit.scale_y() - 1.0).abs() < f32::EPSILON
+            {
                 DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
             } else {
                 DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR
@@ -603,14 +656,12 @@ mod tests {
 
     #[test]
     fn a_same_size_source_is_placed_one_to_one() {
-        assert_eq!(
-            VideoFit::new((1800, 1130), (1800, 1130)),
-            VideoFit {
-                scale: 1.0,
-                offset_x: 0.0,
-                offset_y: 0.0
-            }
-        );
+        let fit = VideoFit::new((1800, 1130), (1800, 1130));
+        assert!(fit.is_one_to_one());
+        assert!((fit.scale_x() - 1.0).abs() < f32::EPSILON);
+        assert!((fit.scale_y() - 1.0).abs() < f32::EPSILON);
+        assert!(fit.image_rect().left.abs() < f64::EPSILON);
+        assert!(fit.image_rect().top.abs() < f64::EPSILON);
     }
 
     fn mesh_at(rect: egui::Rect, clip: egui::Rect) -> egui::ClippedPrimitive {
@@ -677,15 +728,77 @@ mod tests {
     }
 
     #[test]
-    fn a_wider_source_is_letterboxed_and_centred() {
+    fn a_wider_source_is_letterboxed_and_both_edges_are_snapped() {
         let fit = VideoFit::new((1920, 1080), (1000, 1000));
-        assert!((fit.scale - 1000.0 / 1920.0).abs() < 1e-6);
-        assert!(fit.offset_x.abs() < f32::EPSILON);
-        assert!((fit.offset_y - 219.0).abs() < f32::EPSILON);
+        assert_eq!(
+            fit.rect,
+            PictureRect {
+                left: 0.0,
+                top: 219.0,
+                width: 1000.0,
+                height: 562.0
+            }
+        );
+        // The far edge is a whole pixel (781), not the 781.5 the old
+        // near-edge rounding left half covered.
         let (x, y) = fit.to_client(1920.0, 1080.0);
         assert!(
-            (x - 1000.0).abs() < 1e-3 && (y - 781.5).abs() < 1e-3,
+            (x - 1000.0).abs() < 1e-3 && (y - 781.0).abs() < 1e-3,
             "{x} {y}"
         );
+        assert!(
+            fit.scale_x() > fit.scale_y() - 1e-3 && (fit.scale_x() - fit.scale_y()).abs() < 1e-3
+        );
+        assert!(!fit.is_one_to_one());
+    }
+
+    #[test]
+    fn drawing_and_the_pointer_inverse_share_one_rectangle() {
+        for (source, client) in [
+            ((1920, 1080), (1000, 1000)),
+            ((1801, 1167), (1121, 761)),
+            ((2560, 1440), (1800, 1130)),
+            ((1080, 1920), (1800, 1130)),
+        ] {
+            let fit = VideoFit::new(source, client);
+            let rect = fit.rect;
+            // Every corner of the drawn picture maps to the source corners.
+            for (px, py, sx, sy) in [
+                (rect.left, rect.top, 0.0, 0.0),
+                (rect.right(), rect.top, f64::from(source.0), 0.0),
+                (rect.left, rect.bottom(), 0.0, f64::from(source.1)),
+                (
+                    rect.right(),
+                    rect.bottom(),
+                    f64::from(source.0),
+                    f64::from(source.1),
+                ),
+            ] {
+                let (x, y) = fit.source_point(px, py).expect("a drawn picture inverts");
+                assert!(
+                    (x - sx).abs() < 1e-3 && (y - sy).abs() < 1e-3,
+                    "{source:?} in {client:?}"
+                );
+            }
+            // The input path's rectangle is the drawn one.
+            let image = fit.image_rect();
+            let (fx, fy) = image
+                .normalize(
+                    f64::from(rect.left + rect.width / 2.0),
+                    f64::from(rect.top + rect.height / 2.0),
+                )
+                .expect("the centre is on the picture");
+            assert!((fx - 0.5).abs() < 1e-6 && (fy - 0.5).abs() < 1e-6);
+            let (mx, my) = fit.to_client(0.0, 0.0);
+            assert!((mx - rect.left).abs() < 1e-3 && (my - rect.top).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn a_scaled_picture_is_not_one_to_one_even_when_centred() {
+        assert!(!VideoFit::new((900, 565), (1800, 1130)).is_one_to_one());
+        assert!(VideoFit::new((3600, 2260), (3600, 2260)).is_one_to_one());
+        // A smaller source in a larger client is placed at an offset.
+        assert!(!VideoFit::new((1920, 1080), (2000, 1200)).is_one_to_one());
     }
 }

@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use arcen_observability::support_bundle::{
-    self as bundle, BundleLimits, Collector, LogCandidate, OutputOption,
+    self as bundle, BundleLimits, Collector, DiagnosticReportSource, LogCandidate, OutputOption,
+    PierCrashSource,
 };
 use arcen_telemetry::{
     BundleComponent, BundlePath, BundlePseudonymKey, BundlePseudonymizer, BundleSource, NoticeCode,
@@ -21,6 +22,11 @@ const DEFAULT_OUTPUT_DIRECTORY: &str = "/Library/Logs/Arcen/Pier/support";
 const DEFAULT_LOG_DIRECTORY: &str = "/Library/Logs/Arcen/Pier";
 const LOG_FILE_NAME: &str = "arcen-pier-macos.jsonl";
 const LOG_ENTRY_PATH: &str = "logs/arcen-pier-macos.jsonl";
+/// Where macOS keeps the crash reports of system-wide processes: the
+/// network service and the login-window agent. A user's own agent crashes
+/// into that user's home, which a bundle run by another account does not
+/// read.
+const DIAGNOSTIC_REPORTS: &str = "/Library/Logs/DiagnosticReports";
 const USAGE: &str =
     "USAGE:\n  arcen-pier-macos support-bundle [--out <DIR>] [--include-crash-dumps]";
 
@@ -106,6 +112,23 @@ struct BundleSources<'a> {
     log_directory: PathBuf,
     /// The live host probe (`DiagnosticsReport::collect`).
     host_probes: bool,
+    /// Where this Pier's crash reports are, read only when asked for.
+    crash: PierCrashSource,
+}
+
+/// The product's own `.ips` reports: its two executables' names, in the
+/// system folder and the one macOS retires them to.
+fn crash_source() -> PierCrashSource {
+    let executables = [crate::service::PIER_PROGRAM, crate::service::AGENT_PROGRAM]
+        .iter()
+        .filter_map(|program| Path::new(program).file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    let folder = PathBuf::from(DIAGNOSTIC_REPORTS);
+    PierCrashSource::DiagnosticReports(DiagnosticReportSource {
+        folders: vec![folder.join("Retired"), folder],
+        executables,
+    })
 }
 
 impl<'a> BundleSources<'a> {
@@ -116,6 +139,7 @@ impl<'a> BundleSources<'a> {
             log_directory: std::env::var_os("ARCEN_LOG_DIR")
                 .map_or_else(|| PathBuf::from(DEFAULT_LOG_DIRECTORY), PathBuf::from),
             host_probes: true,
+            crash: crash_source(),
         }
     }
 }
@@ -153,8 +177,7 @@ fn build<W: Write + Seek>(
         NoticeKind::Omitted,
         NoticeCode::CertificateExcluded,
     )?;
-    // No crash-report source on this Pier yet (GAP-040).
-    collector.crash_report_choice(include_crash_dumps, false)?;
+    collector.collect_pier_crash_reports(include_crash_dumps, &sources.crash)?;
     let config = sources.config;
     let startup = sources.startup;
     add_json(
@@ -257,6 +280,14 @@ mod tests {
     }
 
     fn golden_bundle(log_directory: PathBuf) -> (Vec<u8>, SupportBundleManifest) {
+        bundle_with_crash(log_directory, PierCrashSource::NotProven, false)
+    }
+
+    fn bundle_with_crash(
+        log_directory: PathBuf,
+        crash: PierCrashSource,
+        include_crash_dumps: bool,
+    ) -> (Vec<u8>, SupportBundleManifest) {
         let config = crate::parse_config(
             br#"{"audio":{"enabled":false,"compressed":true},"microphone_input":{"enabled":false},"logging":{"level":0},"platform":{}}"#,
             Path::new("pier.json"),
@@ -277,13 +308,14 @@ mod tests {
             startup: &startup,
             log_directory,
             host_probes: false,
+            crash,
         };
         let (writer, manifest, _) = build(
             Cursor::new(Vec::new()),
             1_794_726_245,
             BundlePseudonymKey::from_bytes([0x11; 32]),
             &sources,
-            false,
+            include_crash_dumps,
         )
         .expect("bundle");
         (writer.into_inner(), manifest)
@@ -337,5 +369,87 @@ mod tests {
                 && notice.code == NoticeCode::SourceNotFound
                 && notice.kind == NoticeKind::Unavailable
         }));
+    }
+
+    /// The crash source is the two system-wide executables' reports, and
+    /// the user's own agent's folder is not read.
+    #[test]
+    fn the_crash_source_names_the_service_and_the_login_window_agent() {
+        let PierCrashSource::DiagnosticReports(source) = crash_source() else {
+            panic!("the macOS Pier has a proved crash source");
+        };
+        assert_eq!(
+            source.executables,
+            ["arcen-pier-macos", "arcen-agent-helper"]
+        );
+        assert!(
+            source
+                .folders
+                .iter()
+                .all(|folder| folder.starts_with(DIAGNOSTIC_REPORTS))
+        );
+    }
+
+    /// Asked for, a report reaches the bundle as its sanitized stack; not
+    /// asked for, the same folder is not read. The report is synthetic.
+    #[test]
+    fn a_crash_report_enters_the_bundle_only_when_asked_and_without_its_content() {
+        let exe = std::env::current_exe().expect("test binary");
+        let folder = exe
+            .ancestors()
+            .nth(3)
+            .expect("target folder")
+            .join("tmp")
+            .join(format!("pier-macos-crash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).expect("fixture folder");
+        let header = serde_json::json!({"app_name": "arcen-pier-macos", "bug_type": "309"});
+        let body = serde_json::json!({
+            "procName": "arcen-pier-macos",
+            "exception": {"type": "EXC_CRASH", "signal": "SIGABRT"},
+            "asi": {"libsystem_c.dylib": ["synthetic-secret-text"]},
+            "threads": [{"triggered": true, "frames": [
+                {"imageIndex": 0, "imageOffset": 16, "symbol": "synthetic-secret-symbol"}
+            ]}],
+            "usedImages": [{"name": "arcen-pier-macos", "path": "/Users/alice/synthetic-arcen-pier-macos"}],
+        });
+        std::fs::write(
+            folder.join("arcen-pier-macos-2026-01-02-030405.ips"),
+            format!("{header}\n{body}\n"),
+        )
+        .expect("report");
+        let source = PierCrashSource::DiagnosticReports(DiagnosticReportSource {
+            folders: vec![folder.clone()],
+            executables: vec!["arcen-pier-macos".to_owned()],
+        });
+
+        let (_, declined) = bundle_with_crash(fixture_directory(), source.clone(), false);
+        assert!(
+            declined
+                .entries
+                .iter()
+                .all(|entry| !entry.path.as_str().starts_with("crash/"))
+        );
+        assert!(declined.notices.iter().any(|notice| {
+            notice.source.as_str() == "crash" && notice.code == NoticeCode::CrashReportsNotRequested
+        }));
+
+        let (archive, asked) = bundle_with_crash(fixture_directory(), source, true);
+        assert!(
+            asked
+                .entries
+                .iter()
+                .any(|entry| entry.path.as_str() == "crash/report-1.json")
+        );
+        let mut archive = zip::ZipArchive::new(Cursor::new(archive)).expect("ZIP");
+        let mut text = String::new();
+        archive
+            .by_name("crash/report-1.json")
+            .expect("entry")
+            .read_to_string(&mut text)
+            .expect("UTF-8 entry");
+        assert!(text.contains("SIGABRT") && text.contains("\"imageOffset\": 16"));
+        assert!(!text.contains("synthetic"));
+        let _ = std::fs::remove_dir_all(&folder);
     }
 }

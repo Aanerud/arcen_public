@@ -40,6 +40,7 @@ use std::time::Duration;
 use arcen_media::{LayoutRect, Rotation, SessionMonitorId};
 
 use crate::OutputStage;
+use crate::admission::first_overlap;
 use crate::windows_topology::{
     ActiveOutputPlacement, AdapterLuid, AvailableOutput, CaptureSelectorError,
     MAX_VIRTUAL_DESKTOP_DIMENSION_PX, TopologyDrift, WindowsTopologyPlan, resolve_capture_selector,
@@ -306,27 +307,6 @@ pub fn read_back(plan: &WindowsTopologyPlan, active: &[ActiveOutputPlacement]) -
         plan: served,
         changes,
     }
-}
-
-fn first_overlap(rects: &[LayoutRect]) -> Option<(usize, usize)> {
-    let span = |rect: &LayoutRect| {
-        (
-            i64::from(rect.x),
-            i64::from(rect.y),
-            i64::from(rect.x) + i64::from(rect.width),
-            i64::from(rect.y) + i64::from(rect.height),
-        )
-    };
-    for (first, a) in rects.iter().enumerate() {
-        let (ax, ay, ar, ab) = span(a);
-        for (offset, b) in rects[first + 1..].iter().enumerate() {
-            let (bx, by, br, bb) = span(b);
-            if ax < br && bx < ar && ay < bb && by < ab {
-                return Some((first, first + 1 + offset));
-            }
-        }
-    }
-    None
 }
 
 /// How many times a session plans its displays again after Windows did not

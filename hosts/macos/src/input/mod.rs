@@ -27,6 +27,7 @@ use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
+use arcen_input::host_scroll::HostScroll;
 use arcen_input::{
     KeyboardEvent, PenEdge, PenTool, PenToolState, PointerButton, PointerMotion, PointerMotionMode,
     PointerScroll,
@@ -75,6 +76,11 @@ const K_CG_EVENT_OTHER_MOUSE_DRAGGED: u32 = 27;
 const K_CG_MOUSE_BUTTON_LEFT: u32 = 0;
 const K_CG_MOUSE_BUTTON_RIGHT: u32 = 1;
 const K_CG_MOUSE_BUTTON_CENTER: u32 = 2;
+
+/// The side buttons are posted as "other" buttons whose numbers macOS reads as
+/// 3 (back) and 4 (forward); the wire numbers them 4 and 5.
+const K_CG_MOUSE_BUTTON_BACK: u32 = 3;
+const K_CG_MOUSE_BUTTON_FORWARD: u32 = 4;
 
 // Event fields.
 const K_CG_MOUSE_EVENT_BUTTON_NUMBER: u32 = 3;
@@ -533,15 +539,19 @@ pub const fn swipe_shortcut(direction: SwipeDirectionMsg) -> (u16, u64) {
 
 /// Maps a shared pointer button to a `CoreGraphics` button number.
 ///
-/// Buttons 1..=3 are the physical left, middle and right. Anything above that
-/// is posted as an "other" button with its own number, which is how macOS
-/// carries side buttons.
+/// Wire buttons 1..=3 are the physical left, middle and right. The wire's
+/// back (4) and forward (5) are posted as "other" buttons numbered 3 and 4,
+/// which is how macOS carries them: posting wire number 4 as `CoreGraphics` 4
+/// made a back button forward. Anything above is refused before this point
+/// (`held_after`), and keeps its own number if asked.
 #[must_use]
 pub const fn button_number(button: u8) -> u32 {
     match button {
         1 => K_CG_MOUSE_BUTTON_LEFT,
         2 => K_CG_MOUSE_BUTTON_CENTER,
         3 => K_CG_MOUSE_BUTTON_RIGHT,
+        4 => K_CG_MOUSE_BUTTON_BACK,
+        5 => K_CG_MOUSE_BUTTON_FORWARD,
         other => other as u32,
     }
 }
@@ -736,10 +746,6 @@ pub fn input_backend() -> InputBackend {
         .unwrap_or(InputBackend::CoreGraphics)
 }
 
-/// Scroll distance, in points, that one wheel detent stands for when a
-/// continuous scroll has to go through the virtual pointer's wheel.
-const POINTS_PER_DETENT: f64 = 12.0;
-
 /// Injects keyboard and pointer input into the local desktop.
 pub struct InputController {
     /// Null when the backend is [`InputBackend::VirtualHidOnly`].
@@ -757,8 +763,8 @@ pub struct InputController {
     /// Which click of a sequence each posted press is (shared): `CoreGraphics`
     /// derives no count for a synthetic event.
     clicks: arcen_input::click_sequence::ClickSequence,
-    /// Fractional pixels of continuous scroll not yet posted.
-    scroll_remainder: (f64, f64),
+    /// Fractions of a notch or a pixel not yet posted.
+    scroll: ScrollGather,
     last_position: CGPoint,
     pen: PenToolState,
     /// Level 3 pen button edges.
@@ -891,7 +897,7 @@ impl InputController {
                     CLICK_SLOP_POINTS,
                 ),
             ),
-            scroll_remainder: (0.0, 0.0),
+            scroll: ScrollGather::default(),
             last_position: NativePoint {
                 x: bounds.origin_x + bounds.width / 2.0,
                 y: bounds.origin_y + bounds.height / 2.0,
@@ -1355,11 +1361,8 @@ impl InputController {
         self.post_button(button, pressed, point)
     }
 
-    /// Injects a scroll sample at an already mapped native point.
-    ///
-    /// Region input deltas are fixed-point logical pixels; macOS point-unit
-    /// scrolling consumes ordinary points, so the adapter converts by the
-    /// shared logical-units denominator before reaching here.
+    /// Injects a scroll sample at an already mapped native point. `scroll`
+    /// is what the shared `HostScrollTranslator` decided from the wire.
     ///
     /// # Errors
     ///
@@ -1368,53 +1371,120 @@ impl InputController {
     pub fn native_pointer_scroll(
         &mut self,
         point: NativePoint,
-        delta_x: f64,
-        delta_y: f64,
-        unit: arcen_input::ScrollUnit,
-        phase: arcen_input::ScrollPhase,
+        scroll: HostScroll,
     ) -> Result<(), InputError> {
-        self.post_native_motion(point)?;
-        let (cg_unit, vertical, horizontal) = match unit {
-            arcen_input::ScrollUnit::Line => (
-                K_CG_SCROLL_EVENT_UNIT_LINE,
-                finite_delta(delta_y),
-                finite_delta(delta_x),
-            ),
-            arcen_input::ScrollUnit::Point => {
-                let (x, y) = self.scroll_remainder;
-                let x = x + if delta_x.is_finite() { delta_x } else { 0.0 };
-                let y = y + if delta_y.is_finite() { delta_y } else { 0.0 };
-                let (vertical, horizontal) = (finite_delta(y), finite_delta(x));
-                self.scroll_remainder = (x - f64::from(horizontal), y - f64::from(vertical));
-                if matches!(
+        if scroll_places_pointer(scroll) {
+            self.post_native_motion(point)?;
+        }
+        self.inject_scroll(scroll)
+    }
+
+    /// Forgets every fraction of a notch or pixel gathered so far: the pointer
+    /// is leaving for another screen, or the Deck reset its input, and travel
+    /// left over from one place must never be posted at another.
+    pub fn clear_scroll(&mut self) {
+        self.scroll.clear();
+    }
+
+    /// What a `pixel` scroll becomes on this controller, for the hello and
+    /// for the shared translator: `Native` through `CoreGraphics`, which
+    /// posts logical content pixels with their phase, and `Emulated` through
+    /// the virtual pointer, which has only a wheel (the login window).
+    #[must_use]
+    pub const fn pixel_scroll_route(&self) -> arcen_protocol::messages::GestureRouteMsg {
+        pixel_scroll_route(self.hid_only)
+    }
+
+    /// Posts what the shared translator decided: whole notches for wheel
+    /// travel (its fraction kept), continuous pixels with their phase for
+    /// native pixels. Native pixels are never injected as wheel travel.
+    fn inject_scroll(&mut self, scroll: HostScroll) -> Result<(), InputError> {
+        let phase = scroll.phase();
+        if self.hid_only {
+            let HostScroll::Wheel {
+                horizontal,
+                vertical,
+                ..
+            } = scroll
+            else {
+                // Never offered: the login window's route is `Emulated`.
+                tracing::warn!(
+                    target: arcen_telemetry::names::target::HID,
+                    "native pixel scroll refused: the virtual pointer has only a wheel"
+                );
+                return Ok(());
+            };
+            let Some((wheel, pan)) = self.scroll.detents(horizontal, vertical, phase) else {
+                return Ok(());
+            };
+            // The wire's horizontal is positive to the right, as HID's pan.
+            let result = self.devices()?.scroll(wheel, pan);
+            result.map_err(|error| self.devices_failed(&error))?;
+            self.stats.scroll_events += 1;
+            return Ok(());
+        }
+        let (cg_unit, vertical, horizontal, phase) = match scroll {
+            HostScroll::Wheel {
+                horizontal,
+                vertical,
+                ..
+            } => {
+                let Some((vertical, horizontal)) = self.scroll.notches(horizontal, vertical, phase)
+                else {
+                    return Ok(());
+                };
+                (K_CG_SCROLL_EVENT_UNIT_LINE, vertical, horizontal, None)
+            }
+            HostScroll::NativePixels {
+                horizontal,
+                vertical,
+                phase,
+            } => {
+                let (vertical, horizontal) = self.scroll.pixels(horizontal, vertical, phase);
+                let boundary = !matches!(
                     phase,
-                    arcen_input::ScrollPhase::Ended | arcen_input::ScrollPhase::Cancelled
-                ) {
-                    self.scroll_remainder = (0.0, 0.0);
+                    arcen_input::ScrollPhase::None | arcen_input::ScrollPhase::Changed
+                );
+                if vertical == 0 && horizontal == 0 && !boundary {
+                    return Ok(());
                 }
-                (K_CG_SCROLL_EVENT_UNIT_PIXEL, vertical, horizontal)
+                (
+                    K_CG_SCROLL_EVENT_UNIT_PIXEL,
+                    vertical,
+                    horizontal,
+                    Some(phase),
+                )
             }
         };
+        // `CoreGraphics` reads a positive horizontal delta as a scroll left;
+        // the wire's is positive to the right.
+        let horizontal = horizontal.saturating_neg();
+        // SAFETY: the source is live for the controller's lifetime.
         let event = unsafe {
             CGEventCreateScrollWheelEvent2(self.source, cg_unit, 2, vertical, horizontal, 0)
         };
         if event.is_null() {
             return Err(InputError::EventCreationFailed("scroll"));
         }
-        unsafe {
-            if cg_unit == K_CG_SCROLL_EVENT_UNIT_PIXEL {
-                let phase = match phase {
-                    arcen_input::ScrollPhase::None => 0,
-                    arcen_input::ScrollPhase::Began => K_CG_SCROLL_PHASE_BEGAN,
-                    arcen_input::ScrollPhase::Changed => K_CG_SCROLL_PHASE_CHANGED,
-                    arcen_input::ScrollPhase::Ended => K_CG_SCROLL_PHASE_ENDED,
-                    arcen_input::ScrollPhase::Cancelled => K_CG_SCROLL_PHASE_CANCELLED,
-                };
+        if let Some(phase) = phase {
+            let phase = match phase {
+                arcen_input::ScrollPhase::None => 0,
+                arcen_input::ScrollPhase::Began => K_CG_SCROLL_PHASE_BEGAN,
+                arcen_input::ScrollPhase::Changed => K_CG_SCROLL_PHASE_CHANGED,
+                arcen_input::ScrollPhase::Ended => K_CG_SCROLL_PHASE_ENDED,
+                arcen_input::ScrollPhase::Cancelled => K_CG_SCROLL_PHASE_CANCELLED,
+            };
+            // SAFETY: `event` is a live scroll event we own; these are
+            // documented `CGEventField`s for scroll-wheel events.
+            unsafe {
                 CGEventSetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS, 1);
                 if phase != 0 {
                     CGEventSetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE, phase);
                 }
             }
+        }
+        // SAFETY: `event` is a live event we own.
+        unsafe {
             CGEventPost(K_CG_HID_EVENT_TAP, event);
             CFRelease(event.cast_const());
         }
@@ -1510,48 +1580,11 @@ impl InputController {
     }
 
     /// Scrolls through the virtual pointer's wheel, in whole detents.
-    fn hid_scroll(&mut self, scroll: &PointerScroll) -> Result<(), InputError> {
-        if prepends_absolute_position(scroll.motion_mode) {
+    fn hid_scroll(&mut self, scroll: &PointerScroll, host: HostScroll) -> Result<(), InputError> {
+        if prepends_absolute_position(scroll.motion_mode) && scroll_places_pointer(host) {
             self.hid_move(scroll.position.x, scroll.position.y)?;
         }
-        let finite = |value: f64| if value.is_finite() { value } else { 0.0 };
-        let (x, y) = match scroll.unit {
-            arcen_input::ScrollUnit::Line => (finite(scroll.delta_x), finite(scroll.delta_y)),
-            arcen_input::ScrollUnit::Point => {
-                let (x, y) = self.scroll_remainder;
-                (
-                    (x + finite(scroll.delta_x)) / POINTS_PER_DETENT,
-                    (y + finite(scroll.delta_y)) / POINTS_PER_DETENT,
-                )
-            }
-        };
-        let detents = |value: f64| -> i8 {
-            // Clamped inside `i8` first, so the cast is exact.
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                value.trunc().clamp(-127.0, 127.0) as i8
-            }
-        };
-        let (wheel, pan) = (detents(y), detents(x));
-        if scroll.unit == arcen_input::ScrollUnit::Point {
-            self.scroll_remainder = if matches!(
-                scroll.phase,
-                arcen_input::ScrollPhase::Ended | arcen_input::ScrollPhase::Cancelled
-            ) {
-                (0.0, 0.0)
-            } else {
-                (
-                    (x - f64::from(pan)) * POINTS_PER_DETENT,
-                    (y - f64::from(wheel)) * POINTS_PER_DETENT,
-                )
-            };
-        }
-        // The wire's horizontal delta follows `CoreGraphics`, where positive
-        // scrolls left; HID's pan is positive to the right.
-        let result = self.devices()?.scroll(wheel, pan.saturating_neg());
-        result.map_err(|error| self.devices_failed(&error))?;
-        self.stats.scroll_events += 1;
-        Ok(())
+        self.inject_scroll(host)
     }
 
     /// Posts one planned set of pen edges.
@@ -1754,77 +1787,20 @@ impl InputController {
     ///
     /// Returns [`InputError::EventCreationFailed`] when `CoreGraphics` refuses
     /// the event.
-    pub fn pointer_scroll(&mut self, scroll: &PointerScroll) -> Result<(), InputError> {
+    pub fn pointer_scroll(
+        &mut self,
+        scroll: &PointerScroll,
+        host: HostScroll,
+    ) -> Result<(), InputError> {
         if self.hid_only {
-            return self.hid_scroll(scroll);
+            return self.hid_scroll(scroll, host);
         }
-        if let Some(point) = scroll_position(scroll.motion_mode, self.bounds, scroll.position) {
-            self.post_native_motion(point)?;
-        }
-        let (unit, vertical, horizontal) = match scroll.unit {
-            // Non-finite deltas would become an unpredictable jump after the
-            // cast.
-            arcen_input::ScrollUnit::Line => (
-                K_CG_SCROLL_EVENT_UNIT_LINE,
-                finite_delta(scroll.delta_y),
-                finite_delta(scroll.delta_x),
-            ),
-            // Whole pixels, with the fraction carried to the next event so a
-            // slow two-finger drag still moves rather than rounding to zero.
-            arcen_input::ScrollUnit::Point => {
-                let (x, y) = self.scroll_remainder;
-                let x = x + if scroll.delta_x.is_finite() {
-                    scroll.delta_x
-                } else {
-                    0.0
-                };
-                let y = y + if scroll.delta_y.is_finite() {
-                    scroll.delta_y
-                } else {
-                    0.0
-                };
-                let (vertical, horizontal) = (finite_delta(y), finite_delta(x));
-                self.scroll_remainder = (x - f64::from(horizontal), y - f64::from(vertical));
-                if matches!(
-                    scroll.phase,
-                    arcen_input::ScrollPhase::Ended | arcen_input::ScrollPhase::Cancelled
-                ) {
-                    self.scroll_remainder = (0.0, 0.0);
-                }
-                (K_CG_SCROLL_EVENT_UNIT_PIXEL, vertical, horizontal)
-            }
-        };
-        // SAFETY: the source is live for the controller's lifetime.
-        let event = unsafe {
-            CGEventCreateScrollWheelEvent2(self.source, unit, 2, vertical, horizontal, 0)
-        };
-        if event.is_null() {
-            return Err(InputError::EventCreationFailed("scroll"));
-        }
-        if unit == K_CG_SCROLL_EVENT_UNIT_PIXEL {
-            let phase = match scroll.phase {
-                arcen_input::ScrollPhase::None => 0,
-                arcen_input::ScrollPhase::Began => K_CG_SCROLL_PHASE_BEGAN,
-                arcen_input::ScrollPhase::Changed => K_CG_SCROLL_PHASE_CHANGED,
-                arcen_input::ScrollPhase::Ended => K_CG_SCROLL_PHASE_ENDED,
-                arcen_input::ScrollPhase::Cancelled => K_CG_SCROLL_PHASE_CANCELLED,
-            };
-            // SAFETY: `event` is a live scroll event we own; these are
-            // documented `CGEventField`s for scroll-wheel events.
-            unsafe {
-                CGEventSetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_IS_CONTINUOUS, 1);
-                if phase != 0 {
-                    CGEventSetIntegerValueField(event, K_CG_SCROLL_WHEEL_EVENT_SCROLL_PHASE, phase);
-                }
+        if scroll_places_pointer(host) {
+            if let Some(point) = scroll_position(scroll.motion_mode, self.bounds, scroll.position) {
+                self.post_native_motion(point)?;
             }
         }
-        // SAFETY: `event` is a live event we own.
-        unsafe {
-            CGEventPost(K_CG_HID_EVENT_TAP, event);
-            CFRelease(event.cast_const());
-        }
-        self.stats.scroll_events += 1;
-        Ok(())
+        self.inject_scroll(host)
     }
 
     /// Best-available gesture injection for macOS today.
@@ -1834,7 +1810,10 @@ impl InputController {
     /// constructor for pinch/rotate/swipe, so magnify/smart-zoom degrade to
     /// the conventional Control-scroll zoom gesture and swipe degrades to the
     /// platform shortcut most apps/Spaces already consume.
-    pub fn gesture_magnify(&mut self, message: &GestureMagnifyMsg) -> Result<(), InputError> {
+    ///
+    /// Whether a zoom scroll was posted: `Ok(false)` for a gesture this host
+    /// declines, which the session counts as unsupported, not applied.
+    pub fn gesture_magnify(&mut self, message: &GestureMagnifyMsg) -> Result<bool, InputError> {
         message
             .validate()
             .map_err(|_| InputError::InvalidGesture("magnify"))?;
@@ -1842,8 +1821,9 @@ impl InputController {
     }
 
     /// Rotation has no public CGEvent equivalent, and a remote session must
-    /// not end because a Deck sent a gesture this host can only decline.
-    pub fn gesture_rotate(&mut self, message: &GestureRotateMsg) -> Result<(), InputError> {
+    /// not end because a Deck sent a gesture this host can only decline: it
+    /// is `Ok(false)`, declined, never applied.
+    pub fn gesture_rotate(&mut self, message: &GestureRotateMsg) -> Result<bool, InputError> {
         message
             .validate()
             .map_err(|_| InputError::InvalidGesture("rotate"))?;
@@ -1852,17 +1832,20 @@ impl InputController {
             degrees = message.degrees_delta,
             "rotate gesture declined: no public macOS injection"
         );
-        Ok(())
+        Ok(false)
     }
 
-    pub fn gesture_smart_zoom(&mut self, message: &GestureSmartZoomMsg) -> Result<(), InputError> {
+    pub fn gesture_smart_zoom(
+        &mut self,
+        message: &GestureSmartZoomMsg,
+    ) -> Result<bool, InputError> {
         message
             .validate()
             .map_err(|_| InputError::InvalidGesture("smart_zoom"))?;
         self.post_control_scroll(120)
     }
 
-    pub fn gesture_swipe(&mut self, message: &GestureSwipeMsg) -> Result<(), InputError> {
+    pub fn gesture_swipe(&mut self, message: &GestureSwipeMsg) -> Result<bool, InputError> {
         message
             .validate()
             .map_err(|_| InputError::InvalidGesture("swipe"))?;
@@ -1870,9 +1853,13 @@ impl InputController {
         self.post_shortcut(key, flags)
     }
 
-    fn post_control_scroll(&mut self, vertical: i32) -> Result<(), InputError> {
-        if vertical == 0 {
-            return Ok(());
+    /// Whether a zoom scroll was posted: nothing is for a zero step, and
+    /// the login window creates no `CGEvent` at all (it froze the session):
+    /// its offer refuses every gesture, and one that comes anyway is
+    /// declined here.
+    fn post_control_scroll(&mut self, vertical: i32) -> Result<bool, InputError> {
+        if vertical == 0 || self.hid_only {
+            return Ok(false);
         }
         let event = unsafe {
             CGEventCreateScrollWheelEvent2(
@@ -1893,10 +1880,14 @@ impl InputController {
             CFRelease(event.cast_const());
         }
         self.stats.scroll_events += 1;
-        Ok(())
+        Ok(true)
     }
 
-    fn post_shortcut(&mut self, key: u16, flags: u64) -> Result<(), InputError> {
+    /// Whether a shortcut was posted: the login window creates no `CGEvent`.
+    fn post_shortcut(&mut self, key: u16, flags: u64) -> Result<bool, InputError> {
+        if self.hid_only {
+            return Ok(false);
+        }
         for pressed in [true, false] {
             let event = unsafe { CGEventCreateKeyboardEvent(self.source, key, pressed) };
             if event.is_null() {
@@ -1908,7 +1899,7 @@ impl InputController {
                 CFRelease(event.cast_const());
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Releases every key and pointer button this controller is holding.
@@ -1924,6 +1915,9 @@ impl InputController {
     /// release.
     pub fn release_all(&mut self) -> Result<(), InputError> {
         let mut first_error = None;
+        // Travel gathered for a gesture the Deck has stopped sending belongs
+        // to no one.
+        self.scroll.clear();
 
         if let Some(keyboard) = self.virtual_keyboard.as_mut() {
             if keyboard.release_all().is_err() {
@@ -2357,22 +2351,127 @@ fn settled_position(target: CGPoint) -> Option<(f64, f64)> {
     last
 }
 
-/// Converts a shared scroll delta into a whole-pixel `CoreGraphics` delta.
-fn finite_delta(value: f64) -> i32 {
-    if value.is_finite() {
-        // Truncation is intentional and safe: the value is clamped well inside
-        // `i32` first, and `CoreGraphics` takes whole pixels.
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            value.clamp(-100_000.0, 100_000.0) as i32
-        }
+const fn prepends_absolute_position(mode: PointerMotionMode) -> bool {
+    matches!(mode, PointerMotionMode::Absolute)
+}
+
+/// Whether a scroll puts the pointer at its position first. A gesture's
+/// begin, end or cancel carries no travel: it is posted where the pointer
+/// already is, so a boundary never moves the cursor, and the native phase
+/// end still goes out (it is what lets the application start its momentum).
+#[must_use]
+const fn scroll_places_pointer(scroll: HostScroll) -> bool {
+    !scroll.is_still()
+}
+
+/// What a `pixel` scroll becomes on this host (the hello's `pixel_scroll`):
+/// `CoreGraphics` posts logical content pixels with their phase (`Native`),
+/// while the login window's virtual pointer has only a wheel, so there a
+/// pixel is an explicit wheel fallback (`Emulated`) under the OS's own
+/// wheel policy.
+#[must_use]
+pub const fn pixel_scroll_route(hid_only: bool) -> arcen_protocol::messages::GestureRouteMsg {
+    if hid_only {
+        arcen_protocol::messages::GestureRouteMsg::Emulated
     } else {
-        0
+        arcen_protocol::messages::GestureRouteMsg::Native
     }
 }
 
-const fn prepends_absolute_position(mode: PointerMotionMode) -> bool {
-    matches!(mode, PointerMotionMode::Absolute)
+/// The part of a scroll the injector keeps between events: what the shared
+/// `HostScrollTranslator` decided is exact travel in 120ths of a notch or of
+/// a pixel, and these are the fractions an OS call cannot take yet.
+#[derive(Debug, Clone, Copy, Default)]
+struct ScrollGather {
+    /// Notch travel (120ths) not yet whole.
+    wheel: arcen_input::deck_wheel::WheelAccumulator,
+    /// Native pixel travel (120 units a pixel) not yet whole, horizontal then
+    /// vertical.
+    pixel_units: [i64; 2],
+}
+
+impl ScrollGather {
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Whole notches `(vertical, horizontal)` from wheel travel in 120ths,
+    /// positive up and right; the rest waits for the next sample.
+    fn notches(
+        &mut self,
+        horizontal: i64,
+        vertical: i64,
+        phase: arcen_input::ScrollPhase,
+    ) -> Option<(i32, i32)> {
+        self.pixel_units = [0; 2];
+        if phase == arcen_input::ScrollPhase::Began {
+            self.wheel.clear();
+        }
+        #[allow(clippy::cast_precision_loss, reason = "bounded by i32 at the wire")]
+        let whole = self
+            .wheel
+            .travel_xy(horizontal as f64, vertical as f64)
+            .and_then(|scroll| scroll.whole_lines());
+        if matches!(
+            phase,
+            arcen_input::ScrollPhase::Ended | arcen_input::ScrollPhase::Cancelled
+        ) {
+            self.wheel.clear();
+        }
+        let (horizontal, vertical) = whole?;
+        Some((vertical, horizontal))
+    }
+
+    /// The same, as the virtual pointer's wheel report, bounded to it.
+    fn detents(
+        &mut self,
+        horizontal: i64,
+        vertical: i64,
+        phase: arcen_input::ScrollPhase,
+    ) -> Option<(i8, i8)> {
+        let (vertical, horizontal) = self.notches(horizontal, vertical, phase)?;
+        let bound = |value: i32| -> i8 {
+            // Clamped inside `i8` first, so the cast is exact.
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                value.clamp(-127, 127) as i8
+            }
+        };
+        Some((bound(vertical), bound(horizontal)))
+    }
+
+    /// Whole native pixels `(vertical, horizontal)` from fixed-point travel,
+    /// positive up and right; the fraction waits until the gesture ends.
+    fn pixels(
+        &mut self,
+        horizontal: i64,
+        vertical: i64,
+        phase: arcen_input::ScrollPhase,
+    ) -> (i32, i32) {
+        self.wheel.clear();
+        if phase == arcen_input::ScrollPhase::Began {
+            self.pixel_units = [0; 2];
+        }
+        let total = [
+            self.pixel_units[0].saturating_add(horizontal),
+            self.pixel_units[1].saturating_add(vertical),
+        ];
+        let whole = |units: i64| -> i32 {
+            // Bounded first; `CoreGraphics` takes whole pixels.
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                (units / 120).clamp(-100_000, 100_000) as i32
+            }
+        };
+        self.pixel_units = [total[0] % 120, total[1] % 120];
+        if matches!(
+            phase,
+            arcen_input::ScrollPhase::Ended | arcen_input::ScrollPhase::Cancelled
+        ) {
+            self.pixel_units = [0; 2];
+        }
+        (whole(total[1]), whole(total[0]))
+    }
 }
 
 fn button_position(
@@ -2604,13 +2703,101 @@ mod tests {
     }
 
     #[test]
+    fn a_gesture_boundary_never_moves_the_pointer_but_is_still_a_scroll() {
+        use arcen_input::ScrollPhase::{Began, Changed, Ended};
+        let still = |phase| HostScroll::NativePixels {
+            horizontal: 0,
+            vertical: 0,
+            phase,
+        };
+        assert!(!scroll_places_pointer(still(Began)));
+        assert!(!scroll_places_pointer(still(Ended)));
+        assert!(scroll_places_pointer(HostScroll::NativePixels {
+            horizontal: 0,
+            vertical: 120,
+            phase: Changed,
+        }));
+        assert!(scroll_places_pointer(HostScroll::Wheel {
+            horizontal: 30,
+            vertical: 0,
+            source: arcen_input::ScrollUnit::Wheel,
+            phase: Changed,
+        }));
+        // The native end of a gesture is posted with no travel.
+        let mut gather = ScrollGather::default();
+        assert_eq!(gather.pixels(0, 0, Ended), (0, 0));
+    }
+
+    #[test]
+    fn wheel_travel_is_whole_notches_and_its_fraction_is_kept() {
+        use arcen_input::ScrollPhase::None as NoPhase;
+        let mut gather = ScrollGather::default();
+        // A full notch is 120 units; a quarter of one is 30.
+        assert_eq!(gather.notches(0, 120, NoPhase), Some((1, 0)));
+        assert_eq!(gather.notches(-240, -360, NoPhase), Some((-3, -2)));
+        for _ in 0..3 {
+            assert_eq!(gather.notches(0, 30, NoPhase), None);
+        }
+        assert_eq!(gather.notches(0, 30, NoPhase), Some((1, 0)));
+        // Travel back cancels travel forward exactly.
+        assert_eq!(gather.notches(0, 100, NoPhase), None);
+        assert_eq!(gather.notches(0, -100, NoPhase), None);
+        assert_eq!(gather.notches(0, 119, NoPhase), None);
+        assert_eq!(gather.notches(0, 1, NoPhase), Some((1, 0)));
+    }
+
+    #[test]
+    fn native_pixels_are_whole_pixels_with_the_fraction_kept_until_the_gesture_ends() {
+        use arcen_input::ScrollPhase::{Began, Cancelled, Changed, Ended};
+        let mut gather = ScrollGather::default();
+        // 120 fixed-point units are one pixel.
+        assert_eq!(gather.pixels(0, 0, Began), (0, 0));
+        assert_eq!(gather.pixels(-240, 360, Changed), (3, -2));
+        assert_eq!(gather.pixels(0, 60, Changed), (0, 0));
+        assert_eq!(gather.pixels(0, 60, Changed), (1, 0));
+        // Content travel and wheel travel never share a remainder.
+        assert_eq!(gather.pixels(0, 100, Changed), (0, 0));
+        assert_eq!(gather.notches(0, 100, arcen_input::ScrollPhase::None), None);
+        assert_eq!(
+            gather.pixels(0, 20, Changed),
+            (0, 0),
+            "the 100 units before the wheel sample are gone: 120 would be a pixel"
+        );
+        // The end drops what a gesture left, and carries no travel itself.
+        assert_eq!(gather.pixels(0, 0, Ended), (0, 0));
+        assert_eq!(gather.pixels(0, 100, Changed), (0, 0));
+        assert_eq!(gather.pixels(0, 0, Cancelled), (0, 0));
+        assert_eq!(gather.pixels(0, 100, Changed), (0, 0));
+        // An absurd delta is bounded, not wrapped.
+        assert_eq!(gather.pixels(0, i64::MAX, Changed), (100_000, 0));
+    }
+
+    #[test]
+    fn the_virtual_pointer_takes_detents_bounded_to_its_report() {
+        use arcen_input::ScrollPhase::None as NoPhase;
+        let mut gather = ScrollGather::default();
+        assert_eq!(gather.detents(120, -240, NoPhase), Some((-2, 1)));
+        assert_eq!(gather.detents(0, 60, NoPhase), None);
+        assert_eq!(gather.detents(0, 60, NoPhase), Some((1, 0)));
+        assert_eq!(gather.detents(0, 120 * 1_000, NoPhase), Some((127, 0)));
+    }
+
+    #[test]
+    fn a_pixel_route_is_native_through_core_graphics_and_emulated_through_the_wheel() {
+        use arcen_protocol::messages::GestureRouteMsg::{Emulated, Native};
+        assert_eq!(pixel_scroll_route(false), Native);
+        assert_eq!(pixel_scroll_route(true), Emulated);
+    }
+
+    #[test]
     fn physical_buttons_map_to_core_graphics_numbers() {
         assert_eq!(button_number(1), K_CG_MOUSE_BUTTON_LEFT);
         assert_eq!(button_number(2), K_CG_MOUSE_BUTTON_CENTER);
         assert_eq!(button_number(3), K_CG_MOUSE_BUTTON_RIGHT);
-        // Side buttons keep their own number rather than colliding with one
-        // of the three physical buttons.
-        assert_eq!(button_number(4), 4);
+        // The wire's back and forward are macOS's other buttons 3 and 4,
+        // never colliding with one of the three physical buttons.
+        assert_eq!(button_number(4), 3);
+        assert_eq!(button_number(5), 4);
     }
 
     #[test]
@@ -2795,7 +2982,7 @@ mod tests {
                 if button == 4 {
                     assert_eq!(
                         CGEventGetIntegerValueField(event, K_CG_MOUSE_EVENT_BUTTON_NUMBER),
-                        4
+                        i64::from(K_CG_MOUSE_BUTTON_BACK)
                     );
                 }
                 release_core_foundation(event.cast_const());
@@ -2803,21 +2990,6 @@ mod tests {
         }
         // SAFETY: the source we created above.
         unsafe { release_core_foundation(source.cast_const()) };
-    }
-
-    #[test]
-    fn non_finite_scroll_deltas_become_zero_rather_than_a_jump() {
-        assert_eq!(finite_delta(f64::NAN), 0);
-        assert_eq!(finite_delta(f64::INFINITY), 0);
-        assert_eq!(finite_delta(f64::NEG_INFINITY), 0);
-        assert_eq!(finite_delta(12.9), 12);
-        assert_eq!(finite_delta(-7.2), -7);
-    }
-
-    #[test]
-    fn absurd_scroll_deltas_are_bounded() {
-        assert_eq!(finite_delta(1e18), 100_000);
-        assert_eq!(finite_delta(-1e18), -100_000);
     }
 
     #[test]
@@ -2879,22 +3051,30 @@ pub fn probe_scroll(bounds: DesktopBounds, notches: i32) -> Result<ScrollProbeRe
     let mut controller = InputController::new(bounds)?;
     let before = mouse_location();
     for _ in 0..notches.abs() {
-        controller.pointer_scroll(&PointerScroll {
-            delta_x: 0.0,
-            delta_y: f64::from(notches.signum()),
-            unit: arcen_input::ScrollUnit::Line,
-            phase: arcen_input::ScrollPhase::None,
-            motion_mode: PointerMotionMode::Absolute,
-            // Centre of the desktop, so the scroll lands somewhere scrollable
-            // rather than wherever the pointer happened to be left.
-            position: PointerMotion {
-                x: 0.5,
-                y: 0.5,
-                server_x: None,
-                server_y: None,
-                metadata: arcen_input::LowLatencyMetadata::default(),
+        controller.pointer_scroll(
+            &PointerScroll {
+                delta_x: 0.0,
+                delta_y: f64::from(notches.signum()),
+                unit: arcen_input::ScrollUnit::Line,
+                phase: arcen_input::ScrollPhase::None,
+                motion_mode: PointerMotionMode::Absolute,
+                // Centre of the desktop, so the scroll lands somewhere scrollable
+                // rather than wherever the pointer happened to be left.
+                position: PointerMotion {
+                    x: 0.5,
+                    y: 0.5,
+                    server_x: None,
+                    server_y: None,
+                    metadata: arcen_input::LowLatencyMetadata::default(),
+                },
             },
-        })?;
+            HostScroll::Wheel {
+                horizontal: 0,
+                vertical: i64::from(notches.signum()) * 120,
+                source: arcen_input::ScrollUnit::Line,
+                phase: arcen_input::ScrollPhase::None,
+            },
+        )?;
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
     Ok(ScrollProbeReport {

@@ -27,8 +27,10 @@ use arcen_telemetry::PathSignal;
 use serde::{Deserialize, Serialize};
 
 /// Version of the exchange described in this module. Version 2 adds the
-/// identity proof ([`ServiceMessage::ProveIdentity`], #712 R5-06).
-pub const AGENT_RELAY_VERSION: u16 = 2;
+/// identity proof ([`ServiceMessage::ProveIdentity`], #712 R5-06); version 3
+/// the agent's committed health ([`AgentMessage::CommittedHealth`]), which an
+/// older service would pass to the Deck as if it were the Deck's own.
+pub const AGENT_RELAY_VERSION: u16 = 3;
 
 /// Longest control line either side may send, newline included.
 ///
@@ -288,11 +290,24 @@ pub enum AgentMessage {
         /// [`IdentityNonce::to_hex`] of the challenge.
         nonce: String,
     },
+    /// Sent on every health tick while the agent streams, to the service
+    /// only: the state the attached session has committed
+    /// (`arcen_observability::HealthObservation::committed`, after the
+    /// two-window hysteresis), for the service's minute `HEALTH_SNAPSHOT`
+    /// (`arcen_observability::ServiceHealth`). The service keeps it and never
+    /// forwards it to the Deck. `None`: the session has not settled on a
+    /// state yet, which leaves the minute as it is.
+    CommittedHealth {
+        /// The committed state, if any.
+        committed: Option<arcen_telemetry::HealthState>,
+    },
 }
 
 impl AgentMessage {
     /// The `type` of [`Self::SwitchCandidate`].
     pub const SWITCH_CANDIDATE: &'static str = "switch_candidate";
+    /// The `type` of [`Self::CommittedHealth`].
+    pub const COMMITTED_HEALTH: &'static str = "committed_health";
 }
 
 /// What an agent's message before the attachment claims about the Deck's
@@ -556,6 +571,19 @@ pub enum ConsoleHolder {
     LoginWindow,
 }
 
+/// What a Deck is told while the console's signed-in session has no agent
+/// yet ([`RouteRefusal::UserAgentMissing`]). Decks read it as "the desktop is
+/// starting" ([`says_desktop_starting`]), so it is wire text: keep it.
+pub const USER_AGENT_MISSING_REASON: &str = "the desktop session at this Mac's console has no Arcen agent running yet; \
+     wait a few seconds after login and reconnect";
+
+/// Whether a host's close `reason` (as the Deck shows it, possibly wrapped)
+/// says the signed-in desktop is starting and not served yet.
+#[must_use]
+pub fn says_desktop_starting(reason: &str) -> bool {
+    reason.contains("has no Arcen agent running yet")
+}
+
 /// Why no agent can take a Deck.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RouteRefusal {
@@ -571,10 +599,7 @@ pub enum RouteRefusal {
 impl std::fmt::Display for RouteRefusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::UserAgentMissing { .. } => formatter.write_str(
-                "the desktop session at this Mac's console has no Arcen agent running yet; \
-                 wait a few seconds after login and reconnect",
-            ),
+            Self::UserAgentMissing { .. } => formatter.write_str(USER_AGENT_MISSING_REASON),
             Self::LoginWindowAgentMissing => formatter.write_str(
                 "nobody is logged in at this Mac's console and the login screen is not being \
                  served; log in at the machine and reconnect",
@@ -631,6 +656,19 @@ pub use arcen_identity::local_proof::{
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn committed_health_is_typed_and_round_trips() {
+        for committed in [None, Some(arcen_telemetry::HealthState::Degraded)] {
+            let text = serde_json::to_string(&AgentMessage::CommittedHealth { committed })
+                .expect("encode");
+            assert!(text.contains(&format!("\"type\":\"{}\"", AgentMessage::COMMITTED_HEALTH)));
+            assert_eq!(
+                serde_json::from_str::<AgentMessage>(&text).expect("decode"),
+                AgentMessage::CommittedHealth { committed }
+            );
+        }
+    }
 
     #[test]
     fn a_version_refusal_is_recognised() {
@@ -798,7 +836,7 @@ mod tests {
         let json = serde_json::to_string(&registration).expect("encode");
         assert_eq!(
             json,
-            r#"{"version":2,"kind":"login_window","agent_version":"0.12.0"}"#
+            r#"{"version":3,"kind":"login_window","agent_version":"0.12.0"}"#
         );
         let attach = serde_json::to_string(&ServiceMessage::Attach {
             peer: "203.0.113.7:50000".to_owned(),
@@ -830,7 +868,7 @@ mod tests {
         .expect("encode");
         assert_eq!(
             channel,
-            r#"{"version":2,"kind":"user","agent_version":"0.12.0","audio_for_session":7}"#
+            r#"{"version":3,"kind":"user","agent_version":"0.12.0","audio_for_session":7}"#
         );
         let prove = serde_json::to_string(&ServiceMessage::ProveIdentity {
             nonce: IdentityNonce::from_bytes([0xab; 16]).to_hex(),

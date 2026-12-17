@@ -83,21 +83,18 @@ fn overlay_text_and_disconnect(
     }
 }
 
-/// "Signing in…": the host's sign-in screen closed because somebody signed
-/// in, and the Deck is connecting to the desktop that replaced it.
+/// `title` (`reconnect_flow::handover_status`): the host's sign-in screen
+/// closed because somebody signed in, and the Deck is connecting to the
+/// desktop that replaced it.
 pub fn render_signing_in<F: FnOnce(&egui::Painter, egui::Rect)>(
     ui: &mut egui::Ui,
     held: HeldFrame<F>,
+    title: &str,
 ) -> HeldFrameAction {
     let rect = held_frame_rect(ui, held);
     ui.painter()
         .rect_filled(rect, 0.0, egui::Color32::from_black_alpha(120));
-    overlay_text_and_disconnect(
-        ui,
-        rect,
-        "Signing in…",
-        "Connecting to your desktop".to_owned(),
-    )
+    overlay_text_and_disconnect(ui, rect, title, "Connecting to your desktop".to_owned())
 }
 
 /// The reconnect overlay; `resuming` once the host answered and the session

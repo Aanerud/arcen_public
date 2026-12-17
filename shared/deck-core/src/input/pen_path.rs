@@ -290,7 +290,7 @@ impl std::fmt::Display for PenWireError {
             Self::Runtime(error) => write!(formatter, "{error}"),
             Self::RegionInputUnconfirmed => write!(
                 formatter,
-                "region input send blocked because input-v4 capability was not negotiated"
+                "region input send blocked because region-input capability was not negotiated"
             ),
             Self::Serialize(error) => write!(formatter, "{error}"),
         }

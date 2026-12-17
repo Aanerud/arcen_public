@@ -140,10 +140,13 @@ fn build_archive<W: Write + Seek>(
         NoticeKind::Omitted,
         NoticeCode::SensitiveRuntimeExcluded,
     )?;
-    // No crash-report source on this Pier yet (GAP-040).
-    collector
-        .inner
-        .crash_report_choice(sources.include_crash_dumps, false)?;
+    // systemd-coredump keeps whole-process cores, which can hold a password
+    // or clipboard text: no stack-only source is proved here (GAP-040), so a
+    // request is recorded as not collected.
+    collector.inner.collect_pier_crash_reports(
+        sources.include_crash_dumps,
+        &arcen_observability::support_bundle::PierCrashSource::NotProven,
+    )?;
     collector.notice(
         "logs/Xorg.log",
         NoticeKind::Omitted,

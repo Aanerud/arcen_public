@@ -18,8 +18,7 @@ use arcen_input::text::{
     TypingMode, LOST_RELEASE_GRACE,
 };
 use arcen_protocol::messages::{
-    supports_text_commit_v1, HostKeymapMsg, HostPlatform, InputCapabilitiesMsg,
-    InputCapabilityAvailability, TextCommitResultMsg, TextRefusalReason,
+    HostKeymapMsg, HostPlatform, InputCapabilitiesMsg, TextCommitResultMsg, TextRefusalReason,
 };
 
 use arcen_deck_core::screens::text_input::NOTICE_DURATION;
@@ -79,10 +78,10 @@ impl DeckTextInput {
     /// Option-keys setting follows it).
     pub fn set_host(&mut self, capabilities: InputCapabilitiesMsg, platform: HostPlatform) {
         self.policy.set_host_platform(platform);
-        self.policy.set_host(HostTextTruth {
-            text_commit: supports_text_commit_v1(capabilities),
-            unicode: capabilities.text_commit_unicode == InputCapabilityAvailability::Available,
-        });
+        // The one committed-text truth: Unicode never stands without
+        // committed text.
+        self.policy
+            .set_host(arcen_deck_core::input::host_text_truth(capabilities));
         self.preedit = None;
         self.recovery.clear();
         self.sync_option_keys();
@@ -382,6 +381,7 @@ pub fn notice_text(result: &TextCommitResultMsg) -> Option<String> {
 mod tests {
     use super::*;
     use arcen_input::text::OptionKeyMode;
+    use arcen_protocol::messages::InputCapabilityAvailability;
 
     fn host() -> InputCapabilitiesMsg {
         InputCapabilitiesMsg {
@@ -398,6 +398,28 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::NONE,
         }
+    }
+
+    #[test]
+    fn a_unicode_flag_without_committed_text_promises_no_characters() {
+        let mut input = DeckTextInput::default();
+        input.set_host(
+            InputCapabilitiesMsg {
+                text_commit_unicode: InputCapabilityAvailability::Available,
+                ..InputCapabilitiesMsg::default()
+            },
+            HostPlatform::Linux,
+        );
+        assert!(!input.host().text_commit);
+        assert!(!input.host().unicode);
+        input.set_host(
+            InputCapabilitiesMsg {
+                text_commit_unicode: InputCapabilityAvailability::Available,
+                ..host()
+            },
+            HostPlatform::Linux,
+        );
+        assert!(input.host().unicode);
     }
 
     #[test]

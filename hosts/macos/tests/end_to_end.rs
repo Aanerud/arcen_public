@@ -179,7 +179,7 @@ async fn hello_only(
     let offered = arcen_pier_macos::session::advertise().expect("a display to offer");
     arcen_pier_macos::net::send_json(
         socket,
-        arcen_pier_macos::session::server_hello_json(&offered, "e2e"),
+        arcen_pier_macos::session::server_hello_json(&offered, "e2e").expect("the hello builds"),
     )
     .await
     .expect("server_hello");
@@ -187,8 +187,35 @@ async fn hello_only(
         .await
         .expect("receive")
         .expect("a client_hello");
-    assert!(reply.contains(arcen_protocol::messages::CLIENT_HELLO));
+    assert_acceptable_client_hello(&reply);
     offered
+}
+
+/// The smallest `client_hello` a Pier accepts: the shared message with the
+/// current input revision (its default) and the transport this connection
+/// runs on, QUIC, as a Deck offers it.
+fn minimal_client_hello() -> String {
+    serde_json::to_string(&arcen_protocol::messages::ClientHelloMsg {
+        transport_capabilities: vec![arcen_protocol::CAPABILITY_TRANSPORT_QUIC.to_string()],
+        ..arcen_protocol::messages::ClientHelloMsg::default()
+    })
+    .expect("encode client_hello")
+}
+
+/// What a mock Pier checks of a Deck's hello: it parses as the shared
+/// message, states the current input revision, and offers the transport the
+/// connection runs on, by the Pier's own decisions.
+fn assert_acceptable_client_hello(reply: &str) {
+    let hello: arcen_protocol::messages::ClientHelloMsg =
+        serde_json::from_str(reply).expect("a client_hello the Pier can parse");
+    assert_eq!(hello.msg_type, arcen_protocol::messages::CLIENT_HELLO);
+    arcen_pier_macos::session::check_input_protocol(Some(&hello))
+        .expect("the hello states the current input revision");
+    arcen_pier_macos::session::check_transport_offer(
+        arcen_protocol::CAPABILITY_TRANSPORT_QUIC,
+        Some(&hello),
+    )
+    .expect("the hello offers the connection's transport");
 }
 
 /// Client-side half of [`hello_only`].
@@ -199,11 +226,7 @@ async fn client_hello_only(client: &mut LaneClient) {
         .expect("frame")
         .expect("valid");
     client
-        .send(Message::Text(
-            serde_json::json!({ "type": arcen_protocol::messages::CLIENT_HELLO })
-                .to_string()
-                .into(),
-        ))
+        .send(Message::Text(minimal_client_hello().into()))
         .await
         .expect("client_hello");
 }
@@ -406,7 +429,8 @@ async fn a_client_connects_over_quic_and_completes_the_handshake() {
         let offered = arcen_pier_macos::session::advertise().expect("a display");
         arcen_pier_macos::net::send_json(
             &mut socket,
-            arcen_pier_macos::session::server_hello_json(&offered, &user),
+            arcen_pier_macos::session::server_hello_json(&offered, &user)
+                .expect("the hello builds"),
         )
         .await
         .expect("server_hello");
@@ -414,7 +438,7 @@ async fn a_client_connects_over_quic_and_completes_the_handshake() {
             .await
             .expect("receive")
             .expect("a client_hello");
-        assert!(reply.contains(arcen_protocol::messages::CLIENT_HELLO));
+        assert_acceptable_client_hello(&reply);
         offered
     });
 
@@ -449,11 +473,7 @@ async fn a_client_connects_over_quic_and_completes_the_handshake() {
     assert_eq!(parsed.os_user, "e2e-user");
 
     client
-        .send(Message::Text(
-            serde_json::json!({ "type": arcen_protocol::messages::CLIENT_HELLO })
-                .to_string()
-                .into(),
-        ))
+        .send(Message::Text(minimal_client_hello().into()))
         .await
         .expect("client_hello sends");
 
@@ -1774,9 +1794,7 @@ async fn committed_text_is_typed_and_health_stats_carry_the_path() {
         "this process holds the keyboard grant, so the hello must offer text"
     );
     client
-        .send(Message::Text(
-            serde_json::json!({ "type": arcen_protocol::messages::CLIENT_HELLO }).to_string(),
-        ))
+        .send(Message::Text(minimal_client_hello()))
         .await
         .expect("client_hello");
 
@@ -2568,9 +2586,7 @@ async fn a_still_screen_stays_healthy_for_a_minute() {
         .await
         .expect("server_hello in time");
     client
-        .send(Message::Text(
-            serde_json::json!({ "type": arcen_protocol::messages::CLIENT_HELLO }).to_string(),
-        ))
+        .send(Message::Text(minimal_client_hello()))
         .await
         .expect("client_hello");
     let started = std::time::Instant::now();
@@ -2740,7 +2756,8 @@ async fn a_bridged_tablet_is_published_as_hid_devices_fed_and_torn_down() {
         );
         arcen_pier_macos::net::send_json(
             &mut socket,
-            arcen_pier_macos::session::server_hello_json(&offered, "e2e"),
+            arcen_pier_macos::session::server_hello_json(&offered, "e2e")
+                .expect("the hello builds"),
         )
         .await
         .expect("server_hello");
@@ -2751,10 +2768,13 @@ async fn a_bridged_tablet_is_published_as_hid_devices_fed_and_torn_down() {
         let client_hello: arcen_protocol::messages::ClientHelloMsg =
             serde_json::from_str(&reply).expect("a client_hello");
         let results = arcen_pier_macos::session::negotiate_input_modes(
-            arcen_protocol::messages::CursorMode::Host,
+            arcen_pier_macos::session::cursor_result(
+                arcen_protocol::messages::CursorMode::Host,
+                client_hello.cursor_automatic_v1,
+                false,
+            ),
             Some(&client_hello),
             &offered.native_tablet,
-            false,
         );
         assert!(
             results.native_tablet.is_some(),
@@ -2831,6 +2851,7 @@ async fn a_bridged_tablet_is_published_as_hid_devices_fed_and_torn_down() {
         },
         usb_hard_v1: true,
         usb_hard_device: Some(claim),
+        transport_capabilities: vec![arcen_protocol::CAPABILITY_TRANSPORT_QUIC.to_string()],
         ..arcen_protocol::messages::ClientHelloMsg::default()
     };
     client

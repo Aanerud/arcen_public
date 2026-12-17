@@ -36,6 +36,7 @@ pub mod netinfo;
 pub mod service_signals;
 pub mod session;
 pub mod session_admission;
+pub(crate) mod stop_cause;
 pub mod support_bundle;
 #[cfg(target_os = "linux")]
 pub mod usb_bridge;

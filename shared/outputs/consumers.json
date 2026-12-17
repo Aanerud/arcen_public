@@ -193,6 +193,8 @@
         {
           "id": "linux-wayland-session",
           "entry_points": [
+            "hosts/linux/src/session/console_wayland.rs",
+            "hosts/linux/src/session/diagnose.rs",
             "hosts/linux/src/session/wayland/output.rs",
             "hosts/linux/src/session/wayland/agent.rs"
           ],

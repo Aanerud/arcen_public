@@ -76,9 +76,10 @@ pub use encoder_admission::{
 pub use multi_monitor::{
     AggregateMediaBudget, AggregateMediaPlan, AppliedMonitor, AppliedMonitorTopology,
     BitrateBudgetKbps, DisplayChromaRefusal, LayoutBounds, LayoutRect, LayoutTranslation,
-    MAX_MULTI_MONITOR_COUNT, MediaStreamEpoch, PerMonitorMediaPlan, RegionChroma, RegionMediaPlan,
-    RegionMediaRoster, RequestedMonitor, RequestedMonitorTopology, SessionMonitorId,
-    TopologyGeneration, region_chroma, served_quality_intent,
+    MAX_MULTI_MONITOR_COUNT, MediaStreamEpoch, PerMonitorMediaPlan, RegionChroma,
+    RegionChromaAdmissionError, RegionMediaPlan, RegionMediaRoster, RequestedMonitor,
+    RequestedMonitorTopology, SessionMonitorId, TopologyGeneration, admit_served_region_chroma,
+    preset_served_quality_intent, region_chroma, served_quality_intent,
 };
 pub use presentation::{
     NewestPresentDepth, PacedOffer, PresentationWindow, PresentationWindowReport, RefreshPacedSlot,

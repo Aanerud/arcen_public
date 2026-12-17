@@ -6,8 +6,8 @@
 //! same unit Linux's high-resolution wheel uses). A notched wheel moves 120
 //! at a time and goes as whole lines, as every host has always understood.
 //! A high-resolution wheel or a precision touchpad moves less, and goes as
-//! that travel (`ScrollUnitMsg::Point`, which both the Windows and the Linux
-//! Pier inject in the same 120ths) to a host that took precise scroll;
+//! that travel (`ScrollUnitMsg::Wheel`, 120ths of a notch, never pixels)
+//! to a host that took precise scroll;
 //! otherwise it is gathered into whole notches. The sign is the wheel's:
 //! vertical positive away from the user (up), horizontal positive right.
 //! A platform adapter turns its own sign into this one before it calls in.
@@ -21,8 +21,8 @@
 //! same remainder.
 //!
 //! A wheel's lines always go as whole lines, on every host: a Pier reads
-//! `Point` as its own unit of continuous travel (the macOS Pier posts it as
-//! pixels), so a fraction of a line sent as `Point` would scroll a
+//! `Pixel` as its own unit of continuous travel, so a wheel fraction
+//! mistakenly sent as pixels would scroll a
 //! different distance from the same line sent whole.
 //!
 //! # Remainder policy
@@ -46,7 +46,7 @@
 //!   leave the remainder untouched.
 //! - **A precise host keeps nothing of `wheel` and `travel`** (beyond a
 //!   thousandth of a 120th, too little to send). All of it goes at once as
-//!   `Point`; only whole notches go as lines. `notches` keeps its fraction
+//!   `Wheel`; only whole notches go as lines. `notches` keeps its fraction
 //!   of a line for every host.
 
 use arcen_protocol::messages::ScrollUnitMsg;
@@ -88,7 +88,7 @@ const WHOLE_TRAVEL_TOLERANCE: f64 = 1e-3;
 
 impl WheelScroll {
     /// A `Line` scroll's whole notches as the wire's integers (`None` for
-    /// `Point` travel or a count out of range).
+    /// `Wheel` or `Pixel` travel or a count out of range).
     #[must_use]
     pub fn whole_lines(&self) -> Option<(i32, i32)> {
         if self.unit != ScrollUnitMsg::Line {
@@ -144,7 +144,7 @@ impl WheelAccumulator {
         if delta == 0 {
             return None;
         }
-        self.gather(axis, f64::from(delta), self.precise_host)
+        self.gather(axis, f64::from(delta), self.precise_host, true)
     }
 
     /// Fractional travel on `axis`, in 120ths of a notch, signed as
@@ -154,7 +154,7 @@ impl WheelAccumulator {
         if !delta.is_finite() || delta == 0.0 {
             return None;
         }
-        self.gather(axis, delta, self.precise_host)
+        self.gather(axis, delta, self.precise_host, false)
     }
 
     /// A wheel's travel reported in lines, in 120ths (lines × 120), signed
@@ -165,13 +165,16 @@ impl WheelAccumulator {
         if !delta.is_finite() || delta == 0.0 {
             return None;
         }
-        self.gather(axis, delta, false)
+        self.gather(axis, delta, false, false)
     }
 
     /// Fractional travel on both axes at once (one trackpad frame), as one
     /// scroll. Where one axis completes whole notches and the other goes as
     /// travel (only a precise host), both go as travel.
     pub fn travel_xy(&mut self, dx: f64, dy: f64) -> Option<WheelScroll> {
+        if !self.valid_pair(dx, dy) {
+            return None;
+        }
         let horizontal = self.travel(WheelAxis::Horizontal, dx);
         let vertical = self.travel(WheelAxis::Vertical, dy);
         combine(horizontal, vertical)
@@ -179,6 +182,9 @@ impl WheelAccumulator {
 
     /// [`Self::notches`] on both axes at once, as one scroll of whole lines.
     pub fn notches_xy(&mut self, dx: f64, dy: f64) -> Option<WheelScroll> {
+        if !self.valid_pair(dx, dy) {
+            return None;
+        }
         let horizontal = self.notches(WheelAxis::Horizontal, dx);
         let vertical = self.notches(WheelAxis::Vertical, dy);
         combine(horizontal, vertical)
@@ -189,11 +195,50 @@ impl WheelAccumulator {
         self.remainder = [0.0; 2];
     }
 
-    fn gather(&mut self, axis: WheelAxis, delta: f64, as_travel: bool) -> Option<WheelScroll> {
+    fn valid_pair(&self, dx: f64, dy: f64) -> bool {
+        [(dx, 0), (dy, 1)].into_iter().all(|(delta, slot)| {
+            delta.is_finite() && (self.remainder[slot] + delta).abs() <= f64::from(i32::MAX)
+        })
+    }
+
+    /// Content travel in logical pixels; never convert it into wheel fractions.
+    /// The caller supplies canonical signs, and phase-only boundaries are valid.
+    #[must_use]
+    pub fn pixels(dx: f64, dy: f64, phase: ScrollPhase) -> Option<WheelScroll> {
+        if !dx.is_finite() || !dy.is_finite() {
+            return None;
+        }
+        if dx == 0.0 && dy == 0.0 && matches!(phase, ScrollPhase::None | ScrollPhase::Changed) {
+            return None;
+        }
+        Some(WheelScroll {
+            dx,
+            dy,
+            unit: ScrollUnitMsg::Pixel,
+            phase,
+        })
+    }
+
+    fn gather(
+        &mut self,
+        axis: WheelAxis,
+        delta: f64,
+        as_travel: bool,
+        integer_wheel: bool,
+    ) -> Option<WheelScroll> {
         let slot = slot(axis);
-        // The integer path saturated at i32; travel never needs more.
-        let pending =
-            (self.remainder[slot] + delta).clamp(f64::from(i32::MIN), f64::from(i32::MAX));
+        let pending = self.remainder[slot] + delta;
+        if !integer_wheel
+            && (!pending.is_finite()
+                || !(f64::from(i32::MIN)..=f64::from(i32::MAX)).contains(&pending))
+        {
+            return None;
+        }
+        let pending = if integer_wheel {
+            pending.clamp(f64::from(i32::MIN), f64::from(i32::MAX))
+        } else {
+            pending
+        };
         if pending.abs() <= WHOLE_TRAVEL_TOLERANCE {
             // Too little to be anything yet; kept, so tiny steps still add up.
             self.remainder[slot] = pending;
@@ -206,7 +251,7 @@ impl WheelAccumulator {
             (nearest, ScrollUnitMsg::Line)
         } else if as_travel {
             self.remainder[slot] = 0.0;
-            (pending, ScrollUnitMsg::Point)
+            (pending, ScrollUnitMsg::Wheel)
         } else {
             let notches = (pending / notch).trunc();
             self.remainder[slot] = pending - notches * notch;
@@ -225,6 +270,91 @@ impl WheelAccumulator {
             unit,
             phase: ScrollPhase::None,
         })
+    }
+}
+
+/// Fixed-point region scroll encoder. Line: 120 region units/notch; wheel:
+/// one region unit/120th-notch; pixel: 120 region units/logical pixel.
+/// Remainders are independent by axis and conserved across reversal; clear
+/// them on focus loss, a region/window switch or a new connection. A gesture
+/// begin/end/cancel and a source-unit switch clear them as well. A rejected
+/// frame advances neither axis, including its phase boundary.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RegionScrollFraction {
+    remainder: [f64; 2],
+    unit: Option<ScrollUnitMsg>,
+}
+
+impl RegionScrollFraction {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Encode one finite two-axis sample. A zero-distance begin/end/cancel
+    /// returns zero units, so the caller can forward the phase without motion.
+    /// Invalid or out-of-range frames return `None` and preserve prior state.
+    #[must_use]
+    pub fn encode(&mut self, scroll: WheelScroll) -> Option<(i64, i64)> {
+        let factor = match scroll.unit {
+            ScrollUnitMsg::Line | ScrollUnitMsg::Pixel => 120.0,
+            ScrollUnitMsg::Wheel => 1.0,
+        };
+        if !scroll.dx.is_finite() || !scroll.dy.is_finite() {
+            return None;
+        }
+        let prior = if self.unit == Some(scroll.unit) && scroll.phase != ScrollPhase::Began {
+            self.remainder
+        } else {
+            [0.0; 2]
+        };
+        let pending = [
+            scroll.dx.mul_add(factor, prior[0]),
+            scroll.dy.mul_add(factor, prior[1]),
+        ];
+        if pending
+            .iter()
+            .any(|value| !value.is_finite() || value.abs() > f64::from(i32::MAX))
+        {
+            return None;
+        }
+        let snap = |value: f64| {
+            let rounded = value.round();
+            if (value - rounded).abs() <= 1e-9 {
+                rounded
+            } else {
+                value.trunc()
+            }
+        };
+        let whole = [snap(pending[0]), snap(pending[1])];
+        self.remainder = [pending[0] - whole[0], pending[1] - whole[1]];
+        self.unit = Some(scroll.unit);
+        if matches!(scroll.phase, ScrollPhase::Ended | ScrollPhase::Cancelled) {
+            self.clear();
+        }
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "finite and bounded by i32 above"
+        )]
+        Some((whole[0] as i64, whole[1] as i64))
+    }
+}
+
+/// Decode fixed-point region travel into the single-display wire's declared
+/// unit, without interpreting a high-resolution wheel as content pixels.
+#[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    reason = "wire deltas are bounded by i32 at emission"
+)]
+pub fn region_scroll_to_single(delta: i64, unit: ScrollUnitMsg) -> f64 {
+    match unit {
+        ScrollUnitMsg::Wheel => delta as f64,
+        ScrollUnitMsg::Line | ScrollUnitMsg::Pixel => delta as f64 / 120.0,
     }
 }
 
@@ -248,7 +378,7 @@ fn combine(horizontal: Option<WheelScroll>, vertical: Option<WheelScroll>) -> Op
         (Some(horizontal), Some(vertical)) => Some(WheelScroll {
             dx: as_travel(horizontal).0,
             dy: as_travel(vertical).1,
-            unit: ScrollUnitMsg::Point,
+            unit: ScrollUnitMsg::Wheel,
             phase: ScrollPhase::None,
         }),
         (one, None) | (None, one) => one,
@@ -262,13 +392,106 @@ fn as_travel(scroll: WheelScroll) -> (f64, f64) {
             let notch = f64::from(WHEEL_DELTA);
             (scroll.dx * notch, scroll.dy * notch)
         }
-        ScrollUnitMsg::Point => (scroll.dx, scroll.dy),
+        ScrollUnitMsg::Wheel | ScrollUnitMsg::Pixel => (scroll.dx, scroll.dy),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn content_pixels_and_wheel_units_never_share_a_scale() {
+        let mut region = RegionScrollFraction::new();
+        let pixel = |dx, dy, phase| WheelAccumulator::pixels(dx, dy, phase).unwrap();
+        assert_eq!(
+            region.encode(pixel(-2.0, 3.0, ScrollPhase::Began)),
+            Some((-240, 360))
+        );
+        assert_eq!(region_scroll_to_single(-240, ScrollUnitMsg::Pixel), -2.0);
+        assert_eq!(region_scroll_to_single(360, ScrollUnitMsg::Pixel), 3.0);
+        let wheel = WheelScroll {
+            unit: ScrollUnitMsg::Wheel,
+            dx: 30.0,
+            dy: -45.0,
+            phase: ScrollPhase::None,
+        };
+        assert_eq!(region.encode(wheel), Some((30, -45)));
+        assert_eq!(region_scroll_to_single(-45, ScrollUnitMsg::Wheel), -45.0);
+        assert_eq!(region_scroll_to_single(120, ScrollUnitMsg::Line), 1.0);
+        assert_eq!(region.encode(lines(1.0, -2.0)), Some((120, -240)));
+    }
+
+    #[test]
+    fn fractions_reversal_and_rejected_frames_are_conserved_per_axis() {
+        let mut region = RegionScrollFraction::new();
+        let pixel = |x, y| WheelAccumulator::pixels(x, y, ScrollPhase::Changed).unwrap();
+        assert_eq!(region.encode(pixel(0.004, -0.004)), Some((0, 0)));
+        assert_eq!(region.encode(pixel(0.004, -0.004)), Some((0, 0)));
+        assert_eq!(region.encode(pixel(-0.002, 0.002)), Some((0, 0)));
+        assert_eq!(region.encode(pixel(0.004, -0.004)), Some((1, -1)));
+        assert_eq!(region.encode(pixel(f64::MAX, 1.0)), None);
+        assert_eq!(region.encode(pixel(0.01, 0.01)), Some((1, 1)));
+        assert_eq!(region.encode(pixel(0.01, 0.01)), Some((1, 1)));
+        region.clear();
+        assert_eq!(region.encode(pixel(0.004, -0.004)), Some((0, 0)));
+        assert_eq!(
+            region.encode(WheelAccumulator::pixels(0.0, 0.0, ScrollPhase::Ended).unwrap()),
+            Some((0, 0))
+        );
+        assert!(WheelAccumulator::pixels(f64::NAN, 1.0, ScrollPhase::Began).is_none());
+    }
+
+    #[test]
+    fn partitioning_continuous_travel_preserves_exact_region_units() {
+        let mut whole = RegionScrollFraction::new();
+        let mut split = RegionScrollFraction::new();
+        let pixel = |x, y| WheelAccumulator::pixels(x, y, ScrollPhase::Changed).unwrap();
+        assert_eq!(whole.encode(pixel(0.1, -0.1)), Some((12, -12)));
+        let mut totals = (0, 0);
+        for _ in 0..3 {
+            let (x, y) = split.encode(pixel(0.1 / 3.0, -0.1 / 3.0)).unwrap();
+            totals.0 += x;
+            totals.1 += y;
+        }
+
+        assert_eq!(totals, (12, -12));
+        assert_eq!(split.encode(pixel(0.1, -0.1)), Some((12, -12)));
+    }
+
+    #[test]
+    fn separate_zero_distance_gestures_never_share_subunit_travel() {
+        let mut region = RegionScrollFraction::new();
+        let sample = |dy, phase| WheelScroll {
+            dx: 0.0,
+            dy,
+            unit: ScrollUnitMsg::Wheel,
+            phase,
+        };
+        assert_eq!(region.encode(sample(0.6, ScrollPhase::Began)), Some((0, 0)));
+        assert_eq!(region.encode(sample(0.0, ScrollPhase::Ended)), Some((0, 0)));
+        assert_eq!(region.encode(sample(0.6, ScrollPhase::Began)), Some((0, 0)));
+        assert_eq!(
+            region.encode(sample(0.0, ScrollPhase::Cancelled)),
+            Some((0, 0))
+        );
+        assert_eq!(region.encode(sample(0.6, ScrollPhase::Began)), Some((0, 0)));
+        assert_eq!(region.encode(sample(f64::NAN, ScrollPhase::Began)), None);
+        assert_eq!(
+            region.encode(sample(0.4, ScrollPhase::Changed)),
+            Some((0, 1))
+        );
+    }
+
+    #[test]
+    fn a_bad_wheel_frame_never_changes_the_other_axis() {
+        let mut wheel = WheelAccumulator::new(false);
+        assert_eq!(wheel.travel_xy(55.0, 25.0), None);
+        assert_eq!(wheel.travel_xy(f64::NAN, 95.0), None);
+        assert_eq!(wheel.travel_xy(65.0, 95.0), Some(lines(1.0, 1.0)));
+        assert_eq!(wheel.travel_xy(f64::MAX, 10.0), None);
+        assert_eq!(wheel.travel_xy(0.0, 120.0), Some(lines(0.0, 1.0)));
+    }
 
     const fn lines(dx: f64, dy: f64) -> WheelScroll {
         WheelScroll {
@@ -303,7 +526,7 @@ mod tests {
             Some(WheelScroll {
                 dx: 0.0,
                 dy: 30.0,
-                unit: ScrollUnitMsg::Point,
+                unit: ScrollUnitMsg::Wheel,
                 phase: ScrollPhase::None,
             })
         );
@@ -332,7 +555,7 @@ mod tests {
         WheelScroll {
             dx,
             dy,
-            unit: ScrollUnitMsg::Point,
+            unit: ScrollUnitMsg::Wheel,
             phase: ScrollPhase::None,
         }
     }
@@ -358,7 +581,7 @@ mod tests {
             (f64::from(pending / WHEEL_DELTA), ScrollUnitMsg::Line)
         } else if precise {
             remainder[slot] = 0;
-            (f64::from(pending), ScrollUnitMsg::Point)
+            (f64::from(pending), ScrollUnitMsg::Wheel)
         } else {
             let notches = pending / WHEEL_DELTA;
             remainder[slot] = pending % WHEEL_DELTA;
@@ -575,8 +798,8 @@ mod tests {
             }
             assert_eq!(wheel.remainder(WheelAxis::Vertical), before);
             assert_eq!(wheel.remainder(WheelAxis::Horizontal), 0.0);
-            // A bad axis does not stop a good one.
-            assert!(wheel.travel_xy(f64::NAN, 120.0).is_some());
+            // A bad frame cannot advance either axis.
+            assert_eq!(wheel.travel_xy(f64::NAN, 120.0), None);
         }
     }
 
@@ -584,7 +807,7 @@ mod tests {
     fn a_wheel_s_lines_go_as_whole_lines_on_every_host() {
         for precise in [false, true] {
             let mut wheel = WheelAccumulator::new(precise);
-            // A quarter line four times is one line, never `Point` travel.
+            // A quarter line four times is one line, never wheel travel.
             for _ in 0..3 {
                 assert_eq!(wheel.notches(WheelAxis::Vertical, 30.0), None, "{precise}");
             }

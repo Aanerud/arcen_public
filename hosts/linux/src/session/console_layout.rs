@@ -39,10 +39,10 @@ use std::path::Path;
 
 use arcen_media::Rotation;
 use arcen_outputs::console_layout::{
-    console_monitor_capacity, match_shown_layout, missing_native_modes, plan_console_layout,
-    plan_native_console_layout, shown_size, takes_a_monitor, ConsoleHeadRequest,
-    ConsoleLayoutError, ConsoleLayoutPlan, ConsoleOutput, HeadScaling, ModeTiming, NativeModeNeed,
-    OutputMode, ScreenFacts, ScreenSizing, ShownLayoutMatch, ShownOutput,
+    console_outputs_with_hidden, match_shown_layout, missing_native_modes, plan_console_layout,
+    plan_native_console_layout, shown_size, ConsoleHeadRequest, ConsoleLayoutError,
+    ConsoleLayoutPlan, ConsoleOutput, HeadScaling, ModeTiming, NativeModeNeed, OutputMode,
+    ScreenFacts, ScreenSizing, ShownLayoutMatch, ShownOutput, MAX_VIRTUAL_OUTPUTS,
 };
 use arcen_outputs::desk_layout::{without_outputs, DeskLayout, DeskMonitor};
 use arcen_outputs::display_truth::{
@@ -1324,17 +1324,63 @@ async fn console_candidates() -> Result<
         .map_err(|_| "the console sessions could not be examined".to_owned())?
 }
 
+/// The outputs a previous attachment's layout hides (they read as absent in
+/// X until its restore is done, but are the console's own) in this session
+/// on this display, with the X outputs read between two reads of the
+/// journal. A layout hides outputs after it writes the journal; a restore
+/// unhides them before it removes it. Only a journal that reads the same
+/// before and after the X read proves the pair is one moment; otherwise the
+/// read is retried, a few times, and then refused.
+fn journal_then_outputs<T>(
+    session_id: &str,
+    display: &SessionDisplay,
+    mut read_journal: impl FnMut() -> Option<LayoutJournal>,
+    mut read_x: impl FnMut() -> Result<T, String>,
+) -> Result<(T, Vec<String>), LiveConsoleError> {
+    let mut hidden_of = || {
+        read_journal()
+            .filter(|journal| {
+                journal.pending() && journal.session_id == session_id && journal.display == *display
+            })
+            .map(|journal| journal.hidden)
+    };
+    for _ in 0..3 {
+        let before = hidden_of();
+        let outputs = read_x().map_err(LiveConsoleError::Absent)?;
+        if hidden_of() == before {
+            return Ok((outputs, before.unwrap_or_default()));
+        }
+    }
+    Err(LiveConsoleError::Unstable)
+}
+
+/// Why [`live_console`] has no reading.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum LiveConsoleError {
+    /// No console X server answers.
+    #[error("{0}")]
+    Absent(String),
+    /// The console's layout kept changing while it was read: a sign-in
+    /// must retry, not be offered another display's or the start-time heads.
+    #[error("the console's layout kept changing while its outputs were read; retry")]
+    Unstable,
+}
+
 /// Reads the console's live X server: the `seat0` X11 desktop in front
 /// (any account's, a login screen's too), else any on `seat0`.
 ///
 /// # Errors
 ///
 /// When no console X server answers (nothing graphical runs, or its
-/// display cannot be opened).
-pub(crate) async fn live_console() -> Result<LiveConsole, String> {
+/// display cannot be opened), or its layout does not settle
+/// ([`LiveConsoleError::Unstable`]: no other display is tried then).
+pub(crate) async fn live_console() -> Result<LiveConsole, LiveConsoleError> {
     use arcen_session::console_session::ConsoleOrigin;
     let mut last_error = "no X11 session on the console seat".to_owned();
-    for (fact, display) in console_candidates().await? {
+    let candidates = console_candidates()
+        .await
+        .map_err(LiveConsoleError::Absent)?;
+    for (fact, display) in candidates {
         let origin = if fact.class == "user" {
             fact.origin()
         } else {
@@ -1352,24 +1398,29 @@ pub(crate) async fn live_console() -> Result<LiveConsole, String> {
             // desk's monitors beside them (#520). Its desk record is read on
             // the display worker, off the async workers.
             let arcen = (origin == ConsoleOrigin::Arcen).then(|| fact.id.clone());
+            let session_id = fact.id.clone();
+            let journal_display = display.clone();
             read_live(&display, move |connection, root| {
                 let desk = arcen.as_deref().and_then(recorded_desk);
-                let (outputs, _) = read_outputs(connection, root)?;
+                let ((outputs, _), hidden) = journal_then_outputs(
+                    &session_id,
+                    &journal_display,
+                    LayoutJournal::read,
+                    || read_outputs(connection, root),
+                )
+                .map_err(|error| error.to_string())?;
                 match desk.as_ref() {
-                    Some(desk) => Ok(without_outputs(&outputs, &desk_outputs(connection, desk)?)),
-                    None => Ok(outputs),
+                    Some(desk) => Ok((
+                        without_outputs(&outputs, &desk_outputs(connection, desk)?),
+                        hidden,
+                    )),
+                    None => Ok((outputs, hidden)),
                 }
             })
             .await
-            .map(|outputs| {
-                (
-                    console_monitor_capacity(&outputs),
-                    outputs
-                        .into_iter()
-                        .filter(takes_a_monitor)
-                        .map(|output| output.name)
-                        .collect(),
-                )
+            .map(|(outputs, hidden)| {
+                let names = console_outputs_with_hidden(&outputs, &hidden);
+                (names.len().min(MAX_VIRTUAL_OUTPUTS), names)
             })
         };
         match result {
@@ -1381,10 +1432,13 @@ pub(crate) async fn live_console() -> Result<LiveConsole, String> {
                     outputs,
                 })
             }
+            Err(error) if error == LiveConsoleError::Unstable.to_string() => {
+                return Err(LiveConsoleError::Unstable)
+            }
             Err(error) => last_error = error,
         }
     }
-    Err(last_error)
+    Err(LiveConsoleError::Absent(last_error))
 }
 
 /// The outputs of joined console session `session_id` (owned by `uid`)
@@ -3123,6 +3177,140 @@ fn restore_when_shown() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use arcen_outputs::console_layout::{console_outputs_with_hidden, ConsoleOutput, OutputMode};
+
+    fn display(number: u32) -> SessionDisplay {
+        SessionDisplay {
+            display: format!(":{number}"),
+            number,
+            xauthority: "/x".into(),
+            uid: Some(1000),
+        }
+    }
+
+    fn journal(session: &str, display: SessionDisplay, pending: bool) -> LayoutJournal {
+        let mut value = serde_json::json!({
+            "session_id": session,
+            "display": display,
+            "metamode": "",
+            "primary": null,
+            "hidden": ["DP-2"],
+        });
+        if !pending {
+            value["restore_incomplete"] = "DP-2".into();
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn shown(names: &[&str]) -> Vec<ConsoleOutput> {
+        names
+            .iter()
+            .map(|name| ConsoleOutput {
+                name: (*name).to_owned(),
+                connected: true,
+                modes: vec![OutputMode {
+                    width: 1920,
+                    height: 1080,
+                    refresh_mhz: 60_000,
+                }],
+                mode_names: Vec::new(),
+                preferred: None,
+            })
+            .collect()
+    }
+
+    /// The admission count over injected journal and X reads.
+    fn admitted(
+        journal_reads: impl FnMut() -> Option<LayoutJournal>,
+        x_reads: impl FnMut() -> Result<Vec<ConsoleOutput>, String>,
+    ) -> Result<Vec<String>, LiveConsoleError> {
+        let (outputs, hidden) = journal_then_outputs("7", &display(0), journal_reads, x_reads)?;
+        Ok(console_outputs_with_hidden(&outputs, &hidden))
+    }
+
+    /// #986: a restore finishing (outputs unhidden, journal removed) after
+    /// the X read saw one output must not under-count the next sign-in.
+    #[test]
+    fn a_restore_during_the_x_read_still_counts_two_heads() {
+        let restored = std::cell::Cell::new(false);
+        let names = admitted(
+            || (!restored.get()).then(|| journal("7", display(0), true)),
+            || {
+                let seen = if restored.get() {
+                    shown(&["DP-1", "DP-2"])
+                } else {
+                    shown(&["DP-1"])
+                };
+                restored.set(true);
+                Ok(seen)
+            },
+        )
+        .unwrap();
+        assert_eq!(names, ["DP-1", "DP-2"]);
+    }
+
+    /// #986: a layout writing its journal and hiding DP-2 right after the
+    /// journal read, before the X read, still counts it.
+    #[test]
+    fn a_hide_during_the_x_read_still_counts_two_heads() {
+        let hidden = std::cell::Cell::new(false);
+        let names = admitted(
+            || {
+                let seen = hidden.get().then(|| journal("7", display(0), true));
+                hidden.set(true);
+                seen
+            },
+            || {
+                Ok(if hidden.get() {
+                    shown(&["DP-1"])
+                } else {
+                    shown(&["DP-1", "DP-2"])
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(names, ["DP-1", "DP-2"]);
+    }
+
+    /// A journal that never settles is refused, not guessed.
+    #[test]
+    fn an_unstable_journal_is_refused_with_a_retry_reason() {
+        let reads = std::cell::Cell::new(0_u32);
+        let error = admitted(
+            || {
+                reads.set(reads.get() + 1);
+                reads
+                    .get()
+                    .is_multiple_of(2)
+                    .then(|| journal("7", display(0), true))
+            },
+            || Ok(shown(&["DP-1"])),
+        )
+        .unwrap_err();
+        assert_eq!(error, LiveConsoleError::Unstable);
+        assert!(error.to_string().contains("retry"));
+        assert_eq!(reads.get(), 6);
+    }
+
+    /// Only a pending journal of this session on this display adds outputs.
+    #[test]
+    fn a_journal_of_another_display_session_or_state_adds_nothing() {
+        for other in [
+            journal("7", display(1), true),
+            journal("8", display(0), true),
+            journal("7", display(0), false),
+        ] {
+            let names = admitted(|| Some(other.clone()), || Ok(shown(&["DP-1"]))).unwrap();
+            assert_eq!(names, ["DP-1"]);
+        }
+        let names = admitted(
+            || Some(journal("7", display(0), true)),
+            || Ok(shown(&["DP-1"])),
+        )
+        .unwrap();
+        assert_eq!(names, ["DP-1", "DP-2"]);
+    }
 
     /// #714 R3-09 review: a display wait dropped before its work finished
     /// (a caller's deadline) shuts the work's X connection; a finished one

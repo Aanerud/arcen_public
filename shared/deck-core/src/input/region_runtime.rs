@@ -246,8 +246,14 @@ impl TemporaryLegacyRegionInputAdapter {
                 value: serde_json::to_value(MouseScrollMsg {
                     x,
                     y,
-                    dx: message.delta_x as f64 / arcen_media::LOGICAL_UNITS_PER_PIXEL as f64,
-                    dy: message.delta_y as f64 / arcen_media::LOGICAL_UNITS_PER_PIXEL as f64,
+                    dx: arcen_input::deck_wheel::region_scroll_to_single(
+                        message.delta_x,
+                        message.unit,
+                    ),
+                    dy: arcen_input::deck_wheel::region_scroll_to_single(
+                        message.delta_y,
+                        message.unit,
+                    ),
                     unit: message.unit,
                     phase: message.phase,
                     server_x,

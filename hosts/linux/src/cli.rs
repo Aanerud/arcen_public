@@ -121,6 +121,20 @@ impl ServedDowngrade {
     }
 }
 
+/// Shown when the joined desktop, which this sign-in did not create, runs at
+/// eight bits: the stream is downgraded to match it.
+const JOINED_EIGHT_BIT_DESKTOP_DETAIL: &str = "This existing desktop runs at 8-bit depth, \
+so the stream is downgraded to 8-bit.";
+
+/// What the Pier log tells its operator to do about an eight-bit desktop.
+fn eight_bit_desktop_remedy(joined_console: bool) -> &'static str {
+    if joined_console {
+        "the administrator must configure this computer's own display server at depth 30; Arcen never ends the user's session"
+    } else {
+        "sign out of the remote desktop and reconnect with Grading or HDR, or set video.x11_desktop_depth to 30"
+    }
+}
+
 /// Lab lever, default off: the named pipe a colour-managed compositor
 /// capture helper writes PQ / BT.2020 ten-bit frames into.
 ///
@@ -224,6 +238,9 @@ pub struct Config {
     /// known: a ten-bit request on an eight-bit desktop is served visibly as
     /// Auto. `None` before attachment and for every Wayland desktop.
     pub attached_desktop_depth: Option<arcen_media::video::DesktopDepth>,
+    /// The attached Xorg desktop is the user's own console session, joined
+    /// rather than created by this sign-in; only the downgrade wording differs.
+    pub attached_console: bool,
     /// This sign-in asked for more bits than its attached desktop has and is
     /// served visibly as Auto (`eight_bit_source`); the Deck is told how to
     /// get a ten-bit desktop.
@@ -1297,7 +1314,7 @@ impl Config {
                     desktop_depth = depth.x11_depth(),
                     requested_variant = %arcen_media::video::VideoVariant::new(resolved.video).id(),
                     served_variant = %arcen_media::video::VideoVariant::new(served.video).id(),
-                    remedy = "sign out of the remote desktop and reconnect with Grading or HDR, or set video.x11_desktop_depth to 30",
+                    remedy = eight_bit_desktop_remedy(self.attached_console),
                     "this persistent Xorg desktop was started at eight bits and cannot serve a ten-bit preset; served visibly as Auto"
                 );
                 (served, true)
@@ -1496,7 +1513,11 @@ impl Config {
                 desktop_depth_downgraded.then(|| {
                     ServedDowngrade::new(
                         arcen_media::video::AdmissionReason::EightBitSource.token(),
-                        Some(arcen_protocol::messages::EIGHT_BIT_DESKTOP_DETAIL),
+                        Some(if self.attached_console {
+                            JOINED_EIGHT_BIT_DESKTOP_DETAIL
+                        } else {
+                            arcen_protocol::messages::EIGHT_BIT_DESKTOP_DETAIL
+                        }),
                     )
                 })
             });
@@ -1693,6 +1714,7 @@ impl Default for Config {
             software_cpu_share: arcen_media::canvas::CpuShare::default(),
             x11_desktop_depth: arcen_media::video::DesktopDepthPolicy::default(),
             attached_desktop_depth: None,
+            attached_console: false,
             desktop_depth_downgraded: false,
             attached_wayland_composition: None,
             served_downgrade: None,
@@ -4145,6 +4167,25 @@ mod tests {
             })
         );
         assert!(!on_eight.exceeds_desktop_depth(DesktopDepth::Eight));
+
+        // A joined console desktop gets wording without dedicated-desktop advice.
+        let mut joined = Config {
+            attached_desktop_depth: Some(DesktopDepth::Eight),
+            attached_console: true,
+            ..host.clone()
+        };
+        joined.apply_initial_video_request(&grading).unwrap();
+        assert_eq!(
+            joined.served_downgrade,
+            Some(ServedDowngrade {
+                reason: "eight_bit_source".to_owned(),
+                detail: Some(JOINED_EIGHT_BIT_DESKTOP_DETAIL),
+            })
+        );
+
+        // The operator's remedy never tells a joined console to sign out.
+        assert!(!eight_bit_desktop_remedy(true).contains("sign out"));
+        assert!(eight_bit_desktop_remedy(false).contains("video.x11_desktop_depth"));
 
         // An eight-bit request is never touched by the desktop's depth.
         let auto = initial_video(

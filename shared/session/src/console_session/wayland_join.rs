@@ -98,6 +98,32 @@ impl WaylandTarget {
     }
 }
 
+/// The user's Wayland desktops at the workstation, the one in front first,
+/// as targets to read and never to join (`arcen-pier diagnose displays`
+/// reads the first whose compositor is proved). Arcen's own desktops
+/// (`TTY=arcen`), a login screen, another seat and a closing session are
+/// not the console's.
+#[must_use]
+pub fn console_wayland_targets(sessions: &[ConsoleSessionFact]) -> Vec<WaylandTarget> {
+    let mut wayland: Vec<&ConsoleSessionFact> = sessions
+        .iter()
+        .filter(|fact| fact.is_console_desktop() && fact.session_type == "wayland")
+        .collect();
+    wayland.sort_by_key(|fact| !fact.active);
+    wayland
+        .into_iter()
+        .map(|fact| WaylandTarget::of(fact, false))
+        .collect()
+}
+
+/// Whether the desktop in front at the workstation is a Wayland one.
+#[must_use]
+pub fn wayland_in_front(sessions: &[ConsoleSessionFact]) -> bool {
+    sessions
+        .iter()
+        .any(|fact| fact.is_console_desktop() && fact.active && fact.session_type == "wayland")
+}
+
 /// What a host that creates its own Wayland desktops (no Xorg server: the
 /// headless or native-seat provider) does with a sign-in before it creates
 /// one.
@@ -1336,5 +1362,36 @@ mod tests {
         assert_eq!(t.bus_socket(), "/run/user/1001/bus");
         assert_eq!(t.leader, 4000 + ANA);
         assert_eq!(t.desktop, "gnome");
+    }
+
+    #[test]
+    fn only_the_users_console_wayland_desktops_are_read_the_front_one_first() {
+        let mut arcen_desktop = wayland("c9", ANA, true);
+        arcen_desktop.tty = crate::console_session::ARCEN_TTY.to_owned();
+        let mut other_seat = wayland("c4", ANA, true);
+        other_seat.seat = "seat1".to_owned();
+        let mut closing = wayland("c5", ANA, false);
+        closing.state = "closing".to_owned();
+        let sessions = [
+            wayland("c2", ANA, false),
+            session("c3", ANA, "user", "x11", true),
+            wayland("c6", BO, true),
+            arcen_desktop,
+            wayland_greeter(),
+            other_seat,
+            closing,
+        ];
+        let ids: Vec<_> = console_wayland_targets(&sessions)
+            .into_iter()
+            .map(|target| target.session)
+            .collect();
+        assert_eq!(ids, ["c6", "c2"]);
+        assert!(wayland_in_front(&sessions));
+        // An X11 desktop in front keeps the Xorg reading first.
+        assert!(!wayland_in_front(&[
+            wayland("c2", ANA, false),
+            session("c3", ANA, "user", "x11", true),
+        ]));
+        assert!(console_wayland_targets(&[]).is_empty());
     }
 }

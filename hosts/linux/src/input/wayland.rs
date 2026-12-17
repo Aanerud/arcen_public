@@ -52,8 +52,8 @@ use arcen_session::wayland_session::{device_type, MutterInputCapabilities, Remot
 use thiserror::Error;
 
 use super::edges::{
-    commit_button_edge, legacy_scroll_to_wheel_units, mouse_button_code, plan_button_edge,
-    plan_key_edges, plan_modifier_edges, split_legacy_detents, WHEEL_UNITS_PER_DETENT,
+    commit_button_edge, mouse_button_code, plan_button_edge, plan_key_edges, plan_modifier_edges,
+    LinuxScroll, WheelTravel, WHEEL_UNITS_PER_DETENT,
 };
 use super::keymap::{qt_key_to_evdev, LOCK_CODES};
 use super::{InputError, InputStats};
@@ -455,8 +455,11 @@ pub struct WaylandInputPlanner {
     /// The lock states last sent to the session; `None` when unknown (never
     /// sent, or a queue collapse or reconnection may have dropped it).
     lock_state: [Option<bool>; 3],
-    vertical_remainder: i64,
-    horizontal_remainder: i64,
+    /// The one scroll conversion, and the fractions it keeps.
+    scroll: LinuxScroll,
+    /// A continuous scroll sequence was started and not yet finished, so
+    /// the compositor is owed its end.
+    axis_open: bool,
 }
 
 impl WaylandInputPlanner {
@@ -469,7 +472,17 @@ impl WaylandInputPlanner {
             self.output = output.clone();
             self.outputs.clone_from(&target.streams);
             self.generation = target.generation;
+            // A replaced output is a new topology: no fraction crosses it.
+            self.clear_scroll();
         }
+    }
+
+    /// Forgets the fractions a scroll kept, as a focus loss, a region
+    /// switch, an output replacement or a reset requires. An open
+    /// continuous sequence is left to the release the session already made.
+    pub fn clear_scroll(&mut self) {
+        self.scroll.clear();
+        self.axis_open = false;
     }
 
     /// A planner addressing the session's primary (first) stream.
@@ -483,8 +496,8 @@ impl WaylandInputPlanner {
             held_keysyms: HashMap::new(),
             held_buttons: HashSet::new(),
             lock_state: [None; 3],
-            vertical_remainder: 0,
-            horizontal_remainder: 0,
+            scroll: LinuxScroll::default(),
+            axis_open: false,
         })
     }
 
@@ -599,6 +612,31 @@ impl WaylandInputPlanner {
         InputCommand::ReleaseAll
     }
 
+    /// [`Self::reset_all`], preceded by the end of an open continuous scroll
+    /// sequence, which the release does not itself finish.
+    pub fn reset_commands(&mut self) -> Vec<InputCommand> {
+        let mut commands: Vec<InputCommand> = self.finish_scroll().into_iter().collect();
+        commands.push(self.reset_all());
+        commands
+    }
+
+    /// A region pointer crossing into or out of a region: the position on
+    /// its output, after the end of any open continuous scroll (which
+    /// belonged to the region left) and with no scroll fraction carried
+    /// across.
+    ///
+    /// # Errors
+    ///
+    /// [`InputError::InvalidCoordinate`] for a position on no output; the
+    /// scroll state is then untouched.
+    pub fn crossing(&mut self, x: i32, y: i32) -> Result<(Vec<InputCommand>, ()), InputError> {
+        let position = self.desktop_position(x, y)?;
+        let mut commands: Vec<InputCommand> = self.finish_scroll().into_iter().collect();
+        self.clear_scroll();
+        commands.push(position);
+        Ok((commands, ()))
+    }
+
     /// Forgets the held-state mirror after the session released everything,
     /// and the lock states sent, which may not have arrived: the next key
     /// event reconciles them again.
@@ -607,8 +645,7 @@ impl WaylandInputPlanner {
         self.held_keysyms.clear();
         self.held_buttons.clear();
         self.lock_state = [None; 3];
-        self.vertical_remainder = 0;
-        self.horizontal_remainder = 0;
+        self.clear_scroll();
     }
 
     fn output_rects(&self) -> Vec<arcen_input::OutputRect> {
@@ -768,25 +805,27 @@ impl WaylandInputPlanner {
         Ok(commands)
     }
 
-    /// Scroll: whole detents for line units, continuous scroll for point
-    /// units. The Deck's positive `dy` scrolls up; Mutter's scrolls down.
+    /// Scroll: whole detents for line units, continuous scroll for wheel
+    /// travel and pixels (a pixel takes the one-wheel-unit fallback, see
+    /// [`LinuxScroll`]). The Deck's positive `dy` scrolls up; Mutter's
+    /// scrolls down. A phase-only sample moves nothing and only ends a
+    /// continuous sequence that was begun.
     ///
     /// # Errors
     ///
-    /// [`InputError::InvalidCoordinate`] in absolute mode.
+    /// [`InputError::InvalidCoordinate`] in absolute mode;
+    /// [`InputError::InvalidScroll`] for a non-finite or out-of-range delta.
     pub fn mouse_scroll(
         &mut self,
         message: &MouseScrollMsg,
     ) -> Result<Vec<InputCommand>, InputError> {
-        let mut commands = Vec::with_capacity(3);
-        if matches!(message.motion_mode, PointerMotionMode::Absolute) {
-            commands.push(self.position(message.x, message.y)?);
-        }
-        let unit = arcen_input::ScrollUnit::from(message.unit);
-        let vertical = legacy_scroll_to_wheel_units(message.dy, unit);
-        let horizontal = legacy_scroll_to_wheel_units(message.dx, unit);
-        self.wheel(unit, vertical, horizontal, &mut commands);
-        Ok(commands)
+        let position = if matches!(message.motion_mode, PointerMotionMode::Absolute) {
+            Some(self.position(message.x, message.y)?)
+        } else {
+            None
+        };
+        let travel = self.scroll.single(message)?;
+        Ok(self.scroll_commands(position, &travel))
     }
 
     /// A region-scoped pointer button: the position on its output, then the
@@ -812,70 +851,98 @@ impl WaylandInputPlanner {
         Ok(commands)
     }
 
-    /// A region-scoped scroll sample (wheel units, positive up/right): the
-    /// position on its output, then the scroll; an ended gesture drops the
-    /// partial-detent remainder.
+    /// A region-scoped scroll sample (fixed point, positive up/right): the
+    /// position on its output, then the scroll, by the same conversion as
+    /// [`Self::mouse_scroll`]; an ended gesture drops what was kept.
     ///
     /// # Errors
     ///
-    /// [`InputError::InvalidCoordinate`] for a position on no output.
+    /// [`InputError::InvalidCoordinate`] for a position on no output;
+    /// [`InputError::InvalidScroll`] for an out-of-range delta.
     pub fn region_scroll(
         &mut self,
         mapped: &super::region_adapter::MappedRegionScroll,
     ) -> Result<Vec<InputCommand>, InputError> {
-        let mut commands = vec![self.desktop_position(mapped.position.x, mapped.position.y)?];
-        self.wheel(mapped.unit, mapped.delta_y, mapped.delta_x, &mut commands);
-        if matches!(
-            mapped.phase,
-            arcen_input::ScrollPhase::Ended | arcen_input::ScrollPhase::Cancelled
-        ) {
-            self.vertical_remainder = 0;
-            self.horizontal_remainder = 0;
-        }
-        Ok(commands)
+        let position = self.desktop_position(mapped.position.x, mapped.position.y)?;
+        let travel =
+            self.scroll
+                .region(mapped.unit, mapped.phase, mapped.delta_x, mapped.delta_y)?;
+        Ok(self.scroll_commands(Some(position), &travel))
     }
 
-    /// Scroll in wheel units (positive up and right): whole detents for
-    /// line units, continuous scroll for point units. Mutter's vertical
-    /// axis points down.
-    fn wheel(
+    /// One scroll's commands. The position is sent only when the scroll
+    /// moves something: a phase-only boundary or a sub-unit fraction never
+    /// warps the pointer, and ending an open continuous sequence is a bare
+    /// `finish`. Nothing at all when there is nothing to say.
+    fn scroll_commands(
         &mut self,
-        unit: arcen_input::ScrollUnit,
-        vertical: i64,
-        horizontal: i64,
-        commands: &mut Vec<InputCommand>,
-    ) {
-        match unit {
-            arcen_input::ScrollUnit::Line => {
-                let up = split_legacy_detents(&mut self.vertical_remainder, vertical);
-                let right = split_legacy_detents(&mut self.horizontal_remainder, horizontal);
-                if up != 0 {
-                    commands.push(InputCommand::PointerAxisDiscrete {
-                        axis: 0,
-                        steps: up.saturating_neg(),
-                    });
-                }
-                if right != 0 {
-                    commands.push(InputCommand::PointerAxisDiscrete {
-                        axis: 1,
-                        steps: right,
-                    });
-                }
+        position: Option<InputCommand>,
+        travel: &WheelTravel,
+    ) -> Vec<InputCommand> {
+        let mut commands = Vec::with_capacity(4);
+        self.wheel(travel, &mut commands);
+        if !travel.is_still() && !commands.is_empty() {
+            if let Some(position) = position {
+                commands.insert(0, position);
             }
-            arcen_input::ScrollUnit::Point => {
-                if vertical != 0 || horizontal != 0 {
-                    #[allow(clippy::cast_precision_loss)] // Bounded by the session's checks.
-                    let units = |value: i64| {
-                        value as f64 * MUTTER_SCROLL_UNITS_PER_DETENT
-                            / WHEEL_UNITS_PER_DETENT as f64
-                    };
-                    commands.push(InputCommand::PointerAxis {
-                        dx: units(horizontal),
-                        dy: -units(vertical),
-                        finish: false,
-                        source: AxisSource::Continuous,
-                    });
-                }
+        }
+        commands
+    }
+
+    /// The end of a continuous scroll sequence the compositor was told of,
+    /// once: `None` when none is open.
+    pub fn finish_scroll(&mut self) -> Option<InputCommand> {
+        std::mem::take(&mut self.axis_open).then_some(InputCommand::PointerAxis {
+            dx: 0.0,
+            dy: 0.0,
+            finish: true,
+            source: AxisSource::Continuous,
+        })
+    }
+
+    /// One scroll's wheel commands. Mutter's vertical axis points down. A
+    /// gesture that begins while another is open ends the stale one first;
+    /// an ending sample sends its travel, then the `finish`.
+    fn wheel(&mut self, travel: &WheelTravel, commands: &mut Vec<InputCommand>) {
+        let continuous = travel.unit != arcen_input::ScrollUnit::Line && !travel.is_still();
+        if travel.phase == arcen_input::ScrollPhase::Began {
+            commands.extend(self.finish_scroll());
+        }
+        if continuous {
+            #[allow(clippy::cast_precision_loss)] // Bounded by the session's checks.
+            let units = |value: i64| {
+                value as f64 * MUTTER_SCROLL_UNITS_PER_DETENT / WHEEL_UNITS_PER_DETENT as f64
+            };
+            commands.push(InputCommand::PointerAxis {
+                dx: units(travel.horizontal),
+                dy: 0.0 - units(travel.vertical),
+                finish: false,
+                source: AxisSource::Continuous,
+            });
+            if matches!(
+                travel.phase,
+                arcen_input::ScrollPhase::Began | arcen_input::ScrollPhase::Changed
+            ) {
+                self.axis_open = true;
+            }
+        }
+        if travel.closes_gesture() {
+            // A one-shot gesture that moved is finished as well.
+            self.axis_open |= continuous;
+            commands.extend(self.finish_scroll());
+        }
+        if travel.unit == arcen_input::ScrollUnit::Line {
+            if travel.vertical_detents != 0 {
+                commands.push(InputCommand::PointerAxisDiscrete {
+                    axis: 0,
+                    steps: travel.vertical_detents.saturating_neg(),
+                });
+            }
+            if travel.horizontal_detents != 0 {
+                commands.push(InputCommand::PointerAxisDiscrete {
+                    axis: 1,
+                    steps: travel.horizontal_detents,
+                });
             }
         }
     }
@@ -1590,7 +1657,7 @@ impl WaylandInjector {
         message: &arcen_protocol::messages::RegionPointerEnterMsg,
     ) -> Result<(), InputError> {
         let point = self.region()?.pointer_enter(message)?;
-        self.submit(|planner| Ok((vec![planner.desktop_position(point.x, point.y)?], ())))?;
+        self.submit(|planner| planner.crossing(point.x, point.y))?;
         self.stats.mouse_moves.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -1605,7 +1672,7 @@ impl WaylandInjector {
         message: &arcen_protocol::messages::RegionPointerLeaveMsg,
     ) -> Result<(), InputError> {
         let point = self.region()?.pointer_leave(message)?;
-        self.submit(|planner| Ok((vec![planner.desktop_position(point.x, point.y)?], ())))?;
+        self.submit(|planner| planner.crossing(point.x, point.y))?;
         self.stats.mouse_moves.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
@@ -1786,7 +1853,7 @@ impl WaylandInjector {
         if let Some(pen) = self.seat_pen.as_ref() {
             pen.release();
         }
-        self.submit(|planner| Ok((vec![planner.reset_all()], ())))
+        self.submit(|planner| Ok((planner.reset_commands(), ())))
     }
 
     /// # Errors
@@ -1894,6 +1961,9 @@ impl Drop for WaylandInjector {
         #[cfg(target_os = "linux")]
         if let Some(pen) = self.seat_pen.as_ref() {
             pen.release();
+        }
+        if let Some(finish) = self.planner.finish_scroll() {
+            let _ = self.queue.push(finish);
         }
         let _ = self.queue.push(InputCommand::ReleaseAll);
         self.queue.close();
@@ -2579,41 +2649,400 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn line_scroll_becomes_detents_and_point_scroll_continuous_units() {
-        let mut planner = planner();
-        let scroll = |dx, dy, unit| MouseScrollMsg {
+    fn scroll_message(
+        dx: f64,
+        dy: f64,
+        unit: arcen_protocol::messages::ScrollUnitMsg,
+        phase: arcen_protocol::messages::ScrollPhaseMsg,
+    ) -> MouseScrollMsg {
+        MouseScrollMsg {
             dx,
             dy,
             unit,
+            phase,
             motion_mode: PointerMotionMode::Relative,
             ..MouseScrollMsg::default()
-        };
-        use arcen_protocol::messages::ScrollUnitMsg;
+        }
+    }
+
+    fn mapped_scroll(
+        unit: arcen_input::ScrollUnit,
+        phase: arcen_input::ScrollPhase,
+        delta_x: i64,
+        delta_y: i64,
+    ) -> super::super::region_adapter::MappedRegionScroll {
+        super::super::region_adapter::MappedRegionScroll {
+            position: super::super::region_adapter::XorgAxisPoint { x: 10, y: 20 },
+            delta_x,
+            delta_y,
+            unit,
+            phase,
+        }
+    }
+
+    /// What the compositor is told to scroll, summed: discrete steps and
+    /// continuous units, both as Mutter signs them (positive down/right).
+    fn mutter_totals(commands: &[InputCommand]) -> (f64, f64, i32, i32) {
+        commands
+            .iter()
+            .fold((0.0, 0.0, 0, 0), |(dx, dy, h, v), command| match command {
+                InputCommand::PointerAxis { dx: x, dy: y, .. } => (dx + x, dy + y, h, v),
+                InputCommand::PointerAxisDiscrete { axis: 0, steps } => (dx, dy, h, v + steps),
+                InputCommand::PointerAxisDiscrete { steps, .. } => (dx, dy, h + steps, v),
+                _ => (dx, dy, h, v),
+            })
+    }
+
+    #[test]
+    fn line_scroll_becomes_detents_and_wheel_or_pixel_travel_continuous_units() {
+        use arcen_protocol::messages::{ScrollPhaseMsg::None as Still, ScrollUnitMsg};
+        let mut planner = planner();
         assert_eq!(
             planner
-                .mouse_scroll(&scroll(-1.0, 2.0, ScrollUnitMsg::Line))
+                .mouse_scroll(&scroll_message(-1.0, 2.0, ScrollUnitMsg::Line, Still))
                 .unwrap(),
             vec![
                 InputCommand::PointerAxisDiscrete { axis: 0, steps: -2 },
                 InputCommand::PointerAxisDiscrete { axis: 1, steps: -1 }
             ]
         );
+        // A high-resolution wheel's 60 units are half a notch: five of
+        // Mutter's ten units per notch. They are not pixels.
+        let half_notch = vec![InputCommand::PointerAxis {
+            dx: 0.0,
+            dy: -5.0,
+            finish: false,
+            source: AxisSource::Continuous,
+        }];
         assert_eq!(
             planner
-                .mouse_scroll(&scroll(0.0, 60.0, ScrollUnitMsg::Point))
+                .mouse_scroll(&scroll_message(0.0, 60.0, ScrollUnitMsg::Wheel, Still))
                 .unwrap(),
-            vec![InputCommand::PointerAxis {
-                dx: 0.0,
-                dy: -5.0,
-                finish: false,
-                source: AxisSource::Continuous
-            }]
+            half_notch
+        );
+        // 60 content pixels take the wheel fallback of one unit each.
+        assert_eq!(
+            planner
+                .mouse_scroll(&scroll_message(0.0, 60.0, ScrollUnitMsg::Pixel, Still))
+                .unwrap(),
+            half_notch
         );
         assert!(planner
-            .mouse_scroll(&scroll(0.0, 0.0, ScrollUnitMsg::Point))
+            .mouse_scroll(&scroll_message(0.0, 0.0, ScrollUnitMsg::Pixel, Still))
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn single_display_and_region_scroll_inject_equal_totals_for_every_unit() {
+        use arcen_input::{ScrollPhase, ScrollUnit};
+        use arcen_protocol::messages::{ScrollPhaseMsg, ScrollUnitMsg};
+        // The same canonical travel: right two, up three, in each unit's
+        // own scale.
+        for (unit_msg, unit, single, region) in [
+            (
+                ScrollUnitMsg::Line,
+                ScrollUnit::Line,
+                (2.0, 3.0),
+                (240, 360),
+            ),
+            (
+                ScrollUnitMsg::Wheel,
+                ScrollUnit::Wheel,
+                (24.0, 36.0),
+                (24, 36),
+            ),
+            (
+                ScrollUnitMsg::Pixel,
+                ScrollUnit::Pixel,
+                (24.0, 36.0),
+                (2880, 4320),
+            ),
+        ] {
+            let legacy = planner()
+                .mouse_scroll(&scroll_message(
+                    single.0,
+                    single.1,
+                    unit_msg,
+                    ScrollPhaseMsg::None,
+                ))
+                .unwrap();
+            let regional = planner()
+                .region_scroll(&mapped_scroll(unit, ScrollPhase::None, region.0, region.1))
+                .unwrap();
+            assert_eq!(
+                mutter_totals(&legacy),
+                mutter_totals(&regional[1..]),
+                "{unit_msg:?}: both routes inject the same totals"
+            );
+        }
+    }
+
+    #[test]
+    fn a_continuous_sequence_is_finished_only_when_it_was_begun() {
+        use arcen_input::{ScrollPhase, ScrollUnit};
+        let mut planner = planner();
+        let region = |planner: &mut WaylandInputPlanner, phase, dy| {
+            planner
+                .region_scroll(&mapped_scroll(ScrollUnit::Pixel, phase, 0, dy))
+                .unwrap()
+        };
+        // Nothing begun, nothing moving: nothing at all, and no warp.
+        assert!(region(&mut planner, ScrollPhase::Ended, 0).is_empty());
+        assert!(region(&mut planner, ScrollPhase::Began, 0).is_empty());
+        let moving = region(&mut planner, ScrollPhase::Changed, 240);
+        assert!(matches!(
+            moving.as_slice(),
+            [
+                InputCommand::PointerAbsolute { .. },
+                InputCommand::PointerAxis { finish: false, .. }
+            ]
+        ));
+        // The end of the open sequence is a bare finish, not a warp.
+        assert_eq!(
+            region(&mut planner, ScrollPhase::Ended, 0),
+            vec![finish_axis()]
+        );
+        assert!(region(&mut planner, ScrollPhase::Cancelled, 0).is_empty());
+    }
+
+    fn finish_axis() -> InputCommand {
+        InputCommand::PointerAxis {
+            dx: 0.0,
+            dy: 0.0,
+            finish: true,
+            source: AxisSource::Continuous,
+        }
+    }
+
+    #[test]
+    fn a_phase_only_or_sub_unit_scroll_never_warps_the_pointer_in_absolute_mode() {
+        use arcen_protocol::messages::{
+            ScrollPhaseMsg::{Began, Changed, Ended, None as Still},
+            ScrollUnitMsg::{Line, Pixel, Wheel},
+        };
+        let mut planner = planner();
+        let absolute = |dy: f64, unit, phase| MouseScrollMsg {
+            x: 0.5,
+            y: 0.5,
+            motion_mode: PointerMotionMode::Absolute,
+            ..scroll_message(0.0, dy, unit, phase)
+        };
+        assert!(planner
+            .mouse_scroll(&absolute(0.0, Pixel, Began))
+            .unwrap()
+            .is_empty());
+        // 0.3 of a pixel is below one wheel unit; a notch fraction below a
+        // detent has no discrete step either.
+        assert!(planner
+            .mouse_scroll(&absolute(0.3, Pixel, Changed))
+            .unwrap()
+            .is_empty());
+        assert!(planner
+            .mouse_scroll(&absolute(0.1, Line, Still))
+            .unwrap()
+            .is_empty());
+        // Moving: the position first, then the scroll.
+        let moving = planner
+            .mouse_scroll(&absolute(60.0, Wheel, Changed))
+            .unwrap();
+        assert!(matches!(
+            moving.as_slice(),
+            [
+                InputCommand::PointerAbsolute { .. },
+                InputCommand::PointerAxis { finish: false, .. }
+            ]
+        ));
+        let detent = planner.mouse_scroll(&absolute(1.0, Line, Still)).unwrap();
+        assert!(matches!(
+            detent.as_slice(),
+            [
+                InputCommand::PointerAbsolute { .. },
+                InputCommand::PointerAxisDiscrete { .. }
+            ]
+        ));
+        // The end of the open gesture finishes it where it is.
+        assert_eq!(
+            planner.mouse_scroll(&absolute(0.0, Wheel, Ended)).unwrap(),
+            vec![finish_axis()]
+        );
+    }
+
+    #[test]
+    fn a_new_gesture_cancel_with_travel_a_crossing_and_a_reset_each_finish_what_was_open() {
+        use arcen_input::{ScrollPhase, ScrollUnit};
+        let mut planner = planner();
+        let region = |planner: &mut WaylandInputPlanner, phase, dy| {
+            planner
+                .region_scroll(&mapped_scroll(ScrollUnit::Pixel, phase, 0, dy))
+                .unwrap()
+        };
+        let axes = |commands: &[InputCommand]| -> Vec<bool> {
+            commands
+                .iter()
+                .filter_map(|command| match command {
+                    InputCommand::PointerAxis { finish, .. } => Some(*finish),
+                    _ => None,
+                })
+                .collect()
+        };
+        region(&mut planner, ScrollPhase::Began, 120);
+        // A gesture that begins while one is open ends the stale one first.
+        assert_eq!(
+            axes(&region(&mut planner, ScrollPhase::Began, 120)),
+            [true, false]
+        );
+        // A cancelling sample sends its travel, then the finish.
+        assert_eq!(
+            axes(&region(&mut planner, ScrollPhase::Cancelled, 120)),
+            [false, true]
+        );
+        assert!(planner.finish_scroll().is_none());
+        // Crossing into another region ends an open sequence before the move.
+        region(&mut planner, ScrollPhase::Changed, 120);
+        let (crossing, ()) = planner.crossing(30, 40).unwrap();
+        assert!(matches!(
+            crossing.as_slice(),
+            [
+                InputCommand::PointerAxis { finish: true, .. },
+                InputCommand::PointerAbsolute { .. }
+            ]
+        ));
+        assert!(matches!(
+            planner.crossing(30, 40).unwrap().0.as_slice(),
+            [InputCommand::PointerAbsolute { .. }]
+        ));
+        // A reset finishes the sequence, then releases everything held.
+        region(&mut planner, ScrollPhase::Changed, 120);
+        assert_eq!(
+            planner.reset_commands(),
+            vec![finish_axis(), InputCommand::ReleaseAll]
+        );
+        assert_eq!(planner.reset_commands(), vec![InputCommand::ReleaseAll]);
+    }
+
+    #[tokio::test]
+    async fn the_forwarded_gesture_keeps_its_finish_apart_and_the_session_accepts_it() {
+        use arcen_input::{ScrollPhase, ScrollUnit};
+        let mut planner = planner();
+        let queue = InjectionQueue::new(16);
+        let mut sent = Vec::new();
+        for (phase, dy) in [
+            (ScrollPhase::Began, 120),
+            (ScrollPhase::Changed, 120),
+            (ScrollPhase::Changed, 240),
+            (ScrollPhase::Ended, 0),
+        ] {
+            sent.extend(
+                planner
+                    .region_scroll(&mapped_scroll(ScrollUnit::Pixel, phase, 0, dy))
+                    .unwrap(),
+            );
+        }
+        for command in sent {
+            queue.push(command).unwrap();
+        }
+        queue.close();
+        let mut delivered = Vec::new();
+        while let Some(command) = queue.next().await {
+            delivered.push(command);
+        }
+        let continuous: Vec<(f64, bool)> = delivered
+            .iter()
+            .filter_map(|command| match command {
+                InputCommand::PointerAxis { dy, finish, .. } => Some((*dy, *finish)),
+                _ => None,
+            })
+            .collect();
+        // Four wheel units of travel (10/120 of a Mutter unit each, down is
+        // negative), then the separate finish, which no warp follows.
+        assert_eq!(continuous.len(), 4, "{delivered:?}");
+        let travelled: f64 = continuous[..3].iter().map(|(dy, _)| dy).sum();
+        assert!((travelled + 4.0 * 10.0 / 120.0).abs() < 1e-9);
+        assert!(continuous[..3].iter().all(|(_, finish)| !finish));
+        assert_eq!(continuous[3], (0.0, true));
+        assert_eq!(delivered.last(), Some(&finish_axis()));
+        // Continuous travel queued back to back sums, but the finish is never
+        // merged into it, and a later sequence is never merged into the
+        // finish.
+        let queue = InjectionQueue::new(16);
+        let axis = |finish| InputCommand::PointerAxis {
+            dx: 0.0,
+            dy: -0.5,
+            finish,
+            source: AxisSource::Continuous,
+        };
+        for command in [axis(false), axis(false), finish_axis(), axis(false)] {
+            queue.push(command).unwrap();
+        }
+        queue.close();
+        let mut merged = Vec::new();
+        while let Some(command) = queue.next().await {
+            merged.push(command);
+        }
+        assert_eq!(merged.len(), 3, "{merged:?}");
+        assert!(matches!(
+            merged[0],
+            InputCommand::PointerAxis { dy, finish: false, .. } if (dy + 1.0).abs() < 1e-9
+        ));
+        assert_eq!(merged[1], finish_axis());
+        for command in &delivered {
+            assert_eq!(
+                crate::session::wayland::validate_input(command, &[stream()], 1),
+                Ok(())
+            );
+            let round_trip: InputCommand =
+                serde_json::from_str(&serde_json::to_string(command).unwrap()).unwrap();
+            assert_eq!(&round_trip, command);
+        }
+    }
+
+    #[test]
+    fn a_fraction_is_kept_across_samples_and_forgotten_by_a_reset() {
+        use arcen_protocol::messages::{ScrollPhaseMsg::Changed, ScrollUnitMsg::Pixel};
+        let mut planner = planner();
+        let step = |planner: &mut WaylandInputPlanner| {
+            planner
+                .mouse_scroll(&scroll_message(0.0, 0.6, Pixel, Changed))
+                .unwrap()
+        };
+        assert!(step(&mut planner).is_empty());
+        assert_eq!(step(&mut planner).len(), 1, "0.6 + 0.6 completes one unit");
+        assert!(step(&mut planner).is_empty());
+        planner.forget_held();
+        assert!(step(&mut planner).is_empty(), "the kept fraction is gone");
+    }
+
+    #[test]
+    fn a_rejected_scroll_is_an_error_and_every_back_and_forward_edge_is_paired() {
+        use arcen_protocol::messages::{ScrollPhaseMsg::None as Still, ScrollUnitMsg};
+        let mut planner = planner();
+        assert!(matches!(
+            planner.mouse_scroll(&scroll_message(f64::NAN, 1.0, ScrollUnitMsg::Wheel, Still)),
+            Err(InputError::InvalidScroll)
+        ));
+        let button = |planner: &mut WaylandInputPlanner, button, pressed| {
+            planner
+                .mouse_button(&MouseButtonMsg {
+                    button,
+                    pressed,
+                    motion_mode: PointerMotionMode::Relative,
+                    ..MouseButtonMsg::default()
+                })
+                .unwrap()
+        };
+        for (wire, evdev) in [(4, 0x113), (5, 0x114)] {
+            assert_eq!(
+                button(&mut planner, wire, true),
+                vec![InputCommand::PointerButton {
+                    button: evdev,
+                    pressed: true
+                }]
+            );
+        }
+        assert_eq!(planner.held_buttons.len(), 2);
+        planner.reset_all();
+        assert!(planner.held_buttons.is_empty());
     }
 
     #[test]

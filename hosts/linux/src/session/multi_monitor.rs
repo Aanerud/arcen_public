@@ -47,6 +47,7 @@ use arcen_protocol::messages::{
     AuthMultiMonitorRequestMsg, ClientDisplayId, ClientDisplayIdError, MultiMonitorCarrierMsg,
     MultiMonitorValidationError, RotationMsg, ServerMultiMonitorMsg, TopologyBackendKindMsg,
 };
+use arcen_session::session_setup::SetupRefusal;
 use thiserror::Error;
 
 use crate::config::LinuxMultiMonitorConfig;
@@ -299,10 +300,8 @@ pub enum MultiMonitorOutcome {
     /// today's legacy/default single-primary (or windowed / `match_layout`)
     /// behavior in `session::auth` applies completely unchanged.
     NotRequested,
-    /// The client requested multi-monitor but this host falls back to its
-    /// existing single-primary degrade behavior for a documented, typed
-    /// reason. No partial topology is ever applied: a plan is the whole
-    /// layout or its closest fit, planned whole, or nothing.
+    /// There is no plan for the requested topology. The reason distinguishes
+    /// legacy single-primary fallback from a terminal setup refusal.
     Degraded(MultiMonitorDegradeReason),
     /// The requested topology, or on Xorg its closest fit when the whole
     /// layout cannot be planned (`plan_closest_fit_within`; the Deck names
@@ -321,6 +320,22 @@ pub enum MultiMonitorOutcome {
 }
 
 impl MultiMonitorOutcome {
+    /// Refuses layouts with no viable plan, without treating a successful
+    /// closest fit or the legacy gate and negotiation paths as a refusal.
+    #[must_use]
+    pub fn setup_refusal(&self) -> Option<SetupRefusal> {
+        let Self::Degraded(reason) = self else {
+            return None;
+        };
+        match reason {
+            MultiMonitorDegradeReason::PlanningFailed(_)
+            | MultiMonitorDegradeReason::EncoderPolicyRejected(_) => {
+                Some(SetupRefusal::multi_monitor(reason))
+            }
+            _ => None,
+        }
+    }
+
     /// Extracts this outcome's committed plan/carrier pair, or `None` for
     /// every non-[`Self::Planned`] outcome (`NotRequested`, or `Degraded` for
     /// any reason — including the operator's own gate staying off, this
@@ -377,8 +392,7 @@ impl From<SharedAdmissionOutcome> for MultiMonitorOutcome {
 type SharedAdmissionOutcome =
     AdmissionOutcome<LinuxTopologyPlan, MultiMonitorCarrierMsg, MultiMonitorDegradeReason>;
 
-/// Typed reason this host degraded a requested `multi_monitor_v1` topology to
-/// the existing single-primary behavior instead of admitting it.
+/// Typed reason this host did not admit a requested `multi_monitor_v1` topology.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum MultiMonitorDegradeReason {
     #[error("the capenc multi-monitor carrier is not yet enabled on this host")]
@@ -393,7 +407,7 @@ pub enum MultiMonitorDegradeReason {
     ExceedsAdvertisedOffer(MultiMonitorValidationError),
     #[error("requested topology is invalid: {0}")]
     InvalidRequestedTopology(MediaContractError),
-    #[error("requested topology could not be planned onto the configured head inventory: {0}")]
+    #[error("requested topology could not be planned: {0}")]
     PlanningFailed(LinuxTopologyError),
     #[error(
         "requested topology's committed geometry is not exactly supported by this host's \
@@ -615,6 +629,8 @@ impl OfferedRegionPolicy for LinuxRegionAdmission<'_> {
                 }
             }
         }
+        // The backend's permitted fallback is exhausted; keep the planning
+        // cause so the server refuses setup instead of starting one stream.
         .map_err(MultiMonitorDegradeReason::PlanningFailed)?;
         if self.gate.console {
             plan.backend = topology::LinuxTopologyBackend::ConsoleOutputs;
@@ -1920,10 +1936,12 @@ mod tests {
             true,
             RotationMsg::Degrees0,
         )]);
+        let outcome = admit_requested_topology(&gate, Some(&offer), Some(&request));
         assert_eq!(
-            admit_request(&gate, Some(&offer), &request),
-            Err(MultiMonitorDegradeReason::GateDisabled)
+            outcome,
+            MultiMonitorOutcome::Degraded(MultiMonitorDegradeReason::GateDisabled)
         );
+        assert!(outcome.setup_refusal().is_none());
     }
 
     #[test]
@@ -2043,7 +2061,9 @@ mod tests {
             descriptor("b", 2, (1920, 0), (1280, 720), false, RotationMsg::Degrees0),
             descriptor("c", 3, (3200, 0), (1280, 720), false, RotationMsg::Degrees0),
         ]);
-        let (plan, _) = admit_request(&gate, Some(&offer), &request).expect("a fit");
+        let outcome = admit_requested_topology(&gate, Some(&offer), Some(&request));
+        assert!(outcome.setup_refusal().is_none());
+        let (plan, _) = outcome.into_planned().expect("a fit");
         let shown: Vec<_> = plan
             .monitors
             .iter()
@@ -2126,7 +2146,7 @@ mod tests {
     }
 
     #[test]
-    fn a_primary_this_desktop_cannot_show_is_refused_not_fitted() {
+    fn a_primary_this_desktop_cannot_show_yields_a_multi_monitor_setup_refusal() {
         let gate = enabled_gate(2);
         let offer = sample_offer(2);
         let request = sample_request(vec![
@@ -2140,11 +2160,16 @@ mod tests {
                 RotationMsg::Degrees0,
             ),
         ]);
-        let error = admit_request(&gate, Some(&offer), &request).expect_err("refused");
+        let outcome = admit_requested_topology(&gate, Some(&offer), Some(&request));
         assert!(matches!(
-            error,
-            MultiMonitorDegradeReason::PlanningFailed(LinuxTopologyError::MonitorTooLarge(..))
+            &outcome,
+            MultiMonitorOutcome::Degraded(MultiMonitorDegradeReason::PlanningFailed(
+                LinuxTopologyError::MonitorTooLarge(..)
+            ))
         ));
+        let refusal = outcome.setup_refusal().expect("terminal planning failure");
+        assert_eq!(refusal.code(), "multi_monitor_refused");
+        assert!(refusal.detail().contains("8192x4320, above the maximum"));
     }
 
     #[test]

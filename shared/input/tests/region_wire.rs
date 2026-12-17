@@ -84,7 +84,7 @@ fn every_event() -> Vec<(RegionInputEvent, u64, bool)> {
                 position: position(60, 1_440),
                 delta_x: 120,
                 delta_y: -240,
-                unit: ScrollUnit::Point,
+                unit: ScrollUnit::Pixel,
                 phase: ScrollPhase::Changed,
                 sequence: 43,
             },

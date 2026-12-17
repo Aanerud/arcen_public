@@ -1634,7 +1634,7 @@ mod harness {
             .expect("wheel right");
         tokio::time::sleep(step).await;
         input
-            .mouse_scroll(&scroll(0.0, 60.0, ScrollUnitMsg::Point))
+            .mouse_scroll(&scroll(0.0, 60.0, ScrollUnitMsg::Wheel))
             .expect("precise up");
         tokio::time::sleep(step).await;
         input

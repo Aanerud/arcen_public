@@ -330,6 +330,47 @@ mod platform {
     }
 
     thread_local! {
+        /// The indicator's lines saying how the host carries the user's
+        /// input (trackpad scroll, gestures, side buttons, typed text).
+        static INPUT_NOTICES: std::cell::RefCell<Vec<Retained<NSMenuItem>>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Shows the input notes in the keyboard indicator's menu, one line each,
+    /// growing the menu to as many lines as there are and hiding any past
+    /// them: the shared wording decides how many. Main thread only; a no-op
+    /// elsewhere.
+    pub fn set_input_notices(notices: &[String]) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let Some(menu) =
+            KEYBOARD_STATUS.with(|status| status.borrow().as_ref().map(|(_, menu)| menu.clone()))
+        else {
+            return;
+        };
+        INPUT_NOTICES.with(|items| {
+            let mut items = items.borrow_mut();
+            // No action, so the system shows each greyed: a fact, not a command.
+            while items.len() < notices.len() {
+                let line = NSMenuItem::new(mtm);
+                line.setHidden(true);
+                menu.addItem(&line);
+                items.push(line);
+            }
+            for (index, item) in items.iter().enumerate() {
+                match notices.get(index) {
+                    Some(notice) => {
+                        item.setTitle(&ns(notice));
+                        item.setHidden(false);
+                    }
+                    None => item.setHidden(true),
+                }
+            }
+        });
+    }
+
+    thread_local! {
         /// Physical Keys, Characters and Stop Typing, whose state follows
         /// the session.
         static KEYBOARD_ITEMS: std::cell::RefCell<Option<[Retained<NSMenuItem>; 3]>> =
@@ -795,6 +836,7 @@ mod platform {
     pub fn set_keyboard_state(_characters: bool, _typing: bool) {}
     pub fn set_keyboard_status(_line: &str) {}
     pub fn set_clipboard_notice(_notice: Option<&str>) {}
+    pub fn set_input_notices(_notices: &[String]) {}
     pub fn set_devices(_menu: Option<&arcen_deck_core::session_devices::DevicesMenu>) {}
 }
 
@@ -830,6 +872,11 @@ pub fn set_keyboard_status(line: &str) {
 /// See `platform::set_clipboard_notice`.
 pub fn set_clipboard_notice(notice: Option<&str>) {
     platform::set_clipboard_notice(notice);
+}
+
+/// See `platform::set_input_notices`.
+pub fn set_input_notices(notices: &[String]) {
+    platform::set_input_notices(notices);
 }
 
 /// See `platform::set_devices`.

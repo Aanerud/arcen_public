@@ -24,7 +24,7 @@ use crate::sign_in::{SignInFailure, SignInStage};
 use arcen_protocol::messages::{ClientMonitor, SafeAreaPolicyMsg};
 
 /// The schedule that follows a host's sign-in screen into its desktop.
-pub use arcen_session::login_window_handover::HandoverSchedule;
+pub use arcen_session::login_window_handover::{HandoverEnd, HandoverSchedule};
 
 /// The resume identity of a connection: its endpoint, its security and its
 /// display topology, hashed.
@@ -217,10 +217,26 @@ pub fn follows_login_window(end: &SessionEnd) -> bool {
     SignInFailure::from_end(end, SignInStage::Attempt).is_none_or(|failure| !failure.is_definite())
 }
 
+/// What a followed end says of the desktop the hand-over waits for: the
+/// sign-in screen closing again, or the host saying the signed-in desktop is
+/// still starting (`agent_relay::says_desktop_starting`), are followed until
+/// the shared deadline; anything else counts against the attempts.
+#[must_use]
+pub fn handover_end(end: &SessionEnd) -> HandoverEnd {
+    use crate::runtime::session::{DisconnectReason, TransientTransportError};
+    if end.reason == DisconnectReason::Transient(TransientTransportError::SignInScreenClosed) {
+        HandoverEnd::SignInScreenClosed
+    } else if arcen_session::agent_relay::says_desktop_starting(&end.message) {
+        HandoverEnd::DesktopStarting
+    } else {
+        HandoverEnd::Other
+    }
+}
+
 /// When to reconnect after a followed end (`follows_login_window`) observed
 /// at `now`, by the hand-over's `schedule`.
 ///
-/// `None` once every attempt is used: no desktop replaced the sign-in screen,
+/// `None` once the hand-over is over: no desktop replaced the sign-in screen,
 /// and that is logged as the failure it is. Each end before it is the
 /// expected hand-over, which the session engine logs as information.
 pub fn login_window_reconnect_due(
@@ -228,16 +244,41 @@ pub fn login_window_reconnect_due(
     end: &SessionEnd,
     now: Duration,
 ) -> Option<Duration> {
-    let due = schedule.session_ended(now);
+    let due = schedule.session_ended_as(now, handover_end(end));
     if due.is_none() {
         tracing::error!(
             target: crate::log_target::SESSION,
             attempts = schedule.attempts_made(),
+            waiting_for_desktop = schedule.waiting_for_desktop(),
             reason = %end.message,
             "no desktop replaced the host's sign-in screen; the hand-over stopped",
         );
     }
     due
+}
+
+/// What the Deck shows while it follows a sign-in screen into the desktop.
+#[must_use]
+pub const fn handover_status(schedule: &HandoverSchedule) -> &'static str {
+    if schedule.waiting_for_desktop() {
+        "Signed in — waiting for the Mac's desktop to start…"
+    } else {
+        "Signing in…"
+    }
+}
+
+/// Why a hand-over that was waiting for the desktop gave up, in words for
+/// the user; `None` when it was not waiting, and the end says why.
+#[must_use]
+pub const fn handover_gave_up(schedule: &HandoverSchedule) -> Option<&'static str> {
+    if schedule.waiting_for_desktop() {
+        Some(
+            "Signed in, but the Mac's desktop did not start within 3 minutes. Connect again \
+             once it has.",
+        )
+    } else {
+        None
+    }
 }
 
 /// What [`next_resume_launch`] decided.
@@ -497,6 +538,41 @@ mod tests {
             now = due;
         }
         assert_eq!(retries, usize::from(MAX_ATTEMPTS));
+    }
+
+    #[test]
+    fn a_desktop_still_starting_is_waited_for_and_said_then_given_up_on() {
+        use crate::runtime::session::{ConnectSmokeError, session_end_for};
+        use arcen_session::login_window_handover::MAX_ATTEMPTS;
+
+        // #965: the Pier refused about every 12 s for a minute.
+        let starting = session_end_for(&ConnectSmokeError::ClosedByHost(format!(
+            ": {}",
+            arcen_session::agent_relay::USER_AGENT_MISSING_REASON
+        )));
+        let closed = end(DisconnectReason::Transient(
+            TransientTransportError::SignInScreenClosed,
+        ));
+        assert!(follows_login_window(&starting));
+        assert_eq!(handover_end(&starting), HandoverEnd::DesktopStarting);
+        assert_eq!(handover_end(&closed), HandoverEnd::SignInScreenClosed);
+        let mut schedule = HandoverSchedule::new();
+        let mut now = Duration::ZERO;
+        let mut due = login_window_reconnect_due(&mut schedule, &closed, now);
+        assert_eq!(handover_status(&schedule), "Signing in…");
+        let mut followed = 0_u8;
+        while let Some(at) = due {
+            assert!(schedule.take_due(at));
+            followed += 1;
+            now = at + Duration::from_secs(10);
+            due = login_window_reconnect_due(&mut schedule, &starting, now);
+            assert_eq!(
+                handover_status(&schedule),
+                "Signed in — waiting for the Mac's desktop to start…"
+            );
+        }
+        assert!(followed > 2 * MAX_ATTEMPTS, "{followed}");
+        assert!(handover_gave_up(&schedule).is_some_and(|why| why.contains("did not start")));
     }
 
     fn monitor(id: u32, x: i32, primary: bool) -> ClientMonitor {

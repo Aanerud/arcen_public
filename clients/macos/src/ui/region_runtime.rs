@@ -265,7 +265,7 @@ mod tests {
                     position: pointer,
                     delta_x: 120,
                     delta_y: -240,
-                    unit: ScrollUnit::Point,
+                    unit: ScrollUnit::Pixel,
                     phase: ScrollPhase::Changed,
                     sequence: 43,
                 },

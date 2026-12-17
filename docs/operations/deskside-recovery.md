@@ -1,7 +1,8 @@
 # Deskside recovery
 
-Desk privacy (`privacy.desk`) is on by default on every Pier: while a Deck is
-attached, the desk's monitors are dark and its keyboard and mouse are blocked.
+Desk privacy (`privacy.desk`) is on by default on every Pier. The Pier tries
+to blank the monitors and block local input, and warns the Deck about any
+protection it cannot confirm.
 This page says what to do when a desk stays dark or blocked after a session.
 
 Pinned deskside (`platform.deskside` on Linux, `platform.desktop.deskside` on
@@ -9,6 +10,10 @@ Windows) adds bare-metal and monitor pins to desk privacy. It is off by
 default and not yet a released feature.
 
 ## Windows
+
+New connections with required or pinned desk privacy are refused before
+the console changes. The recovery instructions below also cover a desk
+left protected by a previous build.
 
 Desk privacy needs no recovery of its own on Windows. The desk's keyboard and
 mouse hooks belong to the session agent and end with it; the display lease and

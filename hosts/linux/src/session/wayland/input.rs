@@ -137,6 +137,8 @@ pub struct InputService {
     uid: u32,
     text: Arc<SessionText>,
     keyboard_woken: std::sync::atomic::AtomicBool,
+    /// When the last key press was delivered.
+    last_key_press: std::sync::Mutex<Option<tokio::time::Instant>>,
     /// Whether the connection served is a Deck's attachment (the shared
     /// `input_peer_is_attachment`): the session manager's idle inhibitor
     /// follows it.
@@ -145,6 +147,11 @@ pub struct InputService {
 
 /// `KEY_LEFTSHIFT`: pressed alone it types nothing.
 const WAKE_KEYCODE: u32 = 42;
+
+/// How long a wheel waits after the key pressed just before it. Mutter
+/// applies a wheel that follows a key by under a millisecond before the key,
+/// so Control + wheel reached applications as a plain scroll.
+const KEY_SETTLE: Duration = Duration::from_millis(5);
 
 /// How long a commit waits for the keymap after waking the keyboard.
 const KEYMAP_WAIT: Duration = Duration::from_millis(1500);
@@ -172,6 +179,7 @@ impl InputService {
             uid,
             text: Arc::new(SessionText::default()),
             keyboard_woken: std::sync::atomic::AtomicBool::new(false),
+            last_key_press: std::sync::Mutex::new(None),
             attachment: None,
         })
     }
@@ -574,10 +582,22 @@ impl InputService {
         backend: &B,
     ) -> Result<(), String> {
         self.held.lock().await.apply_before(&command);
+        if matches!(
+            command,
+            InputCommand::PointerAxis { .. } | InputCommand::PointerAxisDiscrete { .. }
+        ) {
+            let pressed = *self.last_key_press.lock().unwrap();
+            if let Some(pressed) = pressed {
+                tokio::time::sleep_until(pressed + KEY_SETTLE).await;
+            }
+        }
         backend
             .notify(&command)
             .await
             .map_err(|error| error.to_string())?;
+        if matches!(command, InputCommand::Key { pressed: true, .. }) {
+            *self.last_key_press.lock().unwrap() = Some(tokio::time::Instant::now());
+        }
         self.held.lock().await.apply(&command);
         self.locks.lock().await.apply_delivered(&command);
         Ok(())
@@ -901,6 +921,53 @@ mod tests {
         assert_eq!(parse_gsettings_bool("true\n"), Some(true));
         assert_eq!(parse_gsettings_bool("false"), Some(false));
         assert_eq!(parse_gsettings_bool("No such schema"), None);
+    }
+
+    #[tokio::test]
+    async fn a_wheel_waits_for_the_key_pressed_just_before_it() {
+        struct Timed(std::sync::Mutex<Vec<(InputCommand, std::time::Instant)>>);
+        impl CompositorInput for Timed {
+            type Error = std::convert::Infallible;
+
+            fn notify(
+                &self,
+                command: &InputCommand,
+            ) -> impl Future<Output = Result<(), Self::Error>> + Send {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((command.clone(), std::time::Instant::now()));
+                std::future::ready(Ok(()))
+            }
+        }
+        let dir = std::env::current_exe()
+            .unwrap()
+            .with_file_name(format!("arcen-input-chord-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let uid = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&dir).unwrap().uid()
+        };
+        let service = InputService::bind(&dir.join("arcen-input.sock"), uid).unwrap();
+        let backend = Timed(std::sync::Mutex::default());
+        let control = |pressed| InputCommand::Key {
+            keycode: 29,
+            pressed,
+        };
+        for command in [
+            control(true),
+            InputCommand::PointerAxisDiscrete { axis: 0, steps: 1 },
+            control(false),
+        ] {
+            service.inject(command, &backend).await.unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let seen = backend.0.lock().unwrap();
+        assert!(
+            seen[1].1.duration_since(seen[0].1) >= KEY_SETTLE,
+            "the compositor applies a wheel that follows a key within a millisecond before the key"
+        );
     }
 
     #[tokio::test]

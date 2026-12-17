@@ -8,11 +8,11 @@
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use arcen_media::colour_check::{
-    pattern_file_name, report_file_name, utc_stamps, ColourCheckReport, DisplayFacts, Exactness,
-    ExactnessMeasurement, FrameFacts, ReportHeader,
+    pattern_file_name, ColourCheckReport, DisplayFacts, Exactness, ExactnessMeasurement,
+    FrameFacts, ReportHeader,
 };
 use arcen_media::test_pattern::{
     measure_biplanar, measure_biplanar_as, measure_rgb_roundtrip, BiplanarLayout, PatternSignal,
@@ -496,11 +496,7 @@ fn output_dir() -> Result<PathBuf, String> {
 /// Now, as the report's two UTC stamps.
 #[must_use]
 pub fn now_stamps() -> (String, String) {
-    utc_stamps(
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.as_secs()),
-    )
+    arcen_deck_core::screens::colour_check::now_stamps()
 }
 
 /// The report's heading for now.
@@ -514,9 +510,7 @@ pub fn report_header(generated_utc: String) -> ReportHeader {
 
 /// Writes `text` as a timestamped report and returns its path.
 pub fn save_report(text: &str, compact_utc: &str) -> Result<PathBuf, String> {
-    let path = output_dir()?.join(report_file_name(compact_utc));
-    std::fs::write(&path, text).map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok(path)
+    arcen_deck_core::screens::colour_check::save_report(&output_dir()?, text, compact_utc)
 }
 
 /// Writes `pattern` at the stream's size as a PNG and returns its path.
@@ -541,6 +535,8 @@ pub fn render(
             open: check.open,
             pattern: &mut pattern,
             notice: check.notice.as_deref(),
+            platform: arcen_deck_core::screens::wording::DeckPlatform::Mac,
+            deck_rows: &[],
         };
         render_colour_check(ctx, &mut view, report)
     };

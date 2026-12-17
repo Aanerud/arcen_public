@@ -310,6 +310,10 @@ pub struct AgentRegistry {
     /// granted: a Deck that proved an account and could sign one in there
     /// ([`Self::login_window_detached`]).
     login_window_attachments: Mutex<std::collections::HashSet<u64>>,
+    /// The worst state any attached session committed in the minute, as its
+    /// agent reported it ([`AgentMessage::CommittedHealth`]), for the
+    /// service's `HEALTH_SNAPSHOT` ([`Self::emit_service_health_snapshot`]).
+    service_health: arcen_observability::ServiceHealth,
 }
 
 impl std::fmt::Debug for AgentRegistry {
@@ -343,7 +347,37 @@ impl AgentRegistry {
             handover: Arc::new(crate::handover::HandoverDesk::new()),
             telemetry: std::sync::OnceLock::new(),
             login_window_attachments: Mutex::new(std::collections::HashSet::new()),
+            service_health: arcen_observability::ServiceHealth::new(),
         })
+    }
+
+    /// What the service's minute `HEALTH_SNAPSHOT` reads: the shared
+    /// worst-committed-state rule, fed by the agents' own committed health.
+    #[must_use]
+    pub const fn service_health(&self) -> &arcen_observability::ServiceHealth {
+        &self.service_health
+    }
+
+    /// Emits the service-wide `HEALTH_SNAPSHOT` for the minute just ended
+    /// and starts the next one, as the Linux and Windows Piers do
+    /// (`ServiceHealth`). The minute is read even when no sink is set, so
+    /// one that started late does not report a stale worst state.
+    pub fn emit_service_health_snapshot(&self) {
+        let fields = self.service_health.take_snapshot_fields();
+        let Some(telemetry) = self.telemetry.get() else {
+            return;
+        };
+        telemetry.emit(
+            arcen_telemetry::LifecycleEventKind::HealthSnapshot,
+            &crate::observability::SessionScope::service(
+                arcen_telemetry::CorrelationId::from_uuid_v4_bytes(
+                    crate::observability::random_correlation_bytes(),
+                ),
+            ),
+            fields,
+            arcen_telemetry::names::target::HEALTH,
+            "service health snapshot",
+        );
     }
 
     /// This desktop's change-of-account ledger.
@@ -563,6 +597,7 @@ impl AgentRegistry {
                 SignInStep::Wait(wait) => tokio::time::sleep(wait).await,
                 SignInStep::Hold { uid, time_left } => {
                     let Some(held) = self.hand_sign_in_hold(uid, time_left).await else {
+                        crate::service::wake_agents();
                         tokio::time::sleep(SIGN_IN_POLL).await;
                         continue;
                     };
@@ -1141,6 +1176,9 @@ impl AgentRegistry {
                     }
                 }
                 Err(refusal) => {
+                    if matches!(refusal, RouteRefusal::UserAgentMissing { .. }) {
+                        crate::service::wake_agents();
+                    }
                     if tokio::time::Instant::now() >= deadline {
                         return Err(refusal.to_string());
                     }
@@ -2191,6 +2229,24 @@ where
     }
 }
 
+/// Whether the agent is owed a clean close: the relay ended well and the
+/// Deck did not leave by being lost (#994).
+fn owes_agent_close(result: &Result<(), String>, deck_lost: bool) -> bool {
+    result.is_ok() && !deck_lost
+}
+
+/// The relay's teardown of the agent leg: a close frame only when
+/// [`owes_agent_close`].
+async fn end_agent_leg<S>(agent_tx: &mut S, result: &Result<(), String>, deck_lost: bool)
+where
+    S: futures_util::Sink<tokio_tungstenite::tungstenite::Message> + Unpin,
+{
+    use futures_util::SinkExt as _;
+    if owes_agent_close(result, deck_lost) {
+        let _ = agent_tx.close().await;
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn relay_lanes_with<A>(
     mut deck: arcen_transport::quic::SessionLaneSocket,
@@ -2275,6 +2331,7 @@ where
         replayed_sign_in,
     );
 
+    let mut deck_lost = false;
     let result = loop {
         tokio::select! {
             biased;
@@ -2312,7 +2369,10 @@ where
                                 &exit,
                             )));
                         }
-                        break Err(lane_exit_detail(&exit));
+                        break Err(arcen_transport::quic::control_exit_detail(
+                            &exit,
+                            deck.lanes().close_cause(),
+                        ));
                     }
                 };
                 // An `auth_response` after the connection's first, or any
@@ -2456,6 +2516,18 @@ where
                         "the agent sent a transport grant; refused"
                     );
                     break Err("the agent sent a grant only the transport issues".to_string());
+                }
+                // The agent's committed health is the service's to keep, for
+                // the minute's `HEALTH_SNAPSHOT`: never the Deck's. A relay
+                // with no registry (a hand run in one process) has no service
+                // snapshot to feed and drops it the same way.
+                if let SessionRecord::Text(text) = &record
+                    && let Some(committed) = committed_health(text)
+                {
+                    if let Some(handover) = handover.as_ref() {
+                        handover.registry.service_health().record(committed);
+                    }
+                    continue;
                 }
                 // The agent's challenge for the sign-in the service proved
                 // goes to the service alone, and is answered once.
@@ -2696,6 +2768,7 @@ where
                             arcen_transport::quic::ControlLaneEnd::ConnectionLost,
                         ));
                     }
+                    deck_lost = true;
                     break Ok(());
                 }
                 if !session_started {
@@ -2753,7 +2826,12 @@ where
     if let Some(relay) = relay.as_ref() {
         stats.lanes = relay.stats();
     }
-    let _ = agent_tx.close().await;
+    // Only a Deck that left in order earns the agent a close frame; a lost
+    // Deck ends the local socket without one, so the agent reads a lost
+    // transport and not a departure. The path tick can see a lost Deck and
+    // end the loop successfully, so success alone does not say it left.
+    end_agent_leg(&mut agent_tx, &result, deck_lost).await;
+    drop((agent_tx, agent_rx));
     if let Some(handover) = handover.as_ref() {
         let ledger_desk = handover.registry.handover();
         ledger_desk.detached(session);
@@ -2855,6 +2933,27 @@ fn grant_challenge(text: &str) -> Option<Option<arcen_session::agent_relay::Iden
     }
 }
 
+/// The state an agent's [`AgentMessage::CommittedHealth`] reports, when
+/// `text` is one (`Some(None)`: a session that has not settled yet, which
+/// is also how a malformed report of this type reads: it is the service's
+/// to consume, never the Deck's).
+#[allow(
+    clippy::option_option,
+    reason = "not a health report, and one that has not settled, are handled differently"
+)]
+fn committed_health(text: &str) -> Option<Option<arcen_telemetry::HealthState>> {
+    use arcen_protocol::lanes::{SessionText, classify_session_text};
+    let SessionText::Typed(kind) = classify_session_text(text) else {
+        return None;
+    };
+    (kind == AgentMessage::COMMITTED_HEALTH).then(|| {
+        match serde_json::from_str::<AgentMessage>(text) {
+            Ok(AgentMessage::CommittedHealth { committed }) => committed,
+            _ => None,
+        }
+    })
+}
+
 /// The agent's [`AgentMessage::SwitchCandidate`], when `text` is one.
 /// The relayed session an agent's [`AgentMessage::IncumbentCheck`] asks
 /// about, when `text` is one.
@@ -2880,7 +2979,8 @@ fn switch_candidate(text: &str) -> Option<(u32, String, bool)> {
         | AgentMessage::SignOutRequested { .. }
         | AgentMessage::SignInHeld { .. }
         | AgentMessage::IncumbentCheck { .. }
-        | AgentMessage::GrantChallenge { .. } => None,
+        | AgentMessage::GrantChallenge { .. }
+        | AgentMessage::CommittedHealth { .. } => None,
     }
 }
 
@@ -3463,16 +3563,6 @@ fn record_message(
             code: CloseCode::from(close.code),
             reason: close.reason.into(),
         })),
-    }
-}
-
-/// Names a lane exit, including a Deck that speaks another transport layout.
-fn lane_exit_detail(exit: &arcen_transport::quic::LaneExit) -> String {
-    match exit {
-        arcen_transport::quic::LaneExit::ConnectionLost {
-            mismatch: Some(mismatch),
-        } => mismatch.message(),
-        other => format!("control lane ended: {other:?}"),
     }
 }
 
@@ -4602,6 +4692,7 @@ mod tests {
         agent: tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
         _endpoints: (crate::net::Listener, quinn::Endpoint),
         dir: PathBuf,
+        silence: Arc<std::sync::atomic::AtomicBool>,
     }
 
     async fn lane_rig(name: &str) -> LaneRig {
@@ -4643,6 +4734,22 @@ mod tests {
         relayed: Option<(u64, HandoverRelay)>,
         gate: Option<SignInGate>,
     ) -> LaneRig {
+        lane_rig_wired(name, path_signal, relayed, gate, None, false).await
+    }
+
+    /// [`lane_rig_handover`], with the Deck's side of the wire under the
+    /// test's hand: `idle` is a short QUIC idle timeout the Deck proposes
+    /// (the transport takes the lower of the two), and `blackhole` routes
+    /// the Deck through a UDP forwarder the test can silence, so the Deck
+    /// goes quiet without closing.
+    async fn lane_rig_wired(
+        name: &str,
+        path_signal: bool,
+        relayed: Option<(u64, HandoverRelay)>,
+        gate: Option<SignInGate>,
+        idle: Option<Duration>,
+        blackhole: bool,
+    ) -> LaneRig {
         use arcen_protocol::lanes::LaneEndpoint;
         let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = std::env::current_dir()
@@ -4682,10 +4789,20 @@ mod tests {
         let mut client_config = quinn::ClientConfig::new(Arc::new(
             quinn::crypto::rustls::QuicClientConfig::try_from(crypto).expect("crypto"),
         ));
-        client_config.transport_config(arcen_transport::quic::lane_transport_config_arc(
+        let mut deck_transport = arcen_transport::quic::lane_transport_config(
             &arcen_transport::BoundedTransportPolicy::default(),
             LaneEndpoint::Deck,
-        ));
+        );
+        if let Some(idle) = idle {
+            deck_transport.max_idle_timeout(Some(idle.try_into().expect("idle timeout")));
+        }
+        client_config.transport_config(Arc::new(deck_transport));
+        let silence = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let address = if blackhole {
+            forward_udp(address, silence.clone()).await
+        } else {
+            address
+        };
         let client = quinn::Endpoint::client("127.0.0.1:0".parse().expect("addr")).expect("client");
         let connect = arcen_transport::quic::connect_session_lanes(
             arcen_transport::quic::DirectQuicDialParams {
@@ -4733,7 +4850,50 @@ mod tests {
             agent,
             _endpoints: (listener, client),
             dir,
+            silence,
         }
+    }
+
+    /// A UDP forwarder between a Deck and the Pier that drops every packet
+    /// once `silence` is set: a Deck that vanished without a close.
+    async fn forward_udp(
+        pier: std::net::SocketAddr,
+        silence: Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::net::SocketAddr {
+        use std::sync::atomic::Ordering::Relaxed;
+        let front = Arc::new(
+            tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("front"),
+        );
+        let back = Arc::new(
+            tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("back"),
+        );
+        let address = front.local_addr().expect("front address");
+        let deck = Arc::new(std::sync::Mutex::new(None));
+        let (up_front, up_back, up_silence, up_deck) =
+            (front.clone(), back.clone(), silence.clone(), deck.clone());
+        tokio::spawn(async move {
+            let mut buffer = vec![0u8; 65_536];
+            while let Ok((len, from)) = up_front.recv_from(&mut buffer).await {
+                *up_deck.lock().expect("deck") = Some(from);
+                if !up_silence.load(Relaxed) {
+                    let _ = up_back.send_to(&buffer[..len], pier).await;
+                }
+            }
+        });
+        tokio::spawn(async move {
+            let mut buffer = vec![0u8; 65_536];
+            while let Ok((len, _)) = back.recv_from(&mut buffer).await {
+                let to = *deck.lock().expect("deck");
+                if let (Some(to), false) = (to, silence.load(Relaxed)) {
+                    let _ = front.send_to(&buffer[..len], to).await;
+                }
+            }
+        });
+        address
     }
 
     /// The Deck answers the sign-in, and the agent reads the answer.
@@ -5569,6 +5729,77 @@ mod tests {
         std::fs::remove_dir_all(&asker.dir).ok();
     }
 
+    /// GAP-055: an agent's committed health feeds the service's one
+    /// `ServiceHealth` and is never the Deck's; a malformed report is the
+    /// service's too and reads as unsettled.
+    #[tokio::test]
+    async fn an_agent_s_committed_health_reaches_the_service_and_not_the_deck() {
+        use arcen_telemetry::HealthState;
+        use futures_util::SinkExt as _;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let registry = AgentRegistry::new(None, None);
+        let mut rig = lane_rig_relayed(
+            "committed-health",
+            false,
+            Some((Arc::clone(&registry), 1)),
+            None,
+        )
+        .await;
+        for text in [
+            serde_json::to_string(&AgentMessage::CommittedHealth {
+                committed: Some(HealthState::Degraded),
+            })
+            .expect("degraded"),
+            serde_json::to_string(&AgentMessage::CommittedHealth {
+                committed: Some(HealthState::Ok),
+            })
+            .expect("ok"),
+            r#"{"type":"committed_health","committed":"bogus"}"#.to_owned(),
+            r#"{"type":"auth_request","auth_methods":["pam"]}"#.to_owned(),
+        ] {
+            rig.agent
+                .send(Message::Text(text))
+                .await
+                .expect("agent text");
+        }
+        // The Deck's first message is the sign-in prompt: none of the three
+        // reports reached it, and all three were read before it.
+        assert!(deck_text(&mut rig).await.contains("auth_request"));
+        assert_eq!(
+            registry.service_health().take(),
+            Some(HealthState::Degraded)
+        );
+        assert_eq!(registry.service_health().take(), None);
+        std::fs::remove_dir_all(&rig.dir).ok();
+    }
+
+    #[test]
+    fn the_service_snapshot_reads_the_worst_committed_minute_and_starts_the_next() {
+        use arcen_telemetry::HealthState;
+
+        let registry = AgentRegistry::new(None, None);
+        registry
+            .service_health()
+            .record(Some(HealthState::Critical));
+        registry.service_health().record(Some(HealthState::Ok));
+        // What the minute emits is a valid canonical snapshot.
+        let fields = registry.service_health().take_snapshot_fields();
+        assert!(
+            arcen_telemetry::ValidatedLifecycleEvent::new(
+                arcen_telemetry::LifecycleEventKind::HealthSnapshot,
+                arcen_telemetry::CorrelationId::from_uuid_v4_bytes([3; 16]),
+                fields,
+            )
+            .is_ok()
+        );
+        registry
+            .service_health()
+            .record(Some(HealthState::Degraded));
+        registry.emit_service_health_snapshot();
+        assert_eq!(registry.service_health().take(), None);
+    }
+
     #[tokio::test]
     async fn the_deck_receives_the_agent_s_health_stats_with_the_service_s_path() {
         use futures_util::SinkExt as _;
@@ -6220,5 +6451,142 @@ mod tests {
         assert!(AgentRegistry::bind(&path).is_err());
         assert_eq!(std::fs::read(&path).expect("kept"), b"not a socket");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// What the agent's own stream loop makes of the local socket once the
+    /// relay has ended (#994): the `reason_class` of its `SESSION_END`.
+    async fn agent_end_class(rig: &mut LaneRig) -> &'static str {
+        agent_end_class_of(&mut rig.agent).await
+    }
+
+    async fn agent_end_class_of(
+        agent: &mut tokio_tungstenite::WebSocketStream<tokio::io::DuplexStream>,
+    ) -> &'static str {
+        use arcen_session::console_session::stream_end::StreamEndCause;
+        use futures_util::StreamExt as _;
+        let mut stats = crate::stream::StreamStats::default();
+        loop {
+            let message = tokio::time::timeout(Duration::from_secs(10), agent.next())
+                .await
+                .expect("the relay ended the agent's socket");
+            match crate::stream::handle_incoming(
+                message, &mut stats, None, None, None, None, None, None,
+            ) {
+                Ok(crate::stream::Incoming::PeerLeft) => {
+                    return end_locks(StreamEndCause::Completed);
+                }
+                Ok(_) => {}
+                Err(error) => return end_locks(error.end_cause()),
+            }
+        }
+    }
+
+    /// The `reason_class` of a stream that ended as `cause`, after checking
+    /// the hand-back `main.rs` runs for it: the lock comes first, for the
+    /// Deck's departure, and the guard stands down last, the same whether the
+    /// Deck left in order or was lost.
+    fn end_locks(
+        cause: arcen_session::console_session::stream_end::StreamEndCause,
+    ) -> &'static str {
+        use arcen_session::console_session::stream_end::{
+            LeaveStep, StreamEnd, leave_departure, leave_steps,
+        };
+        use arcen_session::console_session::{DETACH_STEPS, Departure, DetachStep};
+        let end = StreamEnd::classify(cause, 1);
+        assert_eq!(leave_departure(Some(end)), Departure::DeckLeft);
+        let steps = leave_steps(Some(end), &DETACH_STEPS);
+        assert!(steps.contains(&LeaveStep::Detach(DetachStep::LockSession)));
+        assert!(steps.contains(&LeaveStep::Detach(DetachStep::AwaitLockScreen)));
+        assert_eq!(steps.last(), Some(&LeaveStep::ReleaseGuard));
+        end.reason_class()
+    }
+
+    /// #994: a Deck that finished its control lane left in order; a Deck
+    /// whose connection was lost, or went silent and was closed as lost, did
+    /// not. The agent's `SESSION_END` tells them apart.
+    #[tokio::test]
+    async fn the_agent_reads_how_the_deck_really_left() {
+        let mut clean = lane_rig("departure-clean").await;
+        clean.deck_control.sender.finish();
+        assert_eq!(agent_end_class(&mut clean).await, "completed");
+
+        let mut lost = lane_rig("departure-lost").await;
+        lost.deck
+            .connection()
+            .close(quinn::VarInt::from_u32(7), b"gone");
+        assert_eq!(agent_end_class(&mut lost).await, "transport_error");
+
+        // The silent Deck the liveness proof closes as lost reaches the
+        // relay as the same lost connection.
+        let mut silent = lane_rig("departure-silent").await;
+        silent
+            .deck
+            .connection()
+            .close(quinn::VarInt::from_u32(0), b"silent");
+        assert_eq!(agent_end_class(&mut silent).await, "transport_error");
+        for rig in [&clean, &lost, &silent] {
+            std::fs::remove_dir_all(&rig.dir).ok();
+        }
+    }
+
+    /// #994: a Deck the path tick saw lost ends the loop successfully, and
+    /// still earns the agent no close frame.
+    #[test]
+    fn a_deck_lost_to_the_path_tick_earns_no_agent_close() {
+        assert!(owes_agent_close(&Ok(()), false));
+        assert!(!owes_agent_close(&Ok(()), true));
+        assert!(!owes_agent_close(&Err("lanes ended".to_owned()), false));
+    }
+
+    /// #994: the production teardown, with the tick outcome injected: a
+    /// successful relay whose Deck was lost sends no Close; an orderly one does.
+    #[tokio::test]
+    async fn production_teardown_withholds_close_from_a_lost_deck() {
+        use futures_util::StreamExt as _;
+        use tokio_tungstenite::WebSocketStream;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+        for (deck_lost, expected) in [(true, "transport_error"), (false, "completed")] {
+            let (local, remote) = tokio::io::duplex(4096);
+            let ws = WebSocketStream::from_raw_socket(local, Role::Client, None).await;
+            let mut agent = WebSocketStream::from_raw_socket(remote, Role::Server, None).await;
+            let (mut tx, rx) = ws.split();
+            end_agent_leg(&mut tx, &Ok(()), deck_lost).await;
+            drop((tx, rx));
+            assert_eq!(agent_end_class_of(&mut agent).await, expected);
+        }
+    }
+
+    /// #994, with the production path signal on: the path tick can see the
+    /// QUIC close before the lane reports it. However the Deck is lost, the
+    /// agent must read a lost transport, never a departure.
+    #[tokio::test]
+    async fn a_lost_deck_seen_by_the_path_tick_is_not_a_departure() {
+        let mut abrupt = lane_rig_wired("tick-abrupt", true, None, None, None, false).await;
+        abrupt
+            .deck
+            .connection()
+            .close(quinn::VarInt::from_u32(7), b"gone");
+        assert_eq!(agent_end_class(&mut abrupt).await, "transport_error");
+        std::fs::remove_dir_all(&abrupt.dir).ok();
+
+        // A Deck that goes quiet and is closed by the real idle expiry.
+        let mut idle = lane_rig_wired(
+            "tick-idle",
+            true,
+            None,
+            None,
+            Some(Duration::from_millis(1500)),
+            true,
+        )
+        .await;
+        idle.silence
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(agent_end_class(&mut idle).await, "transport_error");
+        std::fs::remove_dir_all(&idle.dir).ok();
+
+        let mut clean = lane_rig_wired("tick-clean", true, None, None, None, false).await;
+        clean.deck_control.sender.finish();
+        assert_eq!(agent_end_class(&mut clean).await, "completed");
+        std::fs::remove_dir_all(&clean.dir).ok();
     }
 }

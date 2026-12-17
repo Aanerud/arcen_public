@@ -1310,6 +1310,56 @@ forwarding line. The choice is read at start; a reload does not change it.
 Without `vhci-hcd` the Pier still starts and serves; it logs why passthrough
 is unavailable and tells the Deck.
 
+**What this is, in plain words.** A USB HID ("human interface device") is the
+kind of USB device that keyboards, mice, game controllers, pen tablets and many
+vendor gadgets (colour panels, 3D mice, button boxes) are. Passthrough makes a
+Deck user's physical device show up on this host as if it were plugged in
+here. A device that can type or point on a host is sensitive, so the Pier
+does not forward whatever the Deck offers: the shared classifier admits
+only the HID devices listed above and refuses keyboards and mice, and it
+refuses a forwarded device again the moment it starts to present itself as
+a keyboard. Only the one switch is yours to set. `usb.passthrough` is
+`"enabled"` or `"disabled"`; there are no per-device allow or deny rules to
+write (an old `allow`, `deny` or `max_devices` restriction in
+`usb.hid_devices` only holds passthrough off, as described below).
+
+**Before you install or upgrade, run `--check`.**
+
+```sh
+install-arcen-pier --check
+```
+
+It writes nothing, starts nothing and does not need root. It reads
+`/etc/arcen/pier.json` once and shows, from that one reading, the USB
+passthrough decision the install would apply, the desktop it would serve and
+the login-display decision. If it prints that the installer would stop
+(status 1), fix that first. Add `--force` to preview what a replacement with
+the packaged defaults would do.
+
+**Do not let another tool write `pier.json` during the install.** The
+installer reads the file, decides, and writes the result back. If
+configuration management (Ansible, Puppet, Salt, Chef) or another
+administrator rewrites `/etc/arcen/pier.json` in that short window while the
+installer runs with the deprecated `--native-tablet` flag, a `usb` setting
+written in that window, for example a new
+`"passthrough": "disabled"`, can be replaced. Pause such tools during the
+install, or apply `usb` settings through them after it. Prefer writing
+`usb.passthrough` in `pier.json` over the deprecated flag. Afterwards run
+`install-arcen-pier --check` or `sudo arcen-pier validate-config` to confirm
+the policy is the one you intended.
+
+**Keeping devices off.** To stop every device from being forwarded on a
+host, write the one switch and restart the Pier:
+
+```json
+{
+  "usb": { "passthrough": "disabled" }
+}
+```
+
+(Merge it into your existing `pier.json`; do not replace the file with it.)
+`sudo install-arcen-pier --no-usb-passthrough --restart` does the same.
+
 **Upgrading from 0.24.0 or earlier.** An upgrade never turns passthrough
 on, or widens it, over a setting that may be yours. `usb.native_tablet` and
 `usb.hid_devices` are deprecated but still read, so an upgraded
@@ -1666,8 +1716,18 @@ dark, and what it reports when it cannot:
   served from: with Match My Layout every Deck display's output (each dummy
   plug carrying a stream) stays. A dummy plug or a monitor behind a served
   output is reported as screens visible (`desk_monitor_lit`); hooks that do
-  not install, or stop proving live, as input live.
-- **Linux** zeroes each monitor's gamma ramp and grabs the desk's input
+  not install, or stop proving live, as input live. Detaching monitors after
+  sign-in cannot rule out an earlier view of the desktop. The Deck keeps
+  that warning for the whole attachment. Even working keyboard and mouse
+  hooks do not establish that pen and touch input is blocked. With `required`,
+  the Windows Pier therefore refuses every new sign-in before changing the
+  console (`pre_exposure_unproved`). Pinned deskside follows the same rule
+  regardless of the Deck's choice. With the default settings the Deck
+  reports `not_private` even if a later check finds the desk dark.
+- **Linux** refuses a remote-first GDM or new Xorg login with `required`
+  when there is no desktop yet on which to prove isolation. Best effort
+  keeps the warning even if the desktop can be blanked after sign-in.
+  The Pier zeroes each monitor's gamma ramp and grabs the desk's input
   devices on a joined X11 console; a joined GNOME Wayland session shown at
   the desk cannot be blanked and is reported as screens visible. A Linux
   Pier re-blanks and re-grabs every second and tells the Deck when part of
@@ -1675,7 +1735,10 @@ dark, and what it reports when it cannot:
   ends instead, the console handed back locked); one input device it cannot
   grab never stops it grabbing the others.
 - **macOS** zeroes each display's transfer table and filters input with an
-  event tap. Without the Accessibility grant, or with
+  event tap. Even a working filter does not prove that it covers local pen
+  and touch input. The preview warns about local input by default and
+  refuses `required` connections. At the login window it cannot confirm
+  screen protection through sign-in either. Without the Accessibility grant, or with
   `input_backend` `virtual_hid`, the input is reported live; a display that
   stays lit for two seconds is reported, and reported again once it is dark.
   When desk privacy is off, while the Deck is attached its primary display
@@ -1786,7 +1849,7 @@ until the user signs out of it:
 | Desktop | Auto / Speed attaches | Grading / HDR attaches |
 | --- | --- | --- |
 | Depth 30 | Served normally (NvFBC) | Served normally (XShm) |
-| Depth 24 | Served normally (NvFBC) | Served visibly as **Auto** (`served_pipeline` reason `eight_bit_source`); the Deck says to sign out and reconnect with Grading or HDR, or to pin the host |
+| Depth 24 | Served normally (NvFBC) | Served visibly as **Auto** (`served_pipeline` reason `eight_bit_source`); on a dedicated desktop the Deck says to sign out and reconnect with Grading or HDR, or to pin the host; on a joined console it says the existing desktop runs at 8-bit depth, and only the administrator can change that, by configuring the display server at depth 30 |
 
 The Pier never replaces a desktop to change its depth, because that would close
 the user's applications. The session log names each decision: `a new Xorg
@@ -2189,12 +2252,12 @@ Key lifecycle event IDs:
 | ID | Name | Meaning |
 | --- | --- | --- |
 | 1000 | `SERVICE_START` | Pier process running. |
-| 1001 | `SERVICE_STOP` | Clean stop; `reason_class` `host_shutdown` when the host is shutting down or restarting, `clean_shutdown` otherwise. |
+| 1001 | `SERVICE_STOP` | Clean stop; `reason_class` `host_shutdown` when the host confirms shutdown or restart, `clean_shutdown` otherwise. The Mac service receives the same signal for both and reports `clean_shutdown`. |
 | 1002 | `SERVICE_FAILED` | Startup or runtime failure. |
 | 1100 | `SESSION_AUTH_OK` | OS authentication and identity binding succeeded. |
 | 1101 | `SESSION_AUTH_FAIL` | Authentication failed. |
 | 1102 | `SESSION_STREAM_START` | Media/input streaming active. |
-| 1103 | `SESSION_END` | Clean session end; on a Windows Pier `reason_class` `signed_out` or `host_shutdown` when Windows ended the session under a live Deck; on a Linux Pier `host_shutdown` when the service stops (`systemctl stop`, a reinstall) under a live Deck. |
+| 1103 | `SESSION_END` | End of an attachment. Windows reports `signed_out` or `host_shutdown` when Windows ends a session under a live Deck. Linux reports `signed_out` when the launcher confirms the joined login session ended, `host_shutdown` when the host is shutting down, or `service_stop` on a service stop without shutdown evidence. A Mac desktop agent stopped during streaming records `failed`: the signal alone cannot distinguish sign-out from shutdown. |
 | 1104 | `SESSION_INTERRUPTED` | Transport or component failure. |
 | 1108 | `RESUME_HOLD_ENDED` | A desktop held for its Deck's resume was let go without a resume; `reason_class` says why (`resume_window_expired`, `resume_refused`, `native_session_ended`, `same_user_reattached`, `fresh_sign_in`, `pier_stopping`, `owner_failed`, `other_product_client`, `other_product_started`, `desk_took_over`), `held_ms` for how long. |
 | 1109 | `SESSION_HANDOVER` | What became of a sign-in to a desktop that another connection or account held, and of a confirmed change of account; `reason_class` says which (`reused_desktop`, `remote_busy`, `state_unknown`, `switch_unsupported`, `switch_offered`, `switch_in_progress`, `switch_cancelled`, `switch_stale`, `switch_expired`, `switch_rejected`, `logout_requested`, `logout_vetoed`, `logout_timed_out`, `logout_failed`, `logout_completed`, `new_login_failed`), `attachment` how the Deck came (`connect`, `transport_resume`, `account_switch`, `login_handover`) and `remote_client` which client a refusal names (`arcen`, `foreign`, or `owning_product` for the client of the product that holds the desktop). A logout request is never logged as a completed logout. |

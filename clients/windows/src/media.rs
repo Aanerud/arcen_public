@@ -76,6 +76,12 @@ impl WindowSink {
         }
     }
 
+    /// The presenter's own facts on the path to the glass; `None` once
+    /// closed, when it shows nothing.
+    pub fn depth_facts(&self) -> Option<crate::present::depth::DepthFacts> {
+        (!self.closed).then(|| self.inner.depth_facts())
+    }
+
     fn frames_in_flight(&self) -> u64 {
         if self.closed {
             0

@@ -1954,8 +1954,8 @@ pub fn fit_to_encoder_limits(encoder: EncoderRequest, width: u32, height: u32) -
 /// Why a Wayland session's software fallback is refused: its output was
 /// created at its size before any encoder existed and cannot be fitted now.
 pub(crate) const WAYLAND_SOFTWARE_GEOMETRY_REFUSAL: &str =
-    "the Wayland session's output is larger than the software encoder's 3840x2160 and \
-     no hardware encoder is available";
+    "the Wayland session's output is larger than the software encoder's 3840x2160 limit, \
+     and no hardware encoder route was selected for this output";
 
 /// What the session's own stream says about the cursor, for a Wayland
 /// capture: an embedded cursor is in the pixels whatever the encoder, so
@@ -3995,6 +3995,14 @@ mod tests {
         let (resolved, degradation) = software_fallback_config(xorg).expect("xorg");
         assert_eq!(resolved.cursor_mode, CursorMode::Local);
         assert!(degradation.cursor_moved_to_local);
+    }
+
+    #[test]
+    fn wayland_software_refusal_names_limit_without_denying_hardware() {
+        let text = WAYLAND_SOFTWARE_GEOMETRY_REFUSAL;
+        assert!(text.contains("software encoder's 3840x2160 limit"));
+        assert!(text.contains("no hardware encoder route was selected"));
+        assert!(!text.contains("no hardware encoder is available"));
     }
 
     #[test]

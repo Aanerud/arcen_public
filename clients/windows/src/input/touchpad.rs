@@ -273,6 +273,28 @@ impl Touchpad {
         }
     }
 
+    /// Abandons the manipulation in progress (focus loss, a session ending):
+    /// the open scroll or pinch ends as cancelled, so the host is never left
+    /// waiting for an end that will not come. The next contact starts anew.
+    pub(super) fn cancel(&mut self, hwnd: HWND) -> Vec<TouchpadOutput> {
+        let moving = matches!(
+            self.status,
+            ManipulationStatus::Running | ManipulationStatus::Inertia
+        );
+        if !self.timer && !moving {
+            return Vec::new();
+        }
+        let out = self.tracker.status(ManipulationStatus::Suspended);
+        self.tracker = TouchpadTracker::new();
+        self.status = ManipulationStatus::Ready;
+        self.ran = false;
+        // SAFETY: the viewport is this window's.
+        let _ = unsafe { self.viewport.Stop() };
+        self.recentre();
+        self.stop_timer(hwnd);
+        out
+    }
+
     /// Ends `DirectManipulation` for the window (the input is detached).
     pub(super) fn close(&mut self, hwnd: HWND) {
         self.stop_timer(hwnd);

@@ -91,6 +91,14 @@ pub enum InputError {
     InvalidGeometry(u32, u32),
     #[error("invalid mouse button {0}")]
     InvalidButton(u8),
+    /// A scroll delta was not finite or was out of range; nothing was
+    /// injected and no travel was kept.
+    #[error("invalid scroll delta")]
+    InvalidScroll,
+    /// A pixel scroll this injector does not offer (it has no native
+    /// logical-pixel injection); nothing was injected.
+    #[error("pixel scroll is not offered by this injector")]
+    PixelScrollUnavailable,
     #[error("region-scoped input is unavailable for this session")]
     RegionUnavailable,
     #[error("region input adapter failed: {0}")]

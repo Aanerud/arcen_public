@@ -399,10 +399,11 @@ If it stays, choose Auto and send the Deck log to your administrator.
 <!-- source: docs/operations/colour-check.md; clients/macos/src/ui/colour_check.rs; clients/macos/src/ui/macos_menu.rs (Session › Colour Check…); clients/macos/src/ui/app.rs (Settings › Streaming › Colour check…) -->
 
 Before you judge a picture, open **Session › Colour Check…** (or
-**Settings › Streaming › Colour check…** at any time). The Windows Deck
-does not have it yet: its menu item is greyed and says *(not on Windows
-yet)*. It is a checklist
-that answers one question: is what I see what the host has?
+**Settings › Streaming › Colour check…** at any time). The Windows Deck has
+it too, with its own "What this PC is doing" section (display, output depth,
+colour space, scale) in place of the Mac's, and without **Measure** and
+**Save pattern**: it cannot read a presented frame back yet. It is a
+checklist that answers one question: is what I see what the host has?
 
 It marks each item ✓ (right for colour-critical work), ℹ (worth knowing),
 ⚠ (usable, with a caveat) or ✗ (what you see is not what the host has):
@@ -437,15 +438,15 @@ Tone and automatic brightness.
 
 <!-- source: docs/adr/0025-arcen-joins-the-users-session.md §5; shared/session/src/console_session/desk_privacy.rs; shared/deck-core/src/screens/settings.rs (Settings › Privacy); shared/deck-core/src/session_truth.rs -->
 
-While you are connected, the host blanks its own monitors and blocks its
-keyboard and mouse, so nobody at the host sees or uses your session.
+By default the host tries to blank its own monitors and block input at the
+desk. Check the Deck's message before you open anything private.
 
 - **On by default.** Turn it off in **Settings › Privacy › Keep the host's
   desk private** when you want people at the host to see your work. It
   applies from the next connection.
 - **The host's administrator decides last.** A host that requires desk
-  privacy blanks its desk whatever you choose; a host whose administrator
-  turned it off never does.
+  privacy refuses the connection if it cannot confirm protection, whatever
+  you choose. A host whose administrator turned it off leaves the desk live.
 - **The Deck says what the host did**, when the session starts and in
   **Stream Statistics**, and again if it changes during the session:
 
@@ -455,9 +456,9 @@ keyboard and mouse, so nobody at the host sees or uses your session.
   | Host screens are blanked: this host requires desk privacy | The same; the host does it whatever you choose. |
   | Host screens are visible: you turned desk privacy off. | Your setting is off. |
   | Host screens are not blanked: desk privacy is turned off on this host | The host's administrator turned it off. |
-  | Host screens could not be blanked (a dummy plug or a monitor that cannot be darkened). People at the host may see this session. | The host kept its keyboard and mouse blocked and your session running, but a screen there may show it. |
-  | The host's keyboard and mouse could not be blocked. People at the host may use this session. | Its screens are blank, but its input is live. |
-  | Host screens could not be blanked and its keyboard and mouse could not be blocked. People at the host may see and use this session. | Neither could be done. |
+  | Host screens were not proved private throughout this attachment. People at the host may see or have seen this session. | A screen may have shown your desktop during sign-in, even if it is dark now. |
+  | Host input was not proved blocked (keyboard, mouse, pen or touch). People at the host may use this session. | Someone at the desk may still be able to control your desktop. |
+  | Host screens were not proved private throughout this attachment, and local input was not proved blocked. People at the host may see and use this session. | Neither the screens nor all input devices were confirmed private. |
 
   A host that cannot keep its desk private keeps your session running and
   tells you; only a host that requires desk privacy refuses instead.
@@ -1295,7 +1296,7 @@ and says what to do. Then look for what you see below. Anything marked
 | **Couldn't reach ‹host›. Check that it's on and that Arcen is running there.** | Nothing answered the connection: the host is off, Arcen is not running there, or the network is in the way. | Run **Test connection**; check your network or VPN; otherwise ask your administrator. |
 | **Wrong username or password.** | Wrong account or password, or the account is locked out. | Check the account; wait out a lockout. Arcen never checks passwords itself. |
 | **Someone else is signed in at ‹host› (‹account›).** | Your password was right, but another account holds that computer's screen (`console_other_user`). | Sign in as that account, or switch to yours at the computer first. |
-| **‹host› couldn't keep its screen private, so it ended the session.** | The host requires desk privacy and could not blank its own screens, speakers or input for you (`console_privacy_unavailable`; a dummy plug or a monitor that cannot be darkened is the usual cause), so it would not stream. | Ask your administrator; **Details** has the host's reason. |
+| **‹host› couldn't keep its screen private, so it ended the session.** | The host requires desk privacy and could not confirm protection (`console_privacy_unavailable`). This can happen before sign-in or when a display or input device changes. | Ask your administrator; **Details** has the host's reason. |
 | **Too many failed sign-ins. Wait a few minutes, then try again.** | The host refuses sign-ins from you for a while after several wrong passwords. | Wait a few minutes; check the password. |
 | **Couldn't start a session on ‹host›.** | Your password was right, but the desktop did not start. **Details** in the box gives the host's reason. | Ask your administrator; the host's log names the cause. |
 | "Another remote desktop is active on this host (one X11 desktop per host)" | Someone, possibly you elsewhere, has a desktop open on this Linux host. | They (or you) sign out there, or wait for it to time out. |
@@ -1395,11 +1396,11 @@ Settings, **?** and **Done**.
 
 | Item | Note |
 | --- | --- |
-| Connection Health | |
+| Connection Health | Mac only for now; Windows greys it and says "(not on Windows yet)" |
 | Stream Statistics | |
 | Lossless Tile View | |
 | Negotiated Truth | |
-| Colour Check… | Mac only for now; Windows shows it as "(not on Windows yet)" |
+| Colour Check… | Both Decks; the Windows Deck has no Measure or Save pattern |
 
 **Help**
 

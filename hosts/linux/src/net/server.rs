@@ -46,7 +46,7 @@ use crate::media::{self};
 use crate::session::audio::{AudioFrameEncoder, AudioQueue};
 use crate::session::auth;
 use crate::session::client::FrameQueue;
-use crate::session::handshake::{build_server_hello, negotiate_client_transport};
+use crate::session::handshake::build_server_hello;
 use crate::session::launcher::{
     unlock_logind_session_id, AuthenticatedLauncher, LauncherConfig, LauncherError,
 };
@@ -101,11 +101,10 @@ use arcen_protocol::messages::{
     SequencedInput, ServerMultiMonitorMsg, TabletModeCapabilitiesMsg, TabletModeMsg,
     TabletModeReason, TabletModeResultMsg, TextCommitMsg, AUTH_METHOD_RESUME, AUTH_REQUEST,
     AUTH_RESULT, CLIENT_HELLO, CLIPBOARD_DATA, DISPLAY_UPDATE, GESTURE_MAGNIFY, GESTURE_ROTATE,
-    GESTURE_SMART_ZOOM, GESTURE_SWIPE, HEALTH_PING, HEALTH_PONG, KEY_RESET_MODIFIERS,
-    MICROPHONE_STREAM_STOP, MOUSE_MOVE_RELATIVE, MOUSE_SCROLL, PEN_EVENT,
-    REGION_INPUT_PROTOCOL_VERSION, REGION_PEN_EVENT, REGION_POINTER_BUTTON, REGION_POINTER_ENTER,
-    REGION_POINTER_LEAVE, REGION_POINTER_MOTION, REGION_POINTER_SCROLL, REQUEST_FULL_FRAME,
-    TEXT_COMMIT,
+    GESTURE_SMART_ZOOM, GESTURE_SWIPE, HEALTH_PING, HEALTH_PONG, INPUT_PROTOCOL_VERSION,
+    KEY_RESET_MODIFIERS, MICROPHONE_STREAM_STOP, MOUSE_MOVE_RELATIVE, MOUSE_SCROLL, PEN_EVENT,
+    REGION_PEN_EVENT, REGION_POINTER_BUTTON, REGION_POINTER_ENTER, REGION_POINTER_LEAVE,
+    REGION_POINTER_MOTION, REGION_POINTER_SCROLL, REQUEST_FULL_FRAME, TEXT_COMMIT,
 };
 use arcen_protocol::{decode_clipboard_chunk, AudioCodec, FrameType};
 use arcen_session::auth_throttle::{AttemptOutcome, HostAuthThrottle, THROTTLED_MESSAGE};
@@ -1135,23 +1134,34 @@ async fn admit_after_slot(
     }
 }
 
-/// Close frame carrying a human-readable reason so the client can surface WHY
-/// the host aborted (a bare `Close(None)` reads as a cryptic protocol error).
 /// The desk privacy a joined console's hello says: the desk as it is when
 /// the stream subscribed to its changes (marked seen, so only a later
-/// change wakes the stream). A loss already waiting is left for the stream
-/// to end the attachment on.
+/// change wakes the stream). A terminal update precludes a successful hello.
 fn desk_for_hello(
     updates: Option<&mut crate::session::launcher::ConsoleDeskUpdates>,
-) -> Option<arcen_session::console_session::desk_privacy::DeskPrivacyStatus> {
-    let updates = updates?;
+) -> Result<
+    Option<arcen_session::console_session::desk_privacy::DeskPrivacyStatus>,
+    (SessionEndReason, String),
+> {
+    let Some(updates) = updates else {
+        return Ok(None);
+    };
     let now = *updates.borrow_and_update();
-    if now.lost.is_some() {
-        updates.mark_changed();
+    if now.session_ended {
+        return Err((
+            SessionEndReason::SignedOut,
+            arcen_session::console_session::ConsoleRefusal::SessionChanged
+                .deck_reason()
+                .to_owned(),
+        ));
     }
-    now.status
+    if let Some(cause) = now.lost {
+        return Err((SessionEndReason::DeskPrivacyLost, cause.deck_reason()));
+    }
+    Ok(now.status)
 }
 
+// region: desk change
 /// What a change of a joined console's desk means for its Deck.
 #[derive(Debug, PartialEq, Eq)]
 enum DeskChange {
@@ -1162,12 +1172,18 @@ enum DeskChange {
     /// A required desk is no longer private: the attachment ends with the
     /// shared reason.
     End(arcen_session::console_session::desk_privacy::DeskPrivacyRefusal),
+    /// The launcher proved logind ended the joined session: the attachment
+    /// ends as signed out.
+    SessionEnded,
 }
 
 fn desk_change(
     now: crate::session::launcher::ConsoleDeskNow,
     told: &mut Option<arcen_session::console_session::desk_privacy::DeskPrivacyStatus>,
 ) -> DeskChange {
+    if now.session_ended {
+        return DeskChange::SessionEnded;
+    }
     if let Some(cause) = now.lost {
         return DeskChange::End(cause);
     }
@@ -1179,6 +1195,7 @@ fn desk_change(
         _ => DeskChange::Unchanged,
     }
 }
+// endregion: desk change
 
 pub(super) fn close_with_reason(reason: &str) -> Message {
     use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -1325,6 +1342,16 @@ fn deck_message_lane(message: &Message) -> Option<arcen_protocol::lanes::LaneRol
         ),
         Message::Ping(_) | Message::Pong(_) | Message::Close(_) | Message::Frame(_) => None,
     }
+}
+
+/// Refuses a sign-in before the challenge. The Deck reads a close frame there
+/// and shows its reason; an `auth_result` would be a protocol error to it.
+async fn refuse_before_auth<S>(sink: &mut S, reason: &str)
+where
+    S: futures_util::Sink<Message> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    send_critical_control(sink, close_with_reason(reason), "pre_auth_refusal_close").await;
 }
 
 async fn send_auth_result<S>(sink: &mut S, success: bool, message: &str) -> bool
@@ -1639,11 +1666,21 @@ fn multi_monitor_gate(cfg: &Config) -> multi_monitor::MultiMonitorGate {
 /// holds the GPU, and outputs change after the Pier started (a GDM restart,
 /// another product's server). Without a console X server the start-time
 /// heads stay (a host whose login session Arcen starts itself).
-async fn with_live_console_heads(cfg: Arc<Config>) -> Arc<Config> {
+async fn with_live_console_heads(cfg: Arc<Config>) -> Result<Arc<Config>, String> {
     if !cfg.joins_console() || !cfg.multi_monitor.advertise_enabled {
-        return cfg;
+        return Ok(cfg);
     }
-    match cached_live_console().await {
+    console_heads(cfg, cached_live_console().await)
+}
+
+/// `cfg` with the heads of the console reading `live`. A console whose
+/// layout did not settle is a refusal to retry, never the start-time heads
+/// (they could offer fewer monitors than the console has).
+fn console_heads(
+    cfg: Arc<Config>,
+    live: Result<LiveConsole, LiveConsoleError>,
+) -> Result<Arc<Config>, String> {
+    match live {
         Ok(live) => {
             info!(
                 target: SESSION,
@@ -1660,22 +1697,29 @@ async fn with_live_console_heads(cfg: Arc<Config>) -> Arc<Config> {
                 live.monitors,
                 &cfg.multi_monitor.gpu_heads,
             );
-            Arc::new(config)
+            Ok(Arc::new(config))
         }
-        Err(error) => {
+        Err(LiveConsoleError::Unstable) => Err(LiveConsoleError::Unstable.to_string()),
+        Err(LiveConsoleError::Absent(error)) => {
             info!(
                 target: SESSION,
                 %error,
                 start_time_heads = ?cfg.multi_monitor.heads,
                 "no console X server answers; the multi-monitor offer keeps the start-time heads"
             );
-            cfg
+            Ok(cfg)
         }
     }
 }
 
 /// A console reading: its live outputs.
 type LiveConsole = crate::session::console_layout::LiveConsole;
+use crate::session::console_layout::LiveConsoleError;
+
+/// How many reads of the console did not settle. A sign-in that sees it
+/// change while it waited refuses: no reading stands in for an unsettled one,
+/// not even the stale one, and a later settled read does not undo that.
+static LIVE_CONSOLE_UNSETTLED: AtomicU64 = AtomicU64::new(0);
 
 /// The console's live outputs, read for each sign-in (ADR 0025 §6) but
 /// shared by the sign-ins that arrive while one read runs: one read at a
@@ -1685,23 +1729,50 @@ type LiveConsole = crate::session::console_layout::LiveConsole;
 /// else the start-time heads. Before, the cache's lock was held through the
 /// whole read, so a slow directory lookup or a busy multi-session host held
 /// every sign-in.
-async fn cached_live_console() -> Result<LiveConsole, String> {
+async fn cached_live_console() -> Result<LiveConsole, LiveConsoleError> {
     static LIVE_CONSOLE: arcen_session::preauth_snapshot::PreauthSnapshot<LiveConsole, String> =
         arcen_session::preauth_snapshot::PreauthSnapshot::new(
             LIVE_CONSOLE_REUSE,
             LIVE_CONSOLE_STALE_LIMIT,
         );
     static READ_DONE: tokio::sync::Notify = tokio::sync::Notify::const_new();
-    preauth_snapshot_or_wait(
+    live_reading(
         &LIVE_CONSOLE,
         &READ_DONE,
         PreauthDeadlines {
             wait: LIVE_CONSOLE_WAIT,
             read: LIVE_CONSOLE_READ_DEADLINE,
         },
-        crate::session::console_layout::live_console,
+        || async {
+            crate::session::console_layout::live_console()
+                .await
+                .map_err(|error| error.to_string())
+        },
+        std::future::ready(()),
     )
     .await
+}
+
+/// [`cached_live_console`] over `cache`. `after_wait` runs between the
+/// reading being chosen and the check that no unsettled read ended meanwhile.
+async fn live_reading<F, Fut>(
+    cache: &'static arcen_session::preauth_snapshot::PreauthSnapshot<LiveConsole, String>,
+    done: &'static tokio::sync::Notify,
+    deadlines: PreauthDeadlines,
+    read: F,
+    after_wait: impl std::future::Future<Output = ()>,
+) -> Result<LiveConsole, LiveConsoleError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<LiveConsole, String>> + Send + 'static,
+{
+    let unsettled_before = LIVE_CONSOLE_UNSETTLED.load(Ordering::Acquire);
+    let reading = preauth_snapshot_or_wait(cache, done, deadlines, read).await;
+    after_wait.await;
+    if LIVE_CONSOLE_UNSETTLED.load(Ordering::Acquire) != unsettled_before {
+        return Err(LiveConsoleError::Unstable);
+    }
+    reading.map_err(LiveConsoleError::Absent)
 }
 
 /// How long one reading of the console's live outputs is reused.
@@ -1811,6 +1882,14 @@ fn spawn_preauth_refresh<T, Fut>(
         };
         match tokio::time::timeout(deadline, read).await {
             Ok(reading) => {
+                // An unsettled read is never kept: the claim's drop gives its
+                // slot back and wakes the waiters, who refuse.
+                let unsettled =
+                    reading.as_ref().err() == Some(&LiveConsoleError::Unstable.to_string());
+                if unsettled {
+                    LIVE_CONSOLE_UNSETTLED.fetch_add(1, Ordering::Release);
+                    return;
+                }
                 claim.cache.complete(Instant::now(), reading);
                 claim.completed = true;
                 claim.done.notify_waiters();
@@ -2155,9 +2234,11 @@ fn config_on_attached_desktop(
     response: &AuthResponse,
     depth: arcen_media::video::DesktopDepth,
     multi_monitor: bool,
+    console: bool,
 ) -> Result<Config, String> {
     let mut attached = config.clone();
     attached.attached_desktop_depth = Some(depth);
+    attached.attached_console = console;
     config_with_initial_video_request_as(&attached, response, multi_monitor)
 }
 
@@ -3114,6 +3195,11 @@ where
             }
             let multi_monitor_outcome =
                 admit_sent_layout(&session_config, sent_multi_monitor_offer, &response);
+            if let Some(refusal) = multi_monitor_outcome.setup_refusal() {
+                warn!(target: AUTH, error = %refusal, "rejected multi-monitor setup");
+                refuse_session_setup(sink, emitter, session_log_id, remote_host, &refusal).await;
+                return Err(());
+            }
             // A Speed, Grading or HDR request on a multi-monitor Wayland
             // desktop: the record's Speed rates and wide proof are
             // single-output ones, so the session is resolved again and served
@@ -3301,6 +3387,7 @@ fn validate_disclaimer_acknowledgment(
     }))
 }
 
+// region: session end reason
 /// Typed classification of why the frame relay/dispatch race ended,
 /// replacing the previous reason-discarding `tokio::select!` outcome so the
 /// teardown path can emit `SESSION_END` (clean) or `SESSION_INTERRUPTED`
@@ -3319,8 +3406,10 @@ enum SessionEndReason {
     MediaEnded,
     /// The outbound sender failed to write to the client.
     WriterEnded,
-    /// Pier shutdown or a terminal resume-authority command ended the attachment.
+    /// The service manager confirmed the host was shutting down.
     HostShutdown,
+    /// The resume authority retired the owner without stopping the host.
+    OwnerRetired,
     /// Attached grant generation or signing failed and requires terminal drain.
     ResumeAuthorityFailure,
     /// The session-bound input injector was lost for good (superseded, or
@@ -3332,7 +3421,14 @@ enum SessionEndReason {
     /// The administrator requires desk privacy and the joined console's
     /// desk is no longer private (ADR 0025 §5).
     DeskPrivacyLost,
+    /// The Pier's service was stopped on request (`systemctl stop`, a
+    /// reinstall): the operating system is not shutting down.
+    ServiceStopped,
+    /// logind ended the joined session under the Deck, proved by the
+    /// launcher: its user signed out.
+    SignedOut,
 }
+// endregion: session end reason
 
 #[derive(Debug)]
 struct AttachmentEnd {
@@ -3411,12 +3507,20 @@ impl AttachmentEnd {
     }
 }
 
+// region: session end reason impl
 impl SessionEndReason {
     /// An orderly end, recorded as `SESSION_END`: the Deck closed, or the
     /// Pier ended it (a service stop, as the Windows Pier records it, or its
     /// resume owner). Everything else is `SESSION_INTERRUPTED`.
     const fn is_clean(self) -> bool {
-        matches!(self, Self::ClientClosed | Self::HostShutdown)
+        matches!(
+            self,
+            Self::ClientClosed
+                | Self::HostShutdown
+                | Self::OwnerRetired
+                | Self::ServiceStopped
+                | Self::SignedOut
+        )
     }
 
     const fn stage(self) -> &'static str {
@@ -3428,10 +3532,13 @@ impl SessionEndReason {
             Self::MediaEnded => "media",
             Self::WriterEnded => "writer",
             Self::HostShutdown => "host_shutdown",
+            Self::OwnerRetired => "resume_authority",
             Self::ResumeAuthorityFailure => "resume_authority",
             Self::InputLost => "input",
             Self::ConsoleTakenOver => "console",
             Self::DeskPrivacyLost => "desk_privacy",
+            Self::ServiceStopped => "service_stop",
+            Self::SignedOut => "signed_out",
         }
     }
 
@@ -3444,13 +3551,17 @@ impl SessionEndReason {
             Self::MediaEnded => "media_ended",
             Self::WriterEnded => "writer_failed",
             Self::HostShutdown => "host_shutdown",
+            Self::OwnerRetired => "owner_retired",
             Self::ResumeAuthorityFailure => "resume_authority_failure",
             Self::InputLost => "input_lost",
             Self::ConsoleTakenOver => "console_taken_over",
             Self::DeskPrivacyLost => "desk_privacy_lost",
+            Self::ServiceStopped => "service_stop",
+            Self::SignedOut => arcen_session::host_shutdown::SessionEndedBy::SignOut.reason_class(),
         }
     }
 }
+// endregion: session end reason impl
 
 fn aggregate_plan_acceleration<'a>(
     plans: impl IntoIterator<Item = &'a ResolvedMediaPlan>,
@@ -3866,25 +3977,84 @@ fn emit_color_plan_resolved(
     );
 }
 
+// region: service stop end
 /// Why an attachment ended once the service is stopping: the stop closes
 /// the QUIC endpoint and systemd stops the capture and session processes in
 /// the same moment, so the transport, writer or media may end first. Any of
-/// those during a stop is the stop (`host_shutdown`, as on the Windows
-/// Pier), never a transport loss to hold the desktop for (#464). A Deck
-/// that closed, or a session-policy end, keeps its own reason.
+/// those during a stop is the stop, never a transport loss to hold the
+/// desktop for (#464). Whether the operating system is shutting down is the
+/// stop's cause (`stop_cause`, read before any attachment is told): only a
+/// host shutdown is recorded as `host_shutdown`; a requested stop, or one
+/// whose cause was not read, is `service_stop`. A Deck that closed, or a
+/// session-policy end, keeps its own reason.
 fn during_service_stop(reason: SessionEndReason, stopping: bool) -> SessionEndReason {
+    during_service_stop_with(reason, stopping, crate::stop_cause::recorded())
+}
+
+fn during_service_stop_with(
+    reason: SessionEndReason,
+    stopping: bool,
+    cause: Option<arcen_session::host_shutdown::StopCause>,
+) -> SessionEndReason {
     match reason {
         SessionEndReason::TransportError
         | SessionEndReason::ReadLivenessTimeout
         | SessionEndReason::WriterEnded
         | SessionEndReason::MediaEnded
+        | SessionEndReason::InputLost
+        | SessionEndReason::HostShutdown
             if stopping =>
         {
-            SessionEndReason::HostShutdown
+            match crate::stop_cause::stop_end(cause) {
+                crate::stop_cause::StopEnd::HostShutdown => SessionEndReason::HostShutdown,
+                crate::stop_cause::StopEnd::ServiceStopped => SessionEndReason::ServiceStopped,
+            }
         }
         other => other,
     }
 }
+
+/// The compositor and its capture or input can exit before logind reports
+/// a sign-out. Only these failures can be reclassified by a later proof.
+const fn sign_out_may_hide(reason: SessionEndReason, stopping: bool) -> bool {
+    !stopping
+        && matches!(
+            reason,
+            SessionEndReason::MediaEnded | SessionEndReason::InputLost
+        )
+}
+
+/// Sample the launcher's last observation after draining the attachment.
+/// Waiting for a possible sign-out must never keep input or the desk live.
+fn sign_out_after_loss(
+    reason: SessionEndReason,
+    stopping: bool,
+    updates: Option<&crate::session::launcher::ConsoleDeskUpdates>,
+) -> SessionEndReason {
+    if sign_out_may_hide(reason, stopping) && updates.is_some_and(|u| u.borrow().session_ended) {
+        SessionEndReason::SignedOut
+    } else {
+        reason
+    }
+}
+
+/// A proved end of the joined session is the user's sign-out unless the
+/// host is already shutting down (the operating system signs its users out
+/// before it stops services): then it is the shutdown. The host's state is
+/// read when the stop did not already.
+async fn sign_out_end(stopping: bool) -> SessionEndReason {
+    let cause = match crate::stop_cause::recorded() {
+        Some(cause) if stopping => cause,
+        _ => crate::stop_cause::observe().await,
+    };
+    match crate::stop_cause::session_end_by(cause) {
+        arcen_session::host_shutdown::SessionEndedBy::SignOut => SessionEndReason::SignedOut,
+        arcen_session::host_shutdown::SessionEndedBy::HostShutdown => {
+            SessionEndReason::HostShutdown
+        }
+    }
+}
+// endregion: service stop end
 
 /// Emits `SESSION_END` (1103) for a clean client close or `SESSION_INTERRUPTED`
 /// (1104) for every other termination reason, once cleanup has already
@@ -4030,12 +4200,16 @@ fn emit_service_start(emitter: &LifecycleEmitter) {
     );
 }
 
-fn emit_service_stop(emitter: &LifecycleEmitter, uptime: Duration) {
+fn emit_service_stop(
+    emitter: &LifecycleEmitter,
+    uptime: Duration,
+    cause: arcen_session::host_shutdown::StopCause,
+) {
     let mut fields = StructuredFields::default();
     let _ = fields.insert("component", FieldValue::String("arcen-pier".to_string()));
     let _ = fields.insert(
         "reason_class",
-        FieldValue::String("signal_shutdown".to_string()),
+        FieldValue::String(cause.service_stop_reason().to_string()),
     );
     let _ = fields.insert(
         "uptime_ms",
@@ -4447,15 +4621,54 @@ pub async fn serve(
             }
         }
     }
+    // Why the service stops decides how long its departures may take (shared
+    // `host_shutdown`) and how an attachment that ends with it is recorded:
+    // only a host that is shutting down is on the operating system's clock.
+    // A requested stop keeps every limit below. The cause is read, and
+    // recorded, before any attachment is told to stop.
+    let stopping_since = std::time::Instant::now();
+    let stop_cause = crate::stop_cause::observe().await;
+    crate::stop_cause::record(stop_cause);
+    let stop_deadline = arcen_session::host_shutdown::DrainDeadline::new(
+        stopping_since,
+        stop_cause,
+        SHUTDOWN_DISPLAY_DRAIN_TIMEOUT,
+    );
+    info!(
+        target: NET,
+        cause = stop_cause.token(),
+        "the service is stopping"
+    );
     // Every attachment hears of the stop before its connection closes, so
-    // the session it ends is reported as `host_shutdown`, never as the
-    // transport error the endpoint's close would otherwise read as (#464).
+    // the session it ends is reported as the stop, never as the transport
+    // error the endpoint's close would otherwise read as (#464).
     let _ = connection_shutdown_tx.send(true);
     state.session_registry.request_shutdown();
     quic_endpoint.close(0u32.into(), b"host shutdown");
-    quic_endpoint.wait_idle().await;
-    drain_connections_and_display(&mut connections, state.session_slot.clone()).await;
-    match crate::microphone_input::wait_for_cleanup(SHUTDOWN_DISPLAY_DRAIN_TIMEOUT).await {
+    let mut abandoned = Vec::new();
+    if crate::stop_cause::within_departure(stop_cause, stop_deadline, quic_endpoint.wait_idle())
+        .await
+        .is_none()
+    {
+        abandoned.push("transport");
+    }
+    if crate::stop_cause::within_departure(
+        stop_cause,
+        stop_deadline,
+        drain_connections_and_display(&mut connections, state.session_slot.clone()),
+    )
+    .await
+    .is_none()
+    {
+        abandoned.push("sessions");
+    }
+    let microphone_wait = crate::stop_cause::wait_for(
+        stop_cause,
+        stop_deadline,
+        std::time::Instant::now(),
+        SHUTDOWN_DISPLAY_DRAIN_TIMEOUT,
+    );
+    match crate::microphone_input::wait_for_cleanup(microphone_wait).await {
         crate::microphone_input::MicrophoneCleanupDrain::Drained => {}
         crate::microphone_input::MicrophoneCleanupDrain::Failed => {
             tracing::error!(
@@ -4466,13 +4679,39 @@ pub async fn serve(
         crate::microphone_input::MicrophoneCleanupDrain::TimedOut => {
             tracing::error!(
                 target: AUDIO,
-                timeout_ms = SHUTDOWN_DISPLAY_DRAIN_TIMEOUT.as_millis() as u64,
+                timeout_ms = microphone_wait.as_millis() as u64,
                 "timed out waiting for microphone lease restoration"
             );
         }
     }
-    state.session_registry.shutdown().await;
-    crate::usb_bridge::shutdown_bridges().await;
+    if crate::stop_cause::within_departure(
+        stop_cause,
+        stop_deadline,
+        state.session_registry.shutdown(),
+    )
+    .await
+    .is_none()
+    {
+        abandoned.push("registry");
+    }
+    if crate::stop_cause::within_departure(
+        stop_cause,
+        stop_deadline,
+        crate::usb_bridge::shutdown_bridges(),
+    )
+    .await
+    .is_none()
+    {
+        abandoned.push("usb_bridges");
+    }
+    if !abandoned.is_empty() {
+        tracing::error!(
+            target: NET,
+            cause = stop_cause.token(),
+            abandoned = ?abandoned,
+            "the host is shutting down: these departures were cut at the shared deadline; the operating system is ending the sessions, and a display journal left behind is replayed when the Pier next starts"
+        );
+    }
     #[cfg(target_os = "linux")]
     {
         if let Some(reload_task) = reload_task {
@@ -4481,7 +4720,7 @@ pub async fn serve(
         }
     }
 
-    emit_service_stop(&emitter, started_at.elapsed());
+    emit_service_stop(&emitter, started_at.elapsed(), stop_cause);
     drain_final_loss_before_stop(
         &emitter,
         &log_controller.handle(),
@@ -4914,7 +5153,13 @@ async fn run_ws(
     let cfg = if cfg.auth_mode == AuthMode::None {
         cfg
     } else {
-        with_live_console_heads(cfg).await
+        match with_live_console_heads(cfg).await {
+            Ok(cfg) => cfg,
+            Err(reason) => {
+                refuse_before_auth(&mut ws, &reason).await;
+                return;
+            }
+        }
     };
     let (authenticated, session_log_id) = if cfg.auth_mode == AuthMode::None {
         let session_log_id = match fallback_session_log_id() {
@@ -5654,6 +5899,7 @@ async fn run_ws(
                 // to an eight-bit desktop is resolved again and served
                 // visibly as Auto, before any display or encoder exists.
                 authenticated_config.attached_desktop_depth = lease.metadata.x11_desktop_depth;
+                authenticated_config.attached_console = lease.metadata.console;
                 if let Some(depth) = lease.metadata.x11_desktop_depth {
                     info!(
                         target: SESSION,
@@ -5670,6 +5916,7 @@ async fn run_ws(
                             &response,
                             depth,
                             lease.metadata.multi_monitor_plan.is_some(),
+                            lease.metadata.console,
                         ) {
                             Ok(config) => {
                                 let caps = authenticated_config.capture_refresh_caps.clone();
@@ -6253,6 +6500,7 @@ fn active_session_id(
     ActiveHostSessionId::new(format!("linux-logind:{}", metadata.session_id)).map_err(|_| ())
 }
 
+// region: resumable transport loss
 fn resumable_transport_loss(reason: SessionEndReason) -> bool {
     matches!(
         reason,
@@ -6261,6 +6509,7 @@ fn resumable_transport_loss(reason: SessionEndReason) -> bool {
             | SessionEndReason::WriterEnded
     )
 }
+// endregion: resumable transport loss
 
 /// Whether a just-ended non-resumable attachment must terminate/remove the
 /// whole persistent desktop instead of the ordinary `lease.disconnect()`
@@ -6548,7 +6797,7 @@ fn skip_metamode_resize_for_multi_monitor(
 /// `OutputTransaction::acquire` at open time), so this attachment cannot grow
 /// a second head onto it, and it has no committed per-monitor raster to route
 /// region input into: `build_server_hello` would truthfully report
-/// `input_protocol_version = 4` with `input_capabilities.region_input =
+/// the current `input_protocol_version` with `input_capabilities.region_input =
 /// Unavailable` while streaming the primary client monitor only.
 ///
 /// ADR-0009 freezes multi-monitor admission as *atomic* — "either proves and
@@ -8342,7 +8591,19 @@ async fn run_attachment(
     // hello is built, and the hello says the desk as it is then: a change
     // after it is never missed (`desk_privacy_update`).
     let mut desk_updates = session_lease.and_then(SessionLease::console_desk_updates);
-    let hello_desk = desk_for_hello(desk_updates.as_mut());
+    let hello_desk = match desk_for_hello(desk_updates.as_mut()) {
+        Ok(status) => status,
+        Err((end, reason)) => {
+            send_critical_control(
+                &mut sink,
+                close_with_reason(&reason),
+                "joined_desk_refused_close",
+            )
+            .await;
+            stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
+            return AttachmentEnd::terminal(end);
+        }
+    };
     let mut hello = build_server_hello(
         &cfg,
         &media_plan,
@@ -8376,6 +8637,11 @@ async fn run_attachment(
         } else {
             InputCapabilityAvailability::Unavailable
         };
+    }
+    // Input is offered only where the attachment has an injector; without one
+    // (input disabled) the hello promises none.
+    if input_controller.is_some() {
+        crate::session::handshake::offer_injected_input(&mut hello);
     }
     // Lock states: only where the session's Caps Lock key provably sets the
     // X server's Lock, so a Deck's stated Caps Lock never presses a
@@ -8504,6 +8770,25 @@ async fn run_attachment(
             return handshake_receive_attachment_end(&error, refresh.as_ref());
         }
     };
+    // Input is accepted only from a Deck that reads every delta, unit and
+    // button as this build does; any other revision is refused before a
+    // second message is read, and no input is injected.
+    if let Some(refusal) = input_protocol_refusal(&client_hello) {
+        warn!(
+            target: SESSION,
+            client_input_protocol = client_hello.input_protocol_version,
+            required_input_protocol = INPUT_PROTOCOL_VERSION,
+            "ClientHello input protocol refused"
+        );
+        send_critical_control(
+            &mut sink,
+            close_with_reason(&refusal),
+            "input_protocol_mismatch_close",
+        )
+        .await;
+        stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
+        return AttachmentEnd::terminal(SessionEndReason::MediaEnded);
+    }
     // The Deck's product and release, for the session summary (#467).
     let (deck_product, deck_version) = client_hello
         .build_identity()
@@ -8536,7 +8821,7 @@ async fn run_attachment(
     {
         warn!(
             target: SESSION,
-            required_input_protocol = REGION_INPUT_PROTOCOL_VERSION,
+            required_input_protocol = INPUT_PROTOCOL_VERSION,
             host_region_input = region_input_available,
             client_input_protocol = client_hello.input_protocol_version,
             client_region_input = ?client_hello.input_capabilities.region_input,
@@ -8551,32 +8836,35 @@ async fn run_attachment(
         stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
         return AttachmentEnd::terminal(SessionEndReason::MediaEnded);
     }
-    let _negotiated_transport =
-        match negotiate_client_transport(&client_hello.transport_capabilities, active_transport) {
-            Some(transport) => {
-                tracing::info!(
-                    target: SESSION,
-                    negotiated_transport = %transport,
-                    "transport negotiated"
-                );
-                transport
-            }
-            None => {
-                warn!(
-                    target: SESSION,
-                    client_capabilities = ?client_hello.transport_capabilities,
-                    "transport negotiation failed: no common transport capability"
-                );
-                send_critical_control(
-                    &mut sink,
-                    close_with_reason("no common transport capability"),
-                    "transport_negotiation_close",
-                )
-                .await;
-                stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
-                return AttachmentEnd::terminal(SessionEndReason::MediaEnded);
-            }
-        };
+    let _negotiated_transport = match arcen_protocol::select_active_transport(
+        &client_hello.transport_capabilities,
+        active_transport,
+    ) {
+        Ok(transport) => {
+            tracing::info!(
+                target: SESSION,
+                negotiated_transport = %transport,
+                "transport negotiated"
+            );
+            transport
+        }
+        Err(refusal) => {
+            warn!(
+                target: SESSION,
+                reason = refusal.token(),
+                offered = client_hello.transport_capabilities.len(),
+                "transport negotiation failed: no common transport capability"
+            );
+            send_critical_control(
+                &mut sink,
+                close_with_reason(arcen_protocol::TRANSPORT_REFUSAL_REASON),
+                "transport_negotiation_close",
+            )
+            .await;
+            stop_within(capenc.shutdown(), capenc::FENCED_REAP_BOUND).await;
+            return AttachmentEnd::terminal(SessionEndReason::MediaEnded);
+        }
+    };
     let initial_quality =
         match receive_quality_settings(&mut stream, HANDSHAKE_MESSAGE_TIMEOUT).await {
             Ok(quality) => quality,
@@ -11944,6 +12232,25 @@ async fn run_attachment(
                         }
                         break SessionEndReason::DeskPrivacyLost;
                     }
+                    DeskChange::SessionEnded => {
+                        info!(
+                            target: SESSION,
+                            "logind ended the joined session (proved by its launcher); the attachment ends as signed out"
+                        );
+                        if ctrl_tx
+                            .send_required(
+                                close_with_reason(
+                                    arcen_session::console_session::ConsoleRefusal::SessionChanged
+                                        .deck_reason(),
+                                ),
+                                "session_ended_close",
+                            )
+                            .await
+                        {
+                            let _ = ctrl_tx.barrier().await;
+                        }
+                        break SessionEndReason::SignedOut;
+                    }
                 };
                 if let Ok(json) = serde_json::to_string(
                     &arcen_protocol::messages::DeskPrivacyUpdateMsg::new(status.token()),
@@ -12692,9 +12999,13 @@ async fn run_attachment(
                 debug!(target: NET, "dispatcher completed → teardown");
                 break r.unwrap_or(SessionEndReason::TransportError);
             }
-            _ = receive_owner_command(owner_commands.as_deref_mut()) => {
+            command = receive_owner_command(owner_commands.as_deref_mut()) => {
                 debug!(target: SESSION, "resume owner command ended active attachment");
-                break SessionEndReason::HostShutdown;
+                break match command {
+                    Some(OwnerCommand::PierShutdown) => during_service_stop(SessionEndReason::HostShutdown, true),
+                    Some(OwnerCommand::Terminal) => SessionEndReason::OwnerRetired,
+                    _ => SessionEndReason::ResumeAuthorityFailure,
+                };
             }
             ended = lanes.wait_ended() => {
                 debug!(target: NET, reason = ended.token(), "lane attachment ended → teardown");
@@ -12703,7 +13014,7 @@ async fn run_attachment(
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
                     debug!(target: SESSION, "service shutdown ended active attachment");
-                    break SessionEndReason::HostShutdown;
+                    break during_service_stop(SessionEndReason::HostShutdown, true);
                 }
             }
             changed = resize_rx.changed(), if resize_open && epoch_replacement.is_none() => {
@@ -13023,6 +13334,13 @@ async fn run_attachment(
         process.shutdown().await;
     }
 
+    let stopping = *shutdown.borrow();
+    let end_reason = sign_out_after_loss(end_reason, stopping, desk_updates.as_ref());
+    let end_reason = if end_reason == SessionEndReason::SignedOut {
+        sign_out_end(stopping).await
+    } else {
+        during_service_stop(end_reason, stopping)
+    };
     let session_end_client_network = lock_recover(&session_health)
         .client()
         .and_then(|telemetry| telemetry.network.as_ref())
@@ -16246,6 +16564,14 @@ fn report_injection_error(error: &InputError, what: &'static str) {
     }
 }
 
+/// Why a Deck's input revision cannot be served, as the close reason it is
+/// told; `None` when it matches this build's.
+fn input_protocol_refusal(client_hello: &ClientHelloMsg) -> Option<String> {
+    arcen_protocol::messages::require_current_input_protocol(client_hello.input_protocol_version)
+        .err()
+        .map(|mismatch| mismatch.to_string())
+}
+
 fn match_layout_region_input_negotiated(
     host_region_input_available: bool,
     client_hello: &ClientHelloMsg,
@@ -17159,11 +17485,12 @@ mod tests {
         let (desk, _) = tokio::sync::watch::channel(ConsoleDeskNow {
             status: Some(DeskPrivacyStatus::Blanked),
             lost: None,
+            session_ended: false,
         });
         // Subscribed before the hello: the hello says the desk now, and a
         // change made after it (before the stream's loop) still wakes it.
         let mut updates = desk.subscribe();
-        let mut told = desk_for_hello(Some(&mut updates));
+        let mut told = desk_for_hello(Some(&mut updates)).unwrap();
         assert_eq!(told, Some(DeskPrivacyStatus::Blanked));
         assert!(!updates.has_changed().unwrap());
         desk.send_modify(|now| now.status = Some(DeskPrivacyStatus::ScreensVisible));
@@ -17183,11 +17510,18 @@ mod tests {
             desk_change(*updates.borrow_and_update(), &mut told),
             DeskChange::End(DeskPrivacyRefusal::DisplaysNotDark)
         );
-        // A loss already waiting when the stream subscribes still wakes it.
+        // If the loss predates subscription, there must be no positive hello.
         let mut late = desk.subscribe();
-        let _ = desk_for_hello(Some(&mut late));
-        assert!(late.has_changed().unwrap());
-        assert_eq!(desk_for_hello(None), None);
+        assert_eq!(
+            desk_for_hello(Some(&mut late)).unwrap_err().0,
+            SessionEndReason::DeskPrivacyLost
+        );
+        desk.send_modify(|now| now.session_ended = true);
+        assert_eq!(
+            desk_for_hello(Some(&mut late)).unwrap_err().0,
+            SessionEndReason::SignedOut
+        );
+        assert_eq!(desk_for_hello(None), Ok(None));
     }
 
     #[test]
@@ -18115,6 +18449,142 @@ mod tests {
                 multi_monitor::MultiMonitorDegradeReason::NotAdvertised
             )
         );
+
+        // #986: a console whose layout does not settle is refused for a
+        // retry, never offered the start-time head a two-monitor request
+        // would then be cut to; once it settles, the two heads are served.
+        let mut startup = config.clone();
+        startup.multi_monitor.heads = vec!["DFP-0".to_owned()];
+        let startup = Arc::new(startup);
+        let refusal = console_heads(Arc::clone(&startup), Err(LiveConsoleError::Unstable))
+            .err()
+            .expect("an unsettled console is refused");
+        assert!(refusal.contains("retry"), "{refusal}");
+        let live = LiveConsole {
+            session_id: "7".to_owned(),
+            origin: arcen_session::console_session::ConsoleOrigin::DisplayManager,
+            monitors: 2,
+            outputs: vec!["DP-1".to_owned(), "DP-2".to_owned()],
+        };
+        let settled = console_heads(startup, Ok(live)).expect("a settled console is served");
+        let offer = multi_monitor::build_offer(&multi_monitor_gate(&settled)).expect("offer");
+        assert_eq!(offer.max_monitors(), 2);
+        assert!(matches!(
+            admit_sent_layout(&settled, Some(&offer), &response),
+            multi_monitor::MultiMonitorOutcome::Planned { .. }
+        ));
+    }
+
+    /// Tests that end an unsettled read count in the shared counter.
+    static UNSETTLED_SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// #986: an unsettled read is not kept for a later sign-in, which reads
+    /// again.
+    #[tokio::test]
+    async fn an_unsettled_read_is_not_reused_by_a_later_sign_in() {
+        let _serial = UNSETTLED_SERIAL.lock().await;
+        let (cache, done) = leaked_snapshot(Duration::from_secs(60), Duration::from_secs(60));
+        let unsettled = LiveConsoleError::Unstable.to_string();
+        let first =
+            preauth_snapshot_or_wait(cache, done, WAIT_5S, || async { Err(unsettled) }).await;
+        assert!(first.is_err());
+        let later = preauth_snapshot_or_wait(cache, done, WAIT_5S, || async { Ok(2) }).await;
+        assert_eq!(later, Ok(2));
+    }
+
+    /// #986: the Deck reads the first frame of a refused sign-in before any
+    /// challenge, so it is a close frame carrying the retry reason (shown as
+    /// the host's words), not an `auth_result` the Deck rejects as a
+    /// protocol error.
+    #[tokio::test]
+    async fn an_unsettled_console_is_refused_with_a_close_the_deck_reads() {
+        let sent = Arc::new(StdMutex::new(Vec::new()));
+        let mut sink = RecordingSink(Arc::clone(&sent));
+        let reason = console_heads(Arc::new(Config::default()), Err(LiveConsoleError::Unstable))
+            .expect_err("refused");
+        refuse_before_auth(&mut sink, &reason).await;
+        let sent = sent.lock().unwrap();
+        let [Message::Close(Some(frame))] = sent.as_slice() else {
+            panic!("a close frame with the reason first: {sent:?}");
+        };
+        assert!(frame.reason.contains("retry"), "{frame:?}");
+    }
+
+    fn console_of(monitors: usize) -> LiveConsole {
+        LiveConsole {
+            session_id: "7".to_owned(),
+            origin: arcen_session::console_session::ConsoleOrigin::DisplayManager,
+            monitors,
+            outputs: (1..=monitors).map(|n| format!("DP-{n}")).collect(),
+        }
+    }
+
+    /// #986: a sign-in woken by an unsettled read, and paused with an older
+    /// one-head reading, is not served it once another sign-in has settled a
+    /// two-head reading: it retries (or serves exactly two heads), and a
+    /// later sign-in is served the settled console.
+    #[tokio::test]
+    async fn a_waiter_woken_by_an_unsettled_read_never_keeps_the_old_one_head() {
+        type Console = arcen_session::preauth_snapshot::PreauthSnapshot<LiveConsole, String>;
+        let _serial = UNSETTLED_SERIAL.lock().await;
+        let cache: &'static Console = Box::leak(Box::new(Console::new(
+            Duration::from_millis(1),
+            Duration::from_secs(60),
+        )));
+        let done: &'static tokio::sync::Notify = Box::leak(Box::new(tokio::sync::Notify::new()));
+        let one_head = console_of(1);
+        let _ = live_reading(
+            cache,
+            done,
+            WAIT_5S,
+            {
+                let one_head = one_head.clone();
+                move || async move { Ok(one_head) }
+            },
+            std::future::ready(()),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let (paused, resume) = tokio::sync::oneshot::channel::<()>();
+        let (woken, wake) = tokio::sync::oneshot::channel::<()>();
+        let waiter = tokio::spawn(live_reading(
+            cache,
+            done,
+            WAIT_5S,
+            || async { Err(LiveConsoleError::Unstable.to_string()) },
+            async move {
+                let _ = woken.send(());
+                let _ = resume.await;
+            },
+        ));
+        wake.await.expect("the waiter chose its reading");
+        let second = live_reading(
+            cache,
+            done,
+            WAIT_5S,
+            || async { Ok(console_of(2)) },
+            std::future::ready(()),
+        )
+        .await
+        .expect("the second sign-in settles");
+        assert_eq!(second.monitors, 2);
+        paused.send(()).unwrap();
+        match waiter.await.unwrap() {
+            Err(LiveConsoleError::Unstable) => {}
+            Ok(console) => assert_eq!(console.monitors, 2, "only the exact two heads"),
+            other => panic!("retry or two heads only: {other:?}"),
+        }
+        let later = live_reading(
+            cache,
+            done,
+            WAIT_5S,
+            || async { Ok(console_of(2)) },
+            std::future::ready(()),
+        )
+        .await
+        .expect("a settled console is served");
+        assert_eq!(later.monitors, 2);
     }
 
     #[test]
@@ -18211,28 +18681,122 @@ mod tests {
         assert!(!resumable_transport_loss(SessionEndReason::ClientClosed));
         assert!(!resumable_transport_loss(SessionEndReason::MediaEnded));
         assert!(!resumable_transport_loss(SessionEndReason::HostShutdown));
-        // #464: a transport that ends while the service stops is the stop.
+        // #464: a transport that ends while the service stops is the stop;
+        // it is the host's shutdown only when that is the stop's cause.
+        let shutdown = Some(arcen_session::host_shutdown::StopCause::HostShutdown);
         assert_eq!(
-            during_service_stop(SessionEndReason::TransportError, true),
+            during_service_stop_with(SessionEndReason::TransportError, true, shutdown),
             SessionEndReason::HostShutdown
         );
         assert_eq!(
-            during_service_stop(SessionEndReason::MediaEnded, true),
+            during_service_stop_with(SessionEndReason::MediaEnded, true, shutdown),
             SessionEndReason::HostShutdown
         );
         assert_eq!(
-            during_service_stop(SessionEndReason::ClientClosed, true),
+            during_service_stop_with(SessionEndReason::ClientClosed, true, shutdown),
             SessionEndReason::ClientClosed
         );
         assert_eq!(
-            during_service_stop(SessionEndReason::TransportError, false),
+            during_service_stop_with(SessionEndReason::TransportError, false, shutdown),
             SessionEndReason::TransportError
         );
-        assert!(!resumable_transport_loss(during_service_stop(
+        assert!(!resumable_transport_loss(during_service_stop_with(
             SessionEndReason::TransportError,
-            true
+            true,
+            shutdown
         )));
     }
+
+    // region: stop and sign-out tests
+    #[test]
+    fn a_requested_stop_or_an_unread_cause_is_never_recorded_as_the_operating_system_shutting_down()
+    {
+        use arcen_session::host_shutdown::StopCause;
+        for cause in [Some(StopCause::Requested), None] {
+            for reason in [
+                SessionEndReason::TransportError,
+                SessionEndReason::ReadLivenessTimeout,
+                SessionEndReason::WriterEnded,
+                SessionEndReason::MediaEnded,
+                SessionEndReason::InputLost,
+                SessionEndReason::HostShutdown,
+            ] {
+                let end = during_service_stop_with(reason, true, cause);
+                assert_eq!(end, SessionEndReason::ServiceStopped, "{reason:?}");
+                assert!(end.is_clean());
+                assert_eq!(end.reason_class(), "service_stop");
+                assert!(!resumable_transport_loss(end));
+            }
+        }
+        // Not stopping: nothing is rewritten, whatever the cause.
+        assert_eq!(
+            during_service_stop_with(SessionEndReason::TransportError, false, None),
+            SessionEndReason::TransportError
+        );
+        // A user's sign-out and a Deck's close keep their own reason.
+        for reason in [
+            SessionEndReason::SignedOut,
+            SessionEndReason::ClientClosed,
+            SessionEndReason::OwnerRetired,
+        ] {
+            assert_eq!(
+                during_service_stop_with(reason, true, Some(StopCause::Requested)),
+                reason
+            );
+        }
+        assert_eq!(SessionEndReason::SignedOut.reason_class(), "signed_out");
+        assert!(SessionEndReason::SignedOut.is_clean());
+    }
+
+    #[test]
+    fn a_proved_session_end_is_a_sign_out_only_for_the_launchers_proof_and_a_capture_or_input_ending(
+    ) {
+        use crate::session::launcher::ConsoleDeskNow;
+        let ended = ConsoleDeskNow {
+            session_ended: true,
+            ..ConsoleDeskNow::default()
+        };
+        let mut told = None;
+        assert_eq!(desk_change(ended, &mut told), DeskChange::SessionEnded);
+        // Only a capture or input that ended may be a sign-out in disguise,
+        // and never while the service stops.
+        assert!(sign_out_may_hide(SessionEndReason::MediaEnded, false));
+        assert!(sign_out_may_hide(SessionEndReason::InputLost, false));
+        assert!(!sign_out_may_hide(SessionEndReason::MediaEnded, true));
+        for reason in [
+            SessionEndReason::TransportError,
+            SessionEndReason::ClientClosed,
+            SessionEndReason::WriterEnded,
+            SessionEndReason::DeskPrivacyLost,
+        ] {
+            assert!(!sign_out_may_hide(reason, false), "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_confirmed_sign_out_during_cleanup_changes_a_capture_failure() {
+        use crate::session::launcher::ConsoleDeskNow;
+        let (desk, updates) = tokio::sync::watch::channel(ConsoleDeskNow::default());
+        assert_eq!(
+            sign_out_after_loss(SessionEndReason::InputLost, false, Some(&updates)),
+            SessionEndReason::InputLost
+        );
+        desk.send_modify(|now| now.session_ended = true);
+        drop(desk);
+        assert_eq!(
+            sign_out_after_loss(SessionEndReason::MediaEnded, false, Some(&updates)),
+            SessionEndReason::SignedOut
+        );
+        assert_eq!(
+            sign_out_after_loss(SessionEndReason::MediaEnded, true, Some(&updates)),
+            SessionEndReason::MediaEnded
+        );
+        assert_eq!(
+            sign_out_after_loss(SessionEndReason::TransportError, false, Some(&updates)),
+            SessionEndReason::TransportError
+        );
+    }
+    // endregion: stop and sign-out tests
 
     #[test]
     fn a_multi_output_speed_sign_in_is_resolved_again_like_grading_and_hdr() {
@@ -22645,6 +23209,8 @@ mod tests {
 
     #[test]
     fn match_layout_requires_mutual_input_v4_region_capability() {
+        use arcen_protocol::messages::REGION_INPUT_PROTOCOL_VERSION;
+
         let mut hello = ClientHelloMsg::default();
         hello.input_capabilities.region_input = InputCapabilityAvailability::Available;
 
@@ -22658,6 +23224,22 @@ mod tests {
         hello.input_capabilities.region_input = InputCapabilityAvailability::Available;
         assert!(match_layout_region_input_negotiated(true, &hello));
         assert!(!match_layout_region_input_negotiated(false, &hello));
+    }
+
+    #[test]
+    fn a_deck_on_another_input_revision_is_refused_before_input_and_told_why() {
+        let mut hello = ClientHelloMsg::default();
+        assert_eq!(hello.input_protocol_version, INPUT_PROTOCOL_VERSION);
+        assert_eq!(input_protocol_refusal(&hello), None);
+        for other in [0, 1, INPUT_PROTOCOL_VERSION - 1, INPUT_PROTOCOL_VERSION + 1] {
+            hello.input_protocol_version = other;
+            let reason = input_protocol_refusal(&hello).expect("a mismatch is refused");
+            assert!(
+                reason.contains(&format!("requires v{INPUT_PROTOCOL_VERSION}"))
+                    && reason.contains(&format!("peer reported v{other}")),
+                "{reason}"
+            );
+        }
     }
 
     #[derive(Default)]
@@ -23431,7 +24013,11 @@ mod tests {
         emit_session_end_or_interrupted(
             &emitter,
             test_session_log_id(),
-            during_service_stop(SessionEndReason::TransportError, true),
+            during_service_stop_with(
+                SessionEndReason::TransportError,
+                true,
+                Some(arcen_session::host_shutdown::StopCause::HostShutdown),
+            ),
             Duration::from_millis(1200),
             10,
             0,

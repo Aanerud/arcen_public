@@ -39,6 +39,20 @@ pub enum GestureSample {
 }
 
 impl GestureSample {
+    /// The host's independent route for this gesture.
+    #[must_use]
+    pub const fn route(
+        self,
+        routes: arcen_protocol::messages::GestureRoutesMsg,
+    ) -> arcen_protocol::messages::GestureRouteMsg {
+        match self {
+            Self::Magnify { .. } => routes.magnify,
+            Self::Rotate { .. } => routes.rotate,
+            Self::SmartZoom => routes.smart_zoom,
+            Self::Swipe { .. } => routes.swipe,
+        }
+    }
+
     /// The message a Deck sends for this sample (to a host that advertised
     /// gestures), with the session's next input `sequence`. Continuous
     /// steps are coalescable: a host may keep only the latest.

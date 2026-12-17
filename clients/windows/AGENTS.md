@@ -191,8 +191,9 @@ remote takeover, logoff, the Deck's exit or a stop; a lock keeps it.
 
 The hand-over is shared behaviour (`arcen_session::login_window_handover`)
 and must match the macOS Deck: credentials outlive the hello only for a
-sign-in screen, the last frame is held under "Signing in…", and a manual
-disconnect is never followed.
+sign-in screen, the last frame is held under "Signing in…" (or the shared
+`handover_status` while the host's desktop is still starting, up to three
+minutes), and a manual disconnect is never followed.
 
 ## Credentials, settings and logs
 

@@ -200,6 +200,16 @@ pub(super) struct Connection {
     local_ui: OverlayPointerRegions,
     /// The host's input facts, once the input is attached.
     host_facts: Option<arcen_input::deck_events::HostInputFacts>,
+    /// The host said it cannot read its own keyboard layout (a layout
+    /// notice that describes no key), so it types text unproven.
+    host_layout_unchecked: bool,
+    /// The host's proved pixel-scroll, gesture and button routes, for every
+    /// window's input.
+    host_routes: Option<arcen_deck_core::input::HostInputRoutes>,
+    /// What the host does with the Deck's text, trackpad scroll, gestures and
+    /// buttons (its hello), in the shared wording; too long for the status
+    /// line, so shown in Help ▸ Keyboard Shortcuts.
+    input_notices: Vec<String>,
     /// What the pen's barrel buttons click on this host (from its hello and
     /// the pen settings), for every window's input.
     pen_buttons: arcen_input::pen_buttons::PenButtonMap,
@@ -227,6 +237,8 @@ pub(super) struct Connection {
     requested_video: arcen_media::VideoConfiguration,
     requested_selection: arcen_protocol::messages::VideoSelectionIntent,
     requested_encode_intent: String,
+    /// The preset this connection asked the host for, as the wire names it.
+    requested_pipeline: Option<arcen_protocol::messages::StreamPipeline>,
     /// The session's telemetry counters (support bundle snapshot).
     telemetry: Arc<ClientTelemetry>,
     /// Match My Layout's windows, once the host applied a layout.
@@ -337,6 +349,7 @@ impl Connection {
             .unwrap_or_else(arcen_media::VideoConfiguration::legacy_h264);
         let requested_selection = options.profile.video_selection;
         let requested_encode_intent = options.profile.encode_intent.clone();
+        let requested_pipeline = options.profile.pipeline.clone();
         let resuming = matches!(attach, Attach::Resume { .. });
         let handle = match attach {
             Attach::Fresh {
@@ -381,6 +394,9 @@ impl Connection {
             input_window: None,
             local_ui: OverlayPointerRegions::default(),
             host_facts: None,
+            host_layout_unchecked: false,
+            host_routes: None,
+            input_notices: Vec::new(),
             pen_buttons: arcen_input::pen_buttons::PenButtonMap::default(),
             pen_send_mode: None,
             streaming: false,
@@ -394,6 +410,7 @@ impl Connection {
             requested_video,
             requested_selection,
             requested_encode_intent,
+            requested_pipeline,
             telemetry,
             multi: None,
             layout_note: None,
@@ -415,6 +432,13 @@ impl Connection {
             self.requested_selection,
             &self.requested_encode_intent,
         )
+    }
+
+    /// The preset this connection asked the host for.
+    pub(super) const fn requested_pipeline(
+        &self,
+    ) -> Option<&arcen_protocol::messages::StreamPipeline> {
+        self.requested_pipeline.as_ref()
     }
 
     /// One UI pass: presenter outcomes, then what the session asks for.
@@ -589,6 +613,8 @@ impl Connection {
     /// Releases the windows' input (the connection is lost; its last
     /// picture stays under the reconnect overlay until it is dropped).
     pub(super) fn release_input(&mut self) {
+        // The host's notes belong to the session that was lost.
+        self.input_notices.clear();
         if let Some((hwnd, ..)) = self.input_window.take() {
             crate::input::with_input(hwnd, |input| input.set_session(None));
             crate::input::detach(hwnd);
@@ -640,6 +666,10 @@ impl Connection {
         if let Some(note) = self.layout_note.as_ref() {
             tracing::info!(target: "arcen::display", note = %note, "the host serves a different layout from the one asked for");
         }
+        // The region threshold (v4) alone is not enough: only the current
+        // input revision joins a session.
+        arcen_protocol::messages::require_current_input_protocol(hello.input_protocol_version)
+            .map_err(|error| error.to_string())?;
         if !arcen_protocol::messages::supports_region_input_v1(
             hello.input_protocol_version,
             hello.input_capabilities,
@@ -914,8 +944,12 @@ impl Connection {
         .map_err(|error| format!("input: {error}"))?;
         let keys = PcKeyboardSettings::from_settings(&keyboard, option_keys);
         let pen_buttons = self.pen_buttons;
+        let host_routes = self.host_routes;
         crate::input::with_input(hwnd, |input| {
             input.set_session(Some((facts, keys)));
+            if let Some(routes) = host_routes {
+                input.set_host_routes(routes);
+            }
             input.set_pen_buttons(pen_buttons);
             input.set_fullscreen(true);
             input.set_host_cursor_shown(Some(self.shown_cursor.clone()), false);
@@ -935,17 +969,13 @@ impl Connection {
         monitor: SessionMonitorId,
         tree: &SharedTree,
     ) {
-        let Some((fit, source)) = tree.lock().ok().and_then(|tree| tree.shown_fit()) else {
+        let Some((fit, _)) = tree.lock().ok().and_then(|tree| tree.shown_fit()) else {
             return;
         };
-        let rect = ImageRect {
-            left: f64::from(fit.offset_x),
-            top: f64::from(fit.offset_y),
-            width: f64::from(fit.scale) * f64::from(source.0),
-            height: f64::from(fit.scale) * f64::from(source.1),
-        };
+        // The picture the video draws is the rectangle the pointer maps on.
+        let rect = fit.image_rect();
         if let Some(placed) = crate::input::with_input(hwnd, |input| {
-            input.set_cursor_scale(fit.scale);
+            input.set_cursor_scale(fit.image_scale());
             input.set_image_rect(Some(rect));
             input.screen_placement()
         }) {
@@ -985,7 +1015,11 @@ impl Connection {
     /// `displays_note` is the launcher's word on this session's displays
     /// (shared `SessionDisplaysOrigin::session_note`), shown beside the
     /// host's own layout line.
-    pub(super) fn stream_stats_lines(&self, displays_note: Option<&str>) -> Vec<String> {
+    pub(super) fn stream_stats_lines(
+        &self,
+        displays_note: Option<&str>,
+        output: super::output_depth::WindowOutput,
+    ) -> Vec<String> {
         // Confirmed presents, else submitted ones, as the Mac does: frames
         // over the real time they were seen in, each counted once.
         let now = std::time::Instant::now();
@@ -1077,7 +1111,13 @@ impl Connection {
         });
         let host_note =
             arcen_deck_core::session_truth::host_notice_note(state.host_health.as_ref());
+        let presenter = shown_presenter(&state);
         drop(state);
+        lines.extend(
+            presenter
+                .and_then(|presenter| output_depth_verdict(&presenter, &output))
+                .and_then(arcen_deck_core::screens::statistics::output_depth_row),
+        );
         if let Some(text) = self.monitor_fps_text() {
             lines.push(format!("Displays fps: {text}"));
         }
@@ -1088,6 +1128,29 @@ impl Connection {
         lines.extend(host_note.map(str::to_owned));
         lines.extend(host_displays);
         lines
+    }
+
+    /// The persistent status-line note for a wide picture that is known to
+    /// reach the glass at eight bits. An unproven path says nothing here
+    /// (Stream Statistics has it): a note on every session whose output
+    /// cannot be read would be noise.
+    pub(super) fn depth_reduction_note(
+        &self,
+        output: super::output_depth::WindowOutput,
+    ) -> Option<&'static str> {
+        use arcen_deck_core::present::depth::OutputDepthVerdict;
+        let presenter = shown_presenter(
+            &self
+                .media
+                .shared()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )?;
+        matches!(
+            output_depth_verdict(&presenter, &output)?,
+            OutputDepthVerdict::ReducedToEightBit(_)
+        )
+        .then_some("Wide-colour warning: 10-bit picture reduced to 8 bits (see Stream Statistics)")
     }
 
     /// The host-layout line ([`Self::begin_multi_window`]), if any.
@@ -1165,6 +1228,9 @@ impl Connection {
             .server_hello
             .clone()
             .ok_or_else(|| "the host's hello has not arrived".to_owned())?;
+        // No input before the two sides agree on one input revision.
+        arcen_protocol::messages::require_current_input_protocol(hello.input_protocol_version)
+            .map_err(|error| error.to_string())?;
         let source = (hello.screen_width, hello.screen_height);
         // A multi-window session's input runs on its region topology,
         // which `begin_multi_window` set; one window has the legacy frame.
@@ -1187,12 +1253,14 @@ impl Connection {
         let mode = pen_send_mode(tablet_mode, &hello, result.as_ref());
         self.pen_send_mode = Some(mode);
         self.input.set_pen_mode(mode);
-        // A touchpad pinch goes where the host takes gestures (the Mac rule).
-        self.input
-            .set_gestures(arcen_protocol::messages::supports_gestures_v1(
-                hello.input_protocol_version,
-                hello.input_capabilities,
-            ));
+        // Every route is the host's own claim, already gated by its coarse
+        // offers: a gesture only by a route it names (a pinch as its shortcut
+        // is emulated, never native), a trackpad's pixels only on a native or
+        // emulated pixel route, and a button only if offered.
+        let routes = arcen_deck_core::input::host_input_routes(&hello);
+        self.input.set_gestures(routes.gestures);
+        self.input.set_pixel_scroll_route(routes.pixel_scroll);
+        self.input.set_mouse_buttons(routes.mouse_buttons);
         crate::input::attach(
             hwnd,
             WindowInput::new(hwnd, self.input.sink(root_monitor), grab),
@@ -1211,10 +1279,22 @@ impl Connection {
         self.input.set_pen_host_buttons(pen_buttons.host);
         crate::input::with_input(hwnd, |input| {
             input.set_session(Some((facts, keys)));
+            input.set_host_routes(routes);
             input.set_pen_buttons(pen_buttons);
         });
         self.input_window = Some((hwnd, None, source));
         self.host_facts = Some(facts);
+        self.host_routes = Some(routes);
+        self.input_notices = arcen_deck_core::screens::keyboard_help::input_route_notices(
+            hello.input_capabilities,
+            routes,
+        );
+        tracing::info!(
+            target: arcen_deck_core::log_target::INPUT,
+            pixel_scroll = ?routes.pixel_scroll,
+            gestures = ?routes.gestures,
+            "host input routes"
+        );
         Ok(())
     }
 
@@ -1273,10 +1353,56 @@ impl Connection {
         }
     }
 
+    /// What the host does with the Deck's committed text, trackpad scroll,
+    /// gestures and buttons, one shared sentence each (empty until the input
+    /// is attached).
+    pub(super) fn input_notices(&self) -> &[String] {
+        &self.input_notices
+    }
+
     /// Whether the host types text sent from the Deck (`None`: not known
     /// yet).
     pub(super) fn host_types_text(&self) -> Option<bool> {
         self.host_facts.map(|facts| facts.text_commit)
+    }
+
+    /// What the host types text with, for Paste as Keystrokes; no route
+    /// until the input is attached.
+    pub(super) fn host_text_truth(&self) -> HostTextTruth {
+        self.host_facts
+            .map_or_else(HostTextTruth::default, |facts| HostTextTruth {
+                text_commit: facts.text_commit,
+                unicode: facts.unicode_text,
+            })
+    }
+
+    /// The host said it cannot read its own keyboard layout, so a paste
+    /// would be typed unproven.
+    pub(super) const fn host_layout_unchecked(&self) -> bool {
+        self.host_layout_unchecked
+    }
+
+    /// One unit of a Paste as Keystrokes, in order; a text commit's
+    /// sequence once sent ([`arcen_deck_core::input::session_input::SessionInput::paste_unit`]).
+    pub(super) fn paste_unit(
+        &self,
+        unit: arcen_input::text::PasteUnit,
+    ) -> arcen_deck_core::input::PasteDelivery {
+        self.input.paste_unit(unit)
+    }
+
+    /// The host's reports on committed text since the last call. A Paste as
+    /// Keystrokes counts its own; the rest are dropped here, as the Windows
+    /// Deck has no per-commit notice of its own.
+    pub(super) fn take_text_results(&self) -> Vec<arcen_protocol::messages::TextCommitResultMsg> {
+        std::mem::take(
+            &mut self
+                .media
+                .shared()
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .text_commit_results,
+        )
     }
 
     /// The typing mode in force for this session's keyboard.
@@ -1316,16 +1442,18 @@ impl Connection {
                 state.host_keymap.take(),
             )
         };
-        if let Some(keymap) = keymap
-            && crate::input::with_input(hwnd, |input| input.set_host_keymap(&keymap)).is_none()
-        {
-            // The input was busy with a message: try again next pass.
-            self.media
-                .shared()
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .host_keymap
-                .get_or_insert(keymap);
+        if let Some(keymap) = keymap {
+            self.host_layout_unchecked =
+                !arcen_input::text::HostKeyPositions::from_message(&keymap).describes_keys();
+            if crate::input::with_input(hwnd, |input| input.set_host_keymap(&keymap)).is_none() {
+                // The input was busy with a message: try again next pass.
+                self.media
+                    .shared()
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .host_keymap
+                    .get_or_insert(keymap);
+            }
         }
         if let Some(cursor) = &cursor {
             self.shown_cursor = cursor.clone();
@@ -1361,16 +1489,11 @@ impl Connection {
         {
             *source = shown_source;
         }
-        let rect = ImageRect {
-            left: f64::from(fit.offset_x),
-            top: f64::from(fit.offset_y),
-            width: f64::from(fit.scale) * f64::from(source.0),
-            height: f64::from(fit.scale) * f64::from(source.1),
-        };
+        let rect = fit.image_rect();
         let changed = *current != Some(rect);
         *current = Some(rect);
         let placed = crate::input::with_input(hwnd, |input| {
-            input.set_cursor_scale(fit.scale);
+            input.set_cursor_scale(fit.image_scale());
             if changed {
                 input.set_image_rect(Some(rect));
             }
@@ -1460,6 +1583,46 @@ impl Connection {
         crate::input::with_input(hwnd, apply)
     }
 
+    /// Applies `apply` to the input of every session window: the root and
+    /// each Match My Layout window.
+    pub(super) fn each_window_input(&self, mut apply: impl FnMut(&mut WindowInput)) {
+        if let Some((hwnd, ..)) = self.input_window {
+            let _ = crate::input::with_input(hwnd, &mut apply);
+        }
+        if let Some(multi) = &self.multi {
+            for (hwnd, _) in &multi.inputs {
+                let _ = crate::input::with_input(*hwnd, &mut apply);
+            }
+        }
+    }
+
+    /// Whether some session window has the keyboard focus.
+    pub(super) fn any_window_focused(&self) -> bool {
+        let mut focused = false;
+        self.each_window_input(|input| focused |= input.has_focus());
+        focused
+    }
+
+    /// Whether the host, not this PC, has the keyboard in every session
+    /// window.
+    pub(super) fn keyboard_with_host(&self) -> bool {
+        let mut with_host = true;
+        self.each_window_input(|input| with_host &= input.keyboard_with_host());
+        with_host
+    }
+
+    /// Why a paste that owns the keyboard should end, from whichever
+    /// session window saw it first.
+    pub(super) fn take_paste_cancel(&self) -> Option<crate::input::PasteCancel> {
+        let mut cancel = None;
+        self.each_window_input(|input| {
+            if let Some(found) = input.take_paste_cancel() {
+                cancel.get_or_insert(found);
+            }
+        });
+        cancel
+    }
+
     /// What the input handed back since the last call.
     pub(super) fn take_local_input(&self) -> Vec<LocalInput> {
         std::mem::take(
@@ -1483,6 +1646,37 @@ impl Drop for Connection {
     fn drop(&mut self) {
         self.release_input();
     }
+}
+
+/// The presenter that shows the picture now: the ten-bit one once it has
+/// shown a picture, else the eight-bit one. Cloned out of the media state so
+/// the caller locks it only after letting the state go (the media worker
+/// takes the two in the other order).
+pub(super) fn shown_presenter(
+    state: &crate::media::SharedMediaState,
+) -> Option<Arc<Mutex<crate::media::WindowSink>>> {
+    if state.ten_bit_layer_has_picture {
+        state.ten_bit_video_presenter.clone()
+    } else {
+        state.eight_bit_video_presenter.clone()
+    }
+}
+
+/// The verdict on the depth that reaches the glass for the picture
+/// `presenter` shows (an eight-bit contract has nothing to prove). The
+/// presenter supplies its own facts; `output` is what Windows states about
+/// the window's display.
+pub(super) fn output_depth_verdict(
+    presenter: &Mutex<crate::media::WindowSink>,
+    output: &super::output_depth::WindowOutput,
+) -> Option<arcen_deck_core::present::depth::OutputDepthVerdict> {
+    let mut facts = presenter
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .depth_facts()?;
+    facts.output_bits_per_color = output.bits_per_color;
+    facts.advanced_color_enabled = output.advanced_color;
+    Some(facts.verdict())
 }
 
 /// Publishes the Deck UI's regions to a session's windows: all of them to

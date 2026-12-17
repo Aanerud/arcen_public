@@ -147,6 +147,12 @@ pub enum DeskPrivacyRefusal {
     /// that cannot darken a monitor serves the Deck on a display no monitor
     /// at the desk shows and detaches the rest).
     DeskDetachFailed,
+    /// Isolation was not proved before an operating-system transition could
+    /// expose the signed-in desktop at the physical desk.
+    PreExposureUnproved,
+    /// Keyboard and mouse guards do not prove that local pen and touch input
+    /// is blocked too.
+    PenTouchUnproved,
 }
 
 impl DeskPrivacyRefusal {
@@ -162,11 +168,13 @@ impl DeskPrivacyRefusal {
             Self::DeskOutputsChanged => "desk_outputs_changed",
             Self::InputBlockUnavailable => "input_block_unavailable",
             Self::DeskDetachFailed => "desk_detach_failed",
+            Self::PreExposureUnproved => "pre_exposure_unproved",
+            Self::PenTouchUnproved => "pen_touch_unproved",
         }
     }
 
     /// Every refusal.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::VirtualHidInput,
         Self::InputFilterUnavailable,
         Self::DisplaysNotDark,
@@ -175,6 +183,8 @@ impl DeskPrivacyRefusal {
         Self::DeskOutputsChanged,
         Self::InputBlockUnavailable,
         Self::DeskDetachFailed,
+        Self::PreExposureUnproved,
+        Self::PenTouchUnproved,
     ];
 
     /// The refusal [`Self::token`] names (a Pier's own processes pass it
@@ -198,10 +208,13 @@ impl DeskPrivacyRefusal {
             super::ConsoleRefusal::PrivacyUnavailable.token(),
             self.token(),
             match self.part() {
+                DeskPart::Screens if self == Self::PreExposureUnproved => {
+                    "desk privacy is required; screen protection unproved at sign-in"
+                }
                 DeskPart::Screens => {
                     "desk privacy is required; a screen or dummy plug cannot be darkened"
                 }
-                DeskPart::Input => "desk privacy is required; the desk's input cannot be blocked",
+                DeskPart::Input => "desk privacy is required; local input is not proved blocked",
             }
         )
     }
@@ -214,6 +227,46 @@ pub enum DeskProof {
     InputBlocked,
     /// No monitor at the desk shows the desktop.
     DeskDark,
+}
+
+/// Native evidence about the interval before the desktop may become visible
+/// at the desk. A successful dark-desk read *after* a console transition or
+/// unlock is not evidence for this interval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreExposureEvidence {
+    /// The desk's displays were isolated and read back before the transition.
+    IsolatedBeforeTransition,
+    /// The session stayed locked until isolation was read back; the Pier
+    /// must not infer an unlock from authentication alone.
+    LockedUntilIsolated,
+    /// The order or the lock/isolation read-back was not proved.
+    Unproved,
+}
+
+/// What native input guards actually cover. A live keyboard/mouse hook alone
+/// is not a pen or touch proof; the Pier must test those paths separately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalInputCoverage {
+    /// Keyboard, mouse, pen and touch input are all proved blocked (or
+    /// physically absent, with hot-plug observation maintained).
+    AllLocalInputs,
+    /// Keyboard and mouse are proved blocked; pen/touch are not proved.
+    KeyboardMouseOnly,
+    /// Even keyboard/mouse coverage is not proved.
+    Unproved,
+}
+
+impl LocalInputCoverage {
+    /// # Errors
+    ///
+    /// The local input class whose protection is not proved.
+    pub const fn verdict(self) -> Result<(), DeskPrivacyRefusal> {
+        match self {
+            Self::AllLocalInputs => Ok(()),
+            Self::KeyboardMouseOnly => Err(DeskPrivacyRefusal::PenTouchUnproved),
+            Self::Unproved => Err(DeskPrivacyRefusal::InputBlockUnavailable),
+        }
+    }
 }
 
 impl DeskProof {
@@ -1558,14 +1611,16 @@ impl DeskPrivacyRefusal {
     #[must_use]
     pub const fn part(self) -> DeskPart {
         match self {
-            Self::VirtualHidInput | Self::InputFilterUnavailable | Self::InputBlockUnavailable => {
-                DeskPart::Input
-            }
+            Self::VirtualHidInput
+            | Self::InputFilterUnavailable
+            | Self::InputBlockUnavailable
+            | Self::PenTouchUnproved => DeskPart::Input,
             Self::DisplaysNotDark
             | Self::DeskMonitorLit
             | Self::DeskMonitorUnknown
             | Self::DeskOutputsChanged
-            | Self::DeskDetachFailed => DeskPart::Screens,
+            | Self::DeskDetachFailed
+            | Self::PreExposureUnproved => DeskPart::Screens,
         }
     }
 }
@@ -1635,6 +1690,7 @@ pub struct DeskPrivacyState {
     plan: DeskPrivacyPlan,
     attach: DeskShortfall,
     watch: DeskShortfall,
+    input_coverage: Option<DeskPrivacyRefusal>,
     told: Option<DeskPrivacyStatus>,
 }
 
@@ -1652,6 +1708,7 @@ impl DeskPrivacyState {
                 screens: None,
                 input: None,
             },
+            input_coverage: None,
             told: None,
         }
     }
@@ -1660,6 +1717,53 @@ impl DeskPrivacyState {
     #[must_use]
     pub const fn plan(&self) -> DeskPrivacyPlan {
         self.plan
+    }
+
+    /// Gate the *first* possible exposure of a signed-in desktop. Call
+    /// before moving it to the console or unlocking it, with native evidence
+    /// gathered before that transition. Required privacy refuses before
+    /// exposure when either proof is missing; best effort admits but reports
+    /// the pre-exposure gap for this attachment, and reports live input
+    /// coverage until a subsequent observation proves it recovered.
+    ///
+    /// # Errors
+    ///
+    /// The missing proof under a required plan. No OS transition is
+    /// authorized by an error.
+    pub fn admit_before_exposure(
+        &mut self,
+        exposure: PreExposureEvidence,
+        input: LocalInputCoverage,
+    ) -> Result<(), DeskPrivacyRefusal> {
+        if !self.plan.protects() {
+            return Ok(());
+        }
+        if exposure == PreExposureEvidence::Unproved {
+            self.attach_failed(DeskPrivacyRefusal::PreExposureUnproved)?;
+        }
+        self.observe_input_coverage(input)
+    }
+
+    /// Recheck input after a device/guard change. Only a fresh proof of
+    /// every local class clears an input shortfall; a screen shortfall is
+    /// independent. Required privacy ends the attachment on loss of proof.
+    ///
+    /// # Errors
+    ///
+    /// The lost proof under a required plan.
+    pub fn observe_input_coverage(
+        &mut self,
+        input: LocalInputCoverage,
+    ) -> Result<(), DeskPrivacyRefusal> {
+        if !self.plan.protects() {
+            return Ok(());
+        }
+        let verdict = input.verdict();
+        if self.plan.fails_closed() {
+            verdict?;
+        }
+        self.input_coverage = verdict.err();
+        Ok(())
     }
 
     /// One measure could not be applied while the desk was being made
@@ -1743,7 +1847,10 @@ impl DeskPrivacyState {
     /// mid-session verdicts found.
     #[must_use]
     pub fn shortfall(&self) -> DeskShortfall {
-        self.attach.with(self.watch)
+        self.attach.with(self.watch).with(DeskShortfall {
+            screens: None,
+            input: self.input_coverage,
+        })
     }
 
     /// The desk's status now.
@@ -1805,11 +1912,10 @@ pub enum DeskPrivacyStatus {
     Visible,
     /// No monitor at the desk shows this desktop.
     NotShown,
-    /// Private, but not every screen at the desk could be darkened (a dummy
-    /// plug, a monitor that cannot be darkened): its input is blocked.
+    /// Screens were not proved private throughout this attachment; local
+    /// input is proved blocked.
     ScreensVisible,
-    /// Private, but the desk's keyboard and mouse could not be blocked: its
-    /// screens are dark.
+    /// Local input coverage was not proved; screens are proved private.
     InputLive,
     /// Neither the screens nor the input could be made private.
     NotPrivate,
@@ -1828,17 +1934,17 @@ pub const DESK_VISIBLE_NOTE: &str =
 /// What the Deck shows when its user turned desk privacy off.
 pub const DESK_DECK_VISIBLE_NOTE: &str = "Host screens are visible: you turned desk privacy off.";
 
-/// What the Deck shows when a screen at the host could not be darkened.
-pub const DESK_SCREENS_VISIBLE_NOTE: &str = "Host screens could not be blanked (a dummy plug or a \
-     monitor that cannot be darkened). People at the host may see this session.";
+/// What the Deck shows when screen privacy was not proved throughout the attachment.
+pub const DESK_SCREENS_VISIBLE_NOTE: &str = "Host screens were not proved private throughout this \
+     attachment. People at the host may see or have seen this session.";
 
-/// What the Deck shows when the host's input could not be blocked.
-pub const DESK_INPUT_LIVE_NOTE: &str = "The host's keyboard and mouse could not be blocked. \
-     People at the host may use this session.";
+/// What the Deck shows when local input coverage was not proved.
+pub const DESK_INPUT_LIVE_NOTE: &str = "Host input was not proved blocked (keyboard, mouse, pen or \
+     touch). People at the host may use this session.";
 
-/// What the Deck shows when neither could be made private.
-pub const DESK_NOT_PRIVATE_NOTE: &str = "Host screens could not be blanked and its keyboard and \
-     mouse could not be blocked. People at the host may see and use this session.";
+/// What the Deck shows when neither screen nor input privacy was proved.
+pub const DESK_NOT_PRIVATE_NOTE: &str = "Host screens were not proved private throughout this \
+     attachment, and local input was not proved blocked. People at the host may see and use this session.";
 
 impl DeskPrivacyStatus {
     /// Every status, for exhaustive checks.
@@ -1903,6 +2009,126 @@ impl DeskPrivacyStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::console_session::{ConsoleRefusal, wayland_attach};
+
+    #[derive(serde::Deserialize)]
+    struct ReadinessFixture {
+        cases: Vec<ReadinessCase>,
+    }
+
+    #[derive(serde::Deserialize)]
+    struct ReadinessCase {
+        deck: String,
+        pier: String,
+        policy: String,
+        exposure: String,
+        before: String,
+        input: String,
+        expect: String,
+        scroll: Option<serde_json::Value>,
+    }
+
+    #[test]
+    fn readiness_pairs_apply_the_shared_gate_to_fake_native_evidence() {
+        // These are synthetic observations, not proof that a native adapter can produce them.
+        let fixture: ReadinessFixture = serde_json::from_str(include_str!(
+            "../../../../tests/fixtures/runtime/session_readiness.json"
+        ))
+        .expect("valid conformance fixture");
+        let mut pairs = std::collections::BTreeSet::new();
+        for case in fixture.cases {
+            let pier = case.pier.split('_').next().unwrap();
+            pairs.insert((pier.to_owned(), case.deck.clone()));
+            let setting = match case.policy.as_str() {
+                "on" => None,
+                "required" => Some(DeskPrivacySetting::Required),
+                other => panic!("unexpected policy: {other}"),
+            };
+            let exposure = match case.exposure.as_str() {
+                "physical" => DeskExposure::PhysicalDesk,
+                "not_shown" => DeskExposure::NotShown,
+                other => panic!("unexpected exposure: {other}"),
+            };
+            let before = match case.before.as_str() {
+                "isolated" => PreExposureEvidence::IsolatedBeforeTransition,
+                "unproved" => PreExposureEvidence::Unproved,
+                other => panic!("unexpected pre-exposure evidence: {other}"),
+            };
+            let input = match case.input.as_str() {
+                "all" => LocalInputCoverage::AllLocalInputs,
+                "keyboard_mouse" => LocalInputCoverage::KeyboardMouseOnly,
+                "unproved" => LocalInputCoverage::Unproved,
+                other => panic!("unexpected input evidence: {other}"),
+            };
+            let mut state = DeskPrivacyState::new(
+                DeskPrivacyPolicy::resolve(setting).plan(exposure, DeckDeskPrivacy::Private),
+            );
+            let (observation, admitted) = if case.pier.starts_with("linux_wayland")
+                && wayland_attach::desk_privacy(
+                    exposure == DeskExposure::PhysicalDesk,
+                    setting == Some(DeskPrivacySetting::Required),
+                )
+                .is_err()
+            {
+                (ConsoleRefusal::PrivacyUnavailable.token(), false)
+            } else if case.pier == "linux_wayland_physical" {
+                state
+                    .attach_failed(DeskPrivacyRefusal::DeskMonitorLit)
+                    .unwrap();
+                (state.hello_status().token(), true)
+            } else {
+                match state.admit_before_exposure(before, input) {
+                    Ok(()) => (state.hello_status().token(), true),
+                    Err(refusal) => (refusal.token(), false),
+                }
+            };
+            assert_eq!(observation, case.expect, "{} → {}", case.deck, case.pier);
+            assert_eq!(
+                case.scroll.is_some(),
+                admitted,
+                "{} → {}: a refused attachment must send no input",
+                case.deck,
+                case.pier
+            );
+        }
+        assert_eq!(
+            pairs,
+            [
+                ("linux".to_owned(), "macos".to_owned()),
+                ("linux".to_owned(), "windows".to_owned()),
+                ("macos".to_owned(), "macos".to_owned()),
+                ("macos".to_owned(), "windows".to_owned()),
+                ("windows".to_owned(), "macos".to_owned()),
+                ("windows".to_owned(), "windows".to_owned()),
+            ]
+            .into_iter()
+            .collect()
+        );
+    }
+
+    #[test]
+    fn an_interrupted_best_effort_attachment_never_erases_its_exposure_gap() {
+        let mut state = DeskPrivacyState::new(DeskPrivacyPlan::BestEffort);
+        state
+            .admit_before_exposure(PreExposureEvidence::Unproved, LocalInputCoverage::Unproved)
+            .unwrap();
+        assert_eq!(state.hello_status(), DeskPrivacyStatus::NotPrivate);
+        state
+            .observe_input_coverage(LocalInputCoverage::AllLocalInputs)
+            .unwrap();
+        assert_eq!(state.pending(), Some(DeskPrivacyStatus::ScreensVisible));
+        assert_eq!(state.pending(), Some(DeskPrivacyStatus::ScreensVisible));
+        state.mark_told(DeskPrivacyStatus::ScreensVisible);
+        assert_eq!(state.pending(), None);
+        state
+            .observe_input_coverage(LocalInputCoverage::KeyboardMouseOnly)
+            .unwrap();
+        assert_eq!(state.pending(), Some(DeskPrivacyStatus::NotPrivate));
+        assert_eq!(
+            state.shortfall().screens,
+            Some(DeskPrivacyRefusal::PreExposureUnproved)
+        );
+    }
 
     /// A proof that never finished proves nothing: a required desk refuses
     /// the Deck for the part it was proving, a best-effort one goes on and
@@ -2234,7 +2460,7 @@ mod tests {
         assert!(
             DeskPrivacyStatus::ScreensVisible
                 .deck_note()
-                .is_some_and(|note| note.contains("dummy plug"))
+                .is_some_and(|note| note.contains("not proved private"))
         );
         assert_eq!(DeskPrivacyPlan::NotShown.status().deck_note(), None);
         for status in DeskPrivacyStatus::ALL {
@@ -2295,7 +2521,8 @@ mod tests {
             assert!(reason.contains("desk privacy is required"), "{reason}");
             assert_eq!(
                 reason.contains("dummy plug"),
-                refusal.part() == DeskPart::Screens,
+                refusal.part() == DeskPart::Screens
+                    && refusal != DeskPrivacyRefusal::PreExposureUnproved,
                 "{reason}"
             );
             assert!(reason.len() <= 120, "{reason}");
@@ -3280,5 +3507,84 @@ mod tests {
             required.watched_part(DeskPart::Input, Err(input)),
             Err(input)
         );
+    }
+
+    #[test]
+    fn required_privacy_refuses_unproved_pre_exposure_and_pen_touch_before_reveal() {
+        let mut state = DeskPrivacyState::new(DeskPrivacyPlan::Required);
+        assert_eq!(
+            state.admit_before_exposure(
+                PreExposureEvidence::Unproved,
+                LocalInputCoverage::AllLocalInputs
+            ),
+            Err(DeskPrivacyRefusal::PreExposureUnproved)
+        );
+        for exposure in [
+            PreExposureEvidence::IsolatedBeforeTransition,
+            PreExposureEvidence::LockedUntilIsolated,
+        ] {
+            assert_eq!(
+                state.admit_before_exposure(exposure, LocalInputCoverage::KeyboardMouseOnly),
+                Err(DeskPrivacyRefusal::PenTouchUnproved)
+            );
+            assert_eq!(
+                state.admit_before_exposure(exposure, LocalInputCoverage::AllLocalInputs),
+                Ok(())
+            );
+        }
+        assert_eq!(state.status(), DeskPrivacyStatus::Required);
+        assert_eq!(
+            state.observe_input_coverage(LocalInputCoverage::Unproved),
+            Err(DeskPrivacyRefusal::InputBlockUnavailable)
+        );
+    }
+
+    #[test]
+    fn best_effort_reports_pre_exposure_and_live_input_without_refusing_normal_sessions() {
+        let mut state = DeskPrivacyState::new(DeskPrivacyPlan::BestEffort);
+        assert_eq!(
+            state.admit_before_exposure(
+                PreExposureEvidence::Unproved,
+                LocalInputCoverage::KeyboardMouseOnly
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            state.shortfall(),
+            DeskShortfall {
+                screens: Some(DeskPrivacyRefusal::PreExposureUnproved),
+                input: Some(DeskPrivacyRefusal::PenTouchUnproved)
+            }
+        );
+        assert_eq!(state.hello_status(), DeskPrivacyStatus::NotPrivate);
+        state.watched(Ok(())).unwrap();
+        assert_eq!(state.status(), DeskPrivacyStatus::NotPrivate);
+        state
+            .observe_input_coverage(LocalInputCoverage::AllLocalInputs)
+            .unwrap();
+        assert_eq!(state.pending(), Some(DeskPrivacyStatus::ScreensVisible));
+        state.mark_told(DeskPrivacyStatus::ScreensVisible);
+        state
+            .observe_input_coverage(LocalInputCoverage::KeyboardMouseOnly)
+            .unwrap();
+        assert_eq!(state.pending(), Some(DeskPrivacyStatus::NotPrivate));
+        // A later dark-desk reading cannot undo exposure before isolation.
+        state.watched(Ok(())).unwrap();
+        assert_eq!(state.status(), DeskPrivacyStatus::NotPrivate);
+        for plan in [
+            DeskPrivacyPlan::DeckVisible,
+            DeskPrivacyPlan::OperatorOff,
+            DeskPrivacyPlan::NotShown,
+        ] {
+            let mut visible = DeskPrivacyState::new(plan);
+            assert_eq!(
+                visible.admit_before_exposure(
+                    PreExposureEvidence::Unproved,
+                    LocalInputCoverage::Unproved
+                ),
+                Ok(())
+            );
+            assert_eq!(visible.status(), plan.status());
+        }
     }
 }

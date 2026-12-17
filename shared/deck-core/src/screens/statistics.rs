@@ -23,6 +23,45 @@ pub fn stream_pipeline_label(token: &str) -> &str {
 
 pub use crate::session_truth::served_max_fps;
 
+/// The Stream Statistics row for a wide stream's verdict on the output
+/// depth ([`crate::present::depth::effective_output_depth`]), worded the
+/// same on every Deck. `None` for an eight-bit contract, which has nothing
+/// to prove. A reduction and an unproven path both read as a caveat; only a
+/// verdict whose every fact is known says the depth arrived.
+#[must_use]
+pub fn output_depth_row(verdict: crate::present::depth::OutputDepthVerdict) -> Option<String> {
+    use crate::present::depth::{DepthEvidenceGap, DepthReduction, OutputDepthVerdict};
+    Some(match verdict {
+        OutputDepthVerdict::EightBitContract => return None,
+        OutputDepthVerdict::ProvenTenBit => {
+            "Output depth: 10 bits or more proven from the presenter to the display".to_owned()
+        }
+        OutputDepthVerdict::ReducedToEightBit(DepthReduction::PresenterEightBit) => {
+            "Wide-colour warning: the 10-bit picture is shown through an 8-bit presenter".to_owned()
+        }
+        OutputDepthVerdict::ReducedToEightBit(DepthReduction::ScanoutBits(bits)) => format!(
+            "Wide-colour warning: this display shows {bits} bits per colour; the 10-bit picture \
+             is reduced to {bits} bits"
+        ),
+        OutputDepthVerdict::ReducedToEightBit(DepthReduction::CompositorEightBit) => {
+            "Wide-colour warning: the system composes this window at 8 bits; a full-screen \
+             direct presentation can avoid it"
+                .to_owned()
+        }
+        OutputDepthVerdict::Unproven(DepthEvidenceGap::Presenter) => {
+            "Output depth unverified: no presenter has shown a picture yet".to_owned()
+        }
+        OutputDepthVerdict::Unproven(DepthEvidenceGap::Scanout) => {
+            "Output depth unverified: this display's bits per colour are not known".to_owned()
+        }
+        OutputDepthVerdict::Unproven(DepthEvidenceGap::Path) => {
+            "Output depth unverified: the system does not say whether it keeps 10 bits to the \
+             display"
+                .to_owned()
+        }
+    })
+}
+
 /// Why the session runs at its rate, for the statistics: "your 120 Hz
 /// display", or the host limit that holds it below the display.
 #[must_use]
@@ -839,6 +878,39 @@ pub fn paint_tablet_monitor_panel(ui: &egui::Ui, rect: egui::Rect, facts: &Table
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An eight-bit contract says nothing; a reduction and an unproven
+    /// wide path are both caveats in their own words, and only the fully
+    /// evidenced verdict does not read as a warning.
+    #[test]
+    fn the_output_depth_row_separates_reduced_unproven_and_proven() {
+        use crate::present::depth::{DepthEvidenceGap, DepthReduction, OutputDepthVerdict};
+        assert_eq!(output_depth_row(OutputDepthVerdict::EightBitContract), None);
+        let reduced = output_depth_row(OutputDepthVerdict::ReducedToEightBit(
+            DepthReduction::ScanoutBits(8),
+        ))
+        .expect("a reduction is stated");
+        assert!(reduced.starts_with("Wide-colour warning:") && reduced.contains("8 bits"));
+        let unproven = output_depth_row(OutputDepthVerdict::Unproven(DepthEvidenceGap::Scanout))
+            .expect("an unproven path is stated");
+        assert!(unproven.starts_with("Output depth unverified:"));
+        let proven = output_depth_row(OutputDepthVerdict::ProvenTenBit).expect("stated");
+        assert!(!proven.contains("warning") && !proven.contains("unverified"));
+        for verdict in [
+            OutputDepthVerdict::ProvenTenBit,
+            OutputDepthVerdict::Unproven(DepthEvidenceGap::Presenter),
+            OutputDepthVerdict::Unproven(DepthEvidenceGap::Path),
+            OutputDepthVerdict::ReducedToEightBit(DepthReduction::PresenterEightBit),
+            OutputDepthVerdict::ReducedToEightBit(DepthReduction::CompositorEightBit),
+        ] {
+            assert_eq!(
+                output_depth_row(verdict)
+                    .is_some_and(|row| row.contains("warning") || row.contains("unverified")),
+                verdict.warns(),
+                "{verdict:?}"
+            );
+        }
+    }
 
     /// The shown rate is the confirmed one, else the submitted estimate,
     /// never their sum, and zero without either.

@@ -37,15 +37,13 @@ use arcen_protocol::messages::{
     AUTH_METHOD_RESUME, AUTH_REQUEST, AUTH_RESPONSE, AUTH_RESULT, CLIENT_HELLO, CLIPBOARD_DATA,
     DISPLAY_UPDATE, GESTURE_MAGNIFY, GESTURE_ROTATE, GESTURE_SMART_ZOOM, GESTURE_SWIPE,
     HEALTH_PING, HEALTH_PONG, HEALTH_STATS, INPUT_PROTOCOL_VERSION, KEY_RESET_MODIFIERS,
-    MICROPHONE_STREAM_STOP, MOUSE_MOVE_RELATIVE, MOUSE_SCROLL, PEN_EVENT,
-    REGION_INPUT_PROTOCOL_VERSION, REGION_PEN_EVENT, REGION_POINTER_BUTTON, REGION_POINTER_ENTER,
-    REGION_POINTER_LEAVE, REGION_POINTER_MOTION, REGION_POINTER_SCROLL, REQUEST_FULL_FRAME,
-    SERVER_HELLO, TEXT_COMMIT,
+    MICROPHONE_STREAM_STOP, MOUSE_MOVE_RELATIVE, MOUSE_SCROLL, PEN_EVENT, REGION_PEN_EVENT,
+    REGION_POINTER_BUTTON, REGION_POINTER_ENTER, REGION_POINTER_LEAVE, REGION_POINTER_MOTION,
+    REGION_POINTER_SCROLL, REQUEST_FULL_FRAME, SERVER_HELLO, TEXT_COMMIT,
 };
 use arcen_protocol::{
-    decode_clipboard_chunk, encode_audio_header, encode_video_header, negotiate_transport,
-    sanitize_transport_capabilities, AudioCodec, AudioHeader, ChromaSubsampling, FrameType,
-    VideoCodec, VideoHeader, CAPABILITY_TRANSPORT_QUIC,
+    decode_clipboard_chunk, encode_audio_header, encode_video_header, AudioCodec, AudioHeader,
+    ChromaSubsampling, FrameType, VideoCodec, VideoHeader,
 };
 use arcen_session::console_session::held_lock::{
     held_resume, HeldReading, HeldResume, HoldStep, UnlockAuthority, HOLD_STEPS,
@@ -715,6 +713,26 @@ pub async fn run(
     {
         tracing::warn!(target: SESSION, %peer, %error, "broker session failed");
     }
+}
+
+/// The broker's desk privacy gate for one connection that has proved its
+/// credential, before it changes the console in any way: the plan the Deck's
+/// choice and the administrator's `privacy.desk` give, judged against what
+/// this Pier proves before a transition ([`crate::deskside::admit_before_transition`]).
+/// Nothing here knows the session yet, so the desk counts as shown (the
+/// fail-closed reading of [`crate::deskside::desk_exposure`]). Pinned
+/// deskside is judged like `privacy.desk = "required"`: its isolation is
+/// armed inside the session, after the transition, so it proves nothing
+/// before it either.
+fn admit_desk_before_transition(
+    cfg: &HostConfig,
+    response: &AuthResponse,
+) -> Result<(), arcen_session::console_session::desk_privacy::DeskPrivacyRefusal> {
+    use arcen_session::console_session::desk_privacy::{DeckDeskPrivacy, DeskExposure};
+    crate::deskside::admit_before_transition(cfg.effective_desk_privacy().plan(
+        DeskExposure::PhysicalDesk,
+        DeckDeskPrivacy::from_request(response.desk_privacy_request.as_deref()),
+    ))
 }
 
 /// Classify the authenticated account against the machine's WTS sessions,
@@ -1856,6 +1874,32 @@ async fn run_correlated_broker(
             "auth-time video request resolved"
         );
     }
+    // Before anything that can show the session at the desk (a change of
+    // account, a sign-in, an unlock, a move to the console, a takeover):
+    // desk privacy the administrator requires is proved first or refused.
+    match admit_desk_before_transition(&cfg, &response) {
+        Ok(()) => {}
+        Err(refusal) => {
+            drop(credential);
+            tracing::error!(
+                target: SESSION,
+                %peer,
+                refusal = refusal.token(),
+                reason_class = arcen_session::console_session::ConsoleRefusal::PrivacyUnavailable.token(),
+                "session refused before any sign-in, unlock or console move: desk privacy is required and the desk is not proved private before the session can be shown"
+            );
+            emit_session_auth_fail(
+                emitter,
+                session_log_id.clone(),
+                Some(&response.username),
+                peer,
+                "desk_privacy",
+                arcen_session::console_session::ConsoleRefusal::PrivacyUnavailable.token(),
+            );
+            send_session_setup_failure(&mut ws, &refusal.deck_reason()).await?;
+            return Ok(());
+        }
+    }
     let refine_grant = refine_lane_grant(&cfg, &response);
     let handover_connection = agent_lease.handover.connection();
     let entry = match handover_gate(
@@ -2482,15 +2526,15 @@ async fn run_correlated_broker(
     // The plan the agent applies to the desk (`privacy.desk`, ADR 0025 §5):
     // a required one is never handed back before the lock. The agent keeps
     // it for its life, so a returning Deck resumes only under the same plan.
-    let held_desk = (!cfg.deskside.enabled).then(|| {
+    let held_desk = Some(
         arcen_session::console_session::desk_privacy::HeldDeskPrivacy::new(
-            cfg.desk_privacy,
+            cfg.effective_desk_privacy(),
             crate::deskside::desk_exposure(&identity),
             arcen_session::console_session::desk_privacy::DeckDeskPrivacy::from_request(
                 response.desk_privacy_request.as_deref(),
             ),
-        )
-    });
+        ),
+    );
     let hand_back_desk_plan =
         held_desk.map(arcen_session::console_session::desk_privacy::HeldDeskPrivacy::plan);
     let mut locked_first = false;
@@ -6496,34 +6540,48 @@ where
     // while the Deck is attached (Windows cannot darken one). What cannot be
     // done is a warning the Deck is told, unless privacy is required.
     // Pinned deskside, when configured, does its own isolation.
-    let desk_plan = cfg.desk_privacy.plan(
+    let desk_plan = cfg.effective_desk_privacy().plan(
         crate::deskside::desk_exposure(&windows_session),
         deck_desk_privacy,
     );
-    crate::deskside::begin_desk_privacy((!cfg.deskside.enabled).then_some(desk_plan));
+    crate::deskside::begin_desk_privacy(Some(desk_plan));
+    // The agent runs after the transition that brought this session here and
+    // proves nothing before it: a required plan (the administrator's, or
+    // pinned deskside's) is refused before the desk's monitors, input or
+    // display lease are touched, and a best-effort one reports the gap in
+    // its hello (ADR 0025 §5).
+    if let Err(refusal) = crate::deskside::admit_desk_privacy() {
+        tracing::error!(
+            target: SESSION,
+            sid = %session_log_id,
+            refusal = refusal.token(),
+            "desk privacy is required and the desk was not proved private before the session could be shown; refused"
+        );
+        let error = refusal.deck_reason();
+        send_agent_failure(&mut ws, &error).await;
+        return Err(error);
+    }
     let desk_dark_required = !cfg.deskside.enabled && desk_plan.protects();
     // Whether the broker locks the session before this agent gives the desk
     // back when the Deck leaves (ADR 0025 §4, shared `hand_back_order`).
-    let desk_locks_first = !cfg.deskside.enabled
-        && arcen_session::console_session::hand_back_order(
-            arcen_session::console_session::DETACH_STEPS_OUTPUTS_FIRST,
-            Some(desk_plan),
-            DepartureScreen::Desktop,
-        )[0] == DetachStep::LockSession;
+    let desk_locks_first = arcen_session::console_session::hand_back_order(
+        arcen_session::console_session::DETACH_STEPS_OUTPUTS_FIRST,
+        Some(desk_plan),
+        DepartureScreen::Desktop,
+    )[0] == DetachStep::LockSession;
     let desk_watch_on_refusal = if desk_plan.fails_closed() {
         arcen_session::console_session::desk_privacy::DeskWatchOnRefusal::End
     } else {
         arcen_session::console_session::desk_privacy::DeskWatchOnRefusal::Keep
     };
-    if !cfg.deskside.enabled {
-        tracing::info!(
-            target: SESSION,
-            sid = %session_log_id,
-            plan = ?desk_plan,
-            deck = deck_desk_privacy.token(),
-            "desk privacy plan for this session"
-        );
-    }
+    tracing::info!(
+        target: SESSION,
+        sid = %session_log_id,
+        plan = ?desk_plan,
+        deck = deck_desk_privacy.token(),
+        pinned_deskside = cfg.deskside.enabled,
+        "desk privacy plan for this session"
+    );
     if desk_dark_required && multi_monitor_committed.is_none() {
         let configured = cfg.output_selector.clone();
         // Bounded like every setup read: one that does not finish keeps the
@@ -7203,6 +7261,7 @@ where
             .as_ref()
             .map(crate::deskside::InputHookGuard::proof)
         {
+            let observed = proof.clone();
             let live = bounded_desk_proof(
                 &AGENT_DISPLAY_READ_GATE,
                 SIGNED_IN_DISPLAY_READ_DEADLINE,
@@ -7222,7 +7281,11 @@ where
                     })
                 },
             )
-            .await;
+            .await
+            // Hooks that proved live cover keyboard and mouse at most, never
+            // a pen or a touch screen: the shared state decides what that
+            // means for this plan.
+            .and_then(|()| crate::deskside::observe_input_coverage(&observed));
             if let Err(refusal) = live {
                 tracing::warn!(target: SESSION, sid = %session_log_id, reason = refusal.token(), "desk privacy: the desk's input was not proved blocked");
                 if let Err(refusal) = crate::deskside::desk_privacy_shortfall(refusal) {
@@ -8020,6 +8083,10 @@ where
             HandshakeRead::Message(hello) => hello,
             HandshakeRead::Detached => return Ok(None),
         };
+    // Before any input is accepted: a Deck on another input revision could
+    // read a scroll unit or a button differently.
+    arcen_protocol::messages::require_current_input_protocol(client_hello.input_protocol_version)
+        .map_err(|error| error.to_string())?;
     if let Some(identity) = client_hello.build_identity().ok().flatten() {
         crate::session_end::note_deck(Some(&identity.product), Some(&identity.version));
     }
@@ -8029,13 +8096,16 @@ where
         &client_hello,
     ) {
         return Err(format!(
-            "multi-monitor input requires client input protocol v{REGION_INPUT_PROTOCOL_VERSION} \
+            "multi-monitor input requires client input protocol v{INPUT_PROTOCOL_VERSION} \
              with region_input=available"
         ));
     }
     let _negotiated_transport = {
-        match negotiate_client_transport(&client_hello.transport_capabilities, active_transport) {
-            Some(transport) => {
+        match arcen_protocol::select_active_transport(
+            &client_hello.transport_capabilities,
+            active_transport,
+        ) {
+            Ok(transport) => {
                 tracing::info!(
                     target: SESSION,
                     negotiated_transport = %transport,
@@ -8043,13 +8113,18 @@ where
                 );
                 transport
             }
-            None => {
+            Err(refusal) => {
                 tracing::warn!(
                     target: SESSION,
-                    client_capabilities = ?client_hello.transport_capabilities,
+                    reason = refusal.token(),
+                    offered = client_hello.transport_capabilities.len(),
                     "transport negotiation failed: no common transport capability"
                 );
-                return Err("no common transport capability".to_string());
+                // The broker relays an agent's close frame, with its reason,
+                // to the Deck; the send is bounded and its failure changes
+                // nothing, the attachment ends either way.
+                let _ = send_ws_with_timeout(ws, transport_refusal_close(), WS_WRITE_TIMEOUT).await;
+                return Err(arcen_protocol::TRANSPORT_REFUSAL_REASON.to_string());
             }
         }
     };
@@ -8791,6 +8866,17 @@ fn without_provisioning_decision(
         ExactDisplayRequirement::Preferred
     };
     arcen_outputs::edid_provisioning::decide(provisioning, requirement, true)
+}
+
+/// The close frame the agent hands the broker, which relays it to the Deck,
+/// when the Deck's hello does not offer the connection's transport.
+fn transport_refusal_close() -> Message {
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    Message::Close(Some(CloseFrame {
+        code: CloseCode::Policy,
+        reason: arcen_protocol::TRANSPORT_REFUSAL_REASON.to_string().into(),
+    }))
 }
 
 async fn send_agent_failure<S>(ws: &mut WebSocketStream<S>, error: &str)
@@ -10638,7 +10724,8 @@ fn build_server_hello_with_aggregate(
             },
         }
         .capabilities(),
-        supports_pen: false,
+        // The typed pen below is the truth; this is only its coarse hint.
+        supports_pen: pen_available,
         // Windows has no raw-HID backend; this is the unrelated, unimplemented
         // experimental raw-HID surface, not the typed pen backend below.
         experimental_raw_hid: false,
@@ -10692,8 +10779,22 @@ fn build_server_hello_with_aggregate(
             relative_pointer: InputCapabilityAvailability::Available,
             host_cursor: InputCapabilityAvailability::Available,
             region_input: runtime_input_capability(region_input_available),
-            // A pinch zooms as Control + wheel (shared `gesture_fallback`).
+            // A pinch zooms as Control + wheel (shared `gesture_fallback`);
+            // the other gestures have no equivalent and are declined.
             gestures: InputCapabilityAvailability::Available,
+            gesture_routes: arcen_protocol::messages::GestureRoutesMsg::shortcut_pinch_only(),
+            // `SendInput` has no content-pixel injection: a Pixel sample is the
+            // wheel fallback, never native.
+            pixel_scroll: crate::input::PIXEL_SCROLL_ROUTE,
+            // `SendInput` injects all five, the side buttons as `XBUTTON1`
+            // (back) and `XBUTTON2` (forward).
+            mouse_buttons: arcen_protocol::messages::MouseButtonsMsg {
+                left: InputCapabilityAvailability::Available,
+                middle: InputCapabilityAvailability::Available,
+                right: InputCapabilityAvailability::Available,
+                back: InputCapabilityAvailability::Available,
+                forward: InputCapabilityAvailability::Available,
+            },
             pen: pen_capability,
             pen_pressure: pen_capability,
             pen_tilt: pen_capability,
@@ -10762,17 +10863,14 @@ fn build_server_hello_with_aggregate(
         negotiated_transport: None, // set from the active socket before transmission
         lossless_refine: None,
         canvas: None,
-        // Pinned deskside refused any desk it could not make private before
-        // this hello; desk privacy's state says what was kept and what fell
-        // short (shared `DeskPrivacyState`).
-        desk_privacy: Some(
-            crate::deskside::desk_privacy_hello_status()
-                .unwrap_or(arcen_session::console_session::desk_privacy::DeskPrivacyStatus::Blanked)
-                .token()
-                .to_owned(),
-        ),
-        // This host takes wheel notches only, and always serves a signed-in
-        // desktop: never a login window that sign-in replaces.
+        // Desk privacy's state says what was kept and what fell short (shared
+        // `DeskPrivacyState`); without one nothing is claimed.
+        desk_privacy: Some(hello_desk_privacy().token().to_owned()),
+        // Wheel travel goes as Windows wheel units, a continuous pixel as one
+        // wheel unit each: a wheel fallback (`SendInput` cannot inject content
+        // pixels), whose distance an application's own line count and
+        // acceleration decide. It always serves a signed-in desktop: never a
+        // login window that sign-in replaces.
         precise_scroll_v1: true,
         login_window: false,
     }
@@ -11187,6 +11285,13 @@ async fn send_served_pipeline_update(
     .map_err(|_| "timed out queueing served_pipeline".to_string())?
     .map_err(|_| "outbound writer closed before served_pipeline".to_string())?;
     writer_audio_barrier(control).await
+}
+
+/// The desk privacy a hello claims: what the agent's state reports; with no
+/// plan begun nothing is proved, so it never claims a blanked desk.
+fn hello_desk_privacy() -> arcen_session::console_session::desk_privacy::DeskPrivacyStatus {
+    crate::deskside::desk_privacy_hello_status()
+        .unwrap_or(arcen_session::console_session::desk_privacy::DeskPrivacyStatus::NotPrivate)
 }
 
 /// Tells the Deck the desk's privacy when it changed since it was last
@@ -13452,8 +13557,8 @@ async fn verify_deskside_supervision(
                 "a secure prompt has the input and the desk's input is not held on it".to_string(),
             ),
             crate::secure_desktop::DeskHookVerdict::Probe => {
-                let proof = proof.clone();
-                let probed = tokio::task::spawn_blocking(move || proof.probe())
+                let probing = proof.clone();
+                let probed = tokio::task::spawn_blocking(move || probing.probe())
                     .await
                     .map_err(|error| format!("deskside hook liveness task failed: {error}"))?;
                 // A prompt that appeared between the bridge's reads: the
@@ -13461,7 +13566,10 @@ async fn verify_deskside_supervision(
                 // Excused once in a row only.
                 if probed.is_ok() {
                     crate::secure_desktop::renew_canary_grace();
-                    probed
+                    probed.and_then(|()| {
+                        crate::deskside::observe_input_coverage(proof)
+                            .map_err(|refusal| refusal.deck_reason())
+                    })
                 } else if crate::secure_desktop::excuse_failed_canary() {
                     Ok(())
                 } else {
@@ -17086,6 +17194,8 @@ async fn handle_inbound(
                     match adapter.pointer_enter(&message) {
                         Ok(mapped) => {
                             commit_region_sequence(sequence_tracker, message.metadata.sequence);
+                            // A scroll never carries over into another region.
+                            injector.reset_wheel();
                             injector.move_region(mapped, message.metadata.sequence);
                             action.input_type = Some(REGION_POINTER_ENTER);
                         }
@@ -17104,6 +17214,7 @@ async fn handle_inbound(
                     match adapter.pointer_leave(&message) {
                         Ok(mapped) => {
                             commit_region_sequence(sequence_tracker, message.metadata.sequence);
+                            injector.reset_wheel();
                             injector.move_region(mapped, message.metadata.sequence);
                             action.input_type = Some(REGION_POINTER_LEAVE);
                         }
@@ -21431,7 +21542,7 @@ mod tests {
                 false,
                 0,
             ),
-            CAPABILITY_TRANSPORT_QUIC,
+            arcen_protocol::CAPABILITY_TRANSPORT_QUIC,
             None,
         );
         let json = serde_json::to_string(&start).unwrap();
@@ -23757,7 +23868,7 @@ mod tests {
             region_hello.input_capabilities.region_input,
             InputCapabilityAvailability::Available,
         );
-        assert!(region_hello.input_protocol_version >= REGION_INPUT_PROTOCOL_VERSION);
+        assert_eq!(region_hello.input_protocol_version, INPUT_PROTOCOL_VERSION);
         assert!(supports_region_input_v1(
             region_hello.input_protocol_version,
             region_hello.input_capabilities,
@@ -23776,6 +23887,29 @@ mod tests {
             "unavailable"
         );
         assert!(!hello.usb_hard_v1);
+        assert!(
+            !hello.supports_pen,
+            "the coarse pen hint follows the typed pen capability"
+        );
+        assert_eq!(
+            hello.input_capabilities.gesture_routes,
+            arcen_protocol::messages::GestureRoutesMsg::shortcut_pinch_only(),
+            "a pinch is Control+wheel (emulated); the others are declined"
+        );
+        for button in 1..=5 {
+            assert!(
+                hello.input_capabilities.mouse_buttons.accepts(button),
+                "SendInput injects button {button}"
+            );
+        }
+        assert!(!hello.input_capabilities.mouse_buttons.accepts(6));
+        assert!(hello.precise_scroll_v1);
+        assert_eq!(
+            hello.input_capabilities.pixel_scroll,
+            arcen_protocol::messages::GestureRouteMsg::Emulated,
+            "SendInput injects wheel units, never native pixels"
+        );
+
         assert_eq!(
             hello.tablet_mode_capabilities.usb_tablet_bridge,
             InputCapabilityAvailability::Unavailable
@@ -23997,6 +24131,8 @@ mod tests {
 
     #[test]
     fn multi_monitor_region_input_requires_client_v4_and_explicit_availability() {
+        use arcen_protocol::messages::REGION_INPUT_PROTOCOL_VERSION;
+
         let mut hello = ClientHelloMsg::default();
         assert!(multi_monitor_region_input_negotiated(false, false, &hello));
         assert!(!multi_monitor_region_input_negotiated(true, false, &hello));
@@ -26387,13 +26523,21 @@ mod tests {
     }
 
     #[test]
-    fn quic_transport_requires_and_accepts_the_quic_capability() {
-        let input = [CAPABILITY_TRANSPORT_QUIC.to_string()];
+    fn a_refused_transport_offer_closes_with_the_shared_reason() {
+        let Message::Close(Some(frame)) = transport_refusal_close() else {
+            panic!("a close frame with a reason");
+        };
+        assert_eq!(&*frame.reason, arcen_protocol::TRANSPORT_REFUSAL_REASON);
+    }
+
+    #[test]
+    fn a_direct_transport_is_the_shared_active_transport() {
         assert_eq!(
-            negotiate_client_transport(&input, CAPABILITY_TRANSPORT_QUIC),
-            Some(CAPABILITY_TRANSPORT_QUIC.to_string())
+            validate_direct_transport(arcen_protocol::CAPABILITY_TRANSPORT_QUIC),
+            Ok(arcen_protocol::CAPABILITY_TRANSPORT_QUIC)
         );
-        assert!(negotiate_client_transport(&[], CAPABILITY_TRANSPORT_QUIC).is_none());
+        assert!(validate_direct_transport("transport:wss-v1").is_err());
+        assert!(validate_direct_transport("").is_err());
     }
 
     mod color_negotiation {
@@ -26520,10 +26664,8 @@ fn test_media_plan(
     }
 }
 fn validate_direct_transport(value: &str) -> Result<&'static str, String> {
-    match value {
-        CAPABILITY_TRANSPORT_QUIC => Ok(CAPABILITY_TRANSPORT_QUIC),
-        _ => Err("direct transport capability is invalid".to_string()),
-    }
+    arcen_protocol::validate_active_transport(value)
+        .map_err(|_| "direct transport capability is invalid".to_string())
 }
 
 fn multi_monitor_region_input_negotiated(
@@ -26537,17 +26679,6 @@ fn multi_monitor_region_input_negotiated(
                 client_hello.input_protocol_version,
                 client_hello.input_capabilities,
             ))
-}
-
-fn negotiate_client_transport(
-    client_capabilities: &[String],
-    active_transport: &'static str,
-) -> Option<String> {
-    if client_capabilities.is_empty() {
-        return None;
-    }
-    let sanitized = sanitize_transport_capabilities(client_capabilities);
-    negotiate_transport(&sanitized, &[active_transport]).map(str::to_string)
 }
 
 #[cfg(test)]
@@ -26574,13 +26705,148 @@ mod held_input_release_tests {
 mod desk_privacy_tests {
     use super::*;
     use arcen_session::console_session::desk_privacy::{
-        DeskPrivacyPlan, DeskPrivacyRefusal, DeskPrivacyStatus,
+        DeskPrivacyPlan, DeskPrivacyPolicy, DeskPrivacyRefusal, DeskPrivacySetting,
+        DeskPrivacyStatus,
     };
+
+    /// Serializes the tests that own the agent's one global desk privacy.
+    static DESK_STATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn config(setting: Option<DeskPrivacySetting>, pinned: bool) -> HostConfig {
+        let mut cfg = crate::parse_args_from(
+            [
+                "--no-config",
+                "--tls-cert",
+                "host.crt",
+                "--tls-key",
+                "host.key",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        )
+        .expect("args")
+        .config;
+        cfg.desk_privacy = DeskPrivacyPolicy::resolve(setting);
+        cfg.deskside.enabled = pinned;
+        cfg
+    }
+
+    fn deck(request: &str) -> AuthResponse {
+        let mut response = AuthResponse::pam("user", "password");
+        response.desk_privacy_request = Some(request.to_string());
+        response
+    }
+
+    /// Before any sign-in, unlock or console move, whatever the Deck asks:
+    /// the administrator's requirement is refused while nothing proves the
+    /// desk isolated first, and no other plan is turned away for it.
+    #[test]
+    fn required_desk_privacy_is_refused_before_the_console_changes() {
+        for request in ["private", "visible"] {
+            assert_eq!(
+                admit_desk_before_transition(
+                    &config(Some(DeskPrivacySetting::Required), false),
+                    &deck(request)
+                ),
+                Err(DeskPrivacyRefusal::PreExposureUnproved),
+                "{request}"
+            );
+            for setting in [None, Some(DeskPrivacySetting::Off)] {
+                assert_eq!(
+                    admit_desk_before_transition(&config(setting, false), &deck(request)),
+                    Ok(()),
+                    "{setting:?} {request}"
+                );
+            }
+        }
+    }
+
+    /// Pinned deskside is the administrator's requirement: judged as
+    /// `required` by the broker, the agent and a resume, whatever
+    /// `privacy.desk` holds and whatever the Deck asks, so it neither
+    /// bypasses the gate nor can the Deck downgrade it.
+    #[test]
+    fn pinned_deskside_is_required_for_every_setting_and_deck_choice() {
+        use arcen_session::console_session::desk_privacy::{
+            DeckDeskPrivacy, DeskExposure, HeldDeskPrivacy, ReturningDeskPrivacy,
+        };
+        for setting in [
+            None,
+            Some(DeskPrivacySetting::Off),
+            Some(DeskPrivacySetting::Required),
+        ] {
+            let cfg = config(setting, true);
+            for request in ["private", "visible"] {
+                assert_eq!(
+                    admit_desk_before_transition(&cfg, &deck(request)),
+                    Err(DeskPrivacyRefusal::PreExposureUnproved),
+                    "{setting:?} {request}"
+                );
+                let asks = DeckDeskPrivacy::from_request(Some(request));
+                assert_eq!(
+                    cfg.effective_desk_privacy()
+                        .plan(DeskExposure::PhysicalDesk, asks),
+                    DeskPrivacyPlan::Required,
+                    "{setting:?} {request}"
+                );
+                let held = HeldDeskPrivacy::new(
+                    cfg.effective_desk_privacy(),
+                    DeskExposure::PhysicalDesk,
+                    DeckDeskPrivacy::Private,
+                );
+                assert_eq!(held.plan(), DeskPrivacyPlan::Required);
+                assert_eq!(held.returning(asks), ReturningDeskPrivacy::Resume);
+            }
+        }
+        // An unpinned host keeps the Deck's choice.
+        let cfg = config(None, false);
+        assert_eq!(
+            cfg.effective_desk_privacy()
+                .plan(DeskExposure::PhysicalDesk, DeckDeskPrivacy::Visible),
+            DeskPrivacyPlan::DeckVisible
+        );
+    }
+
+    /// The agent records the evidence it has: a best-effort desk without a
+    /// pre-exposure proof is never reported blanked (and its hooks keep
+    /// being probed, since nothing failed in them), a required or pinned one
+    /// is refused, and a hello with no plan claims nothing.
+    #[test]
+    fn an_agent_never_reports_a_desk_blanked_without_proof() {
+        use crate::deskside::{
+            admit_desk_privacy, begin_desk_privacy, desk_input_fell_short,
+            desk_privacy_hello_status,
+        };
+        let _state = DESK_STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        begin_desk_privacy(Some(DeskPrivacyPlan::BestEffort));
+        assert_eq!(admit_desk_privacy(), Ok(()));
+        assert_eq!(
+            desk_privacy_hello_status(),
+            Some(DeskPrivacyStatus::NotPrivate)
+        );
+        assert!(!desk_input_fell_short());
+        begin_desk_privacy(Some(DeskPrivacyPlan::Required));
+        assert_eq!(
+            admit_desk_privacy(),
+            Err(DeskPrivacyRefusal::PreExposureUnproved)
+        );
+        begin_desk_privacy(None);
+        assert_eq!(
+            admit_desk_privacy(),
+            Err(DeskPrivacyRefusal::PreExposureUnproved)
+        );
+        assert_eq!(hello_desk_privacy(), DeskPrivacyStatus::NotPrivate);
+    }
 
     /// A desk that stops being private while the writer queue is full is
     /// told once the queue has room, never dropped.
     #[test]
     fn a_desk_privacy_update_the_full_queue_refused_is_sent_at_the_next_try() {
+        let _state = DESK_STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::deskside::begin_desk_privacy(Some(DeskPrivacyPlan::BestEffort));
         assert_eq!(
             crate::deskside::desk_privacy_hello_status(),
