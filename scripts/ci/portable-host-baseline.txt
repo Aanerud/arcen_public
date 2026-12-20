@@ -115,6 +115,12 @@
 # the agent's task-local attachment, and the child's pipe read and refusal words around
 # shared calls (AttachmentGrant::preamble, AttachmentGrants::issue/redeem). The Mach and
 # Security calls stay in microphone_input; it moves to shared/ with agent_identity.rs.
+# hosts/macos/src/share.rs is the macOS service's glue for the shared share driver (#1066):
+# the snapshot reader the refresher thread runs (the service's certificate, its book, the
+# `sharing` key), the console read for a sign-out while a share is live, the best-effort
+# write of share text to the Deck's lane and of a key-frame request to the agent, and the
+# log line for each driver event. Every decision is a shared call (arcen_session::share_driver,
+# native_state); the OS parts are screen_lock.rs (the agent's lock watch) and the console read.
 # hosts/windows/src/usb_forward/mod.rs is the Windows Pier's own service-agent message
 # pair for usbip.exe (the agent runs as the user, usbip-win2's controller is
 # administrators-only, so the LocalSystem service runs each command) and the plan an
@@ -182,6 +188,7 @@ hosts/macos/src/input/pen.rs 94
 hosts/macos/src/input_session.rs 233
 hosts/macos/src/multi_capture.rs 124
 hosts/macos/src/observability.rs 125
+hosts/macos/src/share.rs 192
 hosts/windows/cp-ipc/src/broker.rs 88
 hosts/windows/cp-ipc/src/cp_session.rs 180
 hosts/windows/cp-ipc/src/crypto.rs 297

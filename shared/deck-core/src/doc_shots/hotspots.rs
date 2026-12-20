@@ -421,9 +421,15 @@ const ACCOUNT_SWITCH: &[Hotspot] = &[
     both(2, "Sign out and continue", control("Sign out and continue")),
 ];
 
+const HOME_BROKER: &[Hotspot] = &[
+    both(1, "A machine and its status", is("Desk B")),
+    both(2, "Connect", control("Connect")),
+    both(3, "Sign out of the broker", control("Sign out")),
+];
+
 /// Every scene's hotspots, in the manifest's order, then the scenes added
 /// since.
-pub const TABLE: [(&str, &[Hotspot]); 26] = [
+pub const TABLE: [(&str, &[Hotspot]); 27] = [
     ("home", HOME),
     ("home-empty", HOME_EMPTY),
     ("add-menu", ADD_MENU),
@@ -450,6 +456,7 @@ pub const TABLE: [(&str, &[Hotspot]); 26] = [
     ("session-devices", SESSION_DEVICES),
     ("session-devices-install", SESSION_DEVICES_INSTALL),
     ("session-reconnecting-devices", SESSION_RECONNECTING_DEVICES),
+    ("home-broker", HOME_BROKER),
 ];
 
 /// `scene`'s hotspots.

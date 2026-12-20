@@ -1095,7 +1095,40 @@ pub struct IdrRequester {
     /// How many times this slot was retargeted at a new child, shared with
     /// every clone and every [`BitrateRequester`] made from it.
     launch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// When a key frame (or canvas reset) was last asked of this slot and none
+    /// has been produced since: every requester of the slot, the operator's,
+    /// the send queue's and a share's, reads and writes the one value.
+    ///
+    /// **Lock order, on every path: `pending_key_frame`, then `idr_tx`, then
+    /// `control_tx`, then `canvas_input`.** A request and a retarget both take
+    /// the pending state first, so neither can wait for the other while
+    /// holding what the other wants.
+    pending_key_frame: std::sync::Arc<std::sync::Mutex<Option<PendingKeyFrame>>>,
 }
+
+/// A key frame asked of a slot and not yet produced.
+#[derive(Debug, Clone, Copy)]
+struct PendingKeyFrame {
+    at: std::time::Instant,
+    /// A share's request is the only kind an operator request coalesces with.
+    from_share: bool,
+}
+
+/// What came of a share's need for a key frame ([`IdrRequester::ask_for_share`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareAsk {
+    /// A request was sent to the encoder.
+    Sent,
+    /// A request was already waiting for its key frame; it serves the share.
+    InFlight,
+    /// The encoder did not take the request.
+    Refused,
+}
+
+/// How long a share's request in flight answers an operator request for the
+/// same slot too (one key frame, not two). A request older than this may have
+/// been lost, so the operator's is published: its recovery is never held back.
+pub const SHARE_COALESCE: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// The newest `CANVAS-INPUT` line waiting for capenc's stdin (ADR 0028
 /// §11): one line, a newer one replaces it, and it never takes a place in
@@ -1142,6 +1175,53 @@ impl IdrRequester {
             canvas: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(canvas)),
             canvas_input: std::sync::Arc::new(std::sync::RwLock::new(canvas_input)),
             launch: std::sync::Arc::default(),
+            pending_key_frame: std::sync::Arc::default(),
+        }
+    }
+
+    /// The one arbitration point of every key-frame request of this slot. A
+    /// request is published and recorded under this lock, so no two sources
+    /// can both see "nothing pending" and publish.
+    fn pending(&self) -> std::sync::MutexGuard<'_, Option<PendingKeyFrame>> {
+        self.pending_key_frame
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A key frame (or canvas reset) was produced: nothing is pending.
+    pub(crate) fn note_key_frame(&self) {
+        *self.pending() = None;
+    }
+
+    /// A share's need for a key frame (ADR 0037), through the arbitration the
+    /// operator's requests use: when any request for this slot is already
+    /// waiting for its key frame (the Deck's, the send queue's, a canvas
+    /// reset), that key frame serves the share too and nothing more is asked;
+    /// a request older than `stale` is taken for lost. Returns whether a
+    /// request was sent.
+    pub fn request_for_share(&self, now: std::time::Instant, stale: std::time::Duration) -> bool {
+        self.ask_for_share(now, stale) == ShareAsk::Sent
+    }
+
+    /// [`Self::request_for_share`] saying why nothing was sent: a request
+    /// already in flight answers the share ([`ShareAsk::InFlight`]), or the
+    /// encoder did not take it ([`ShareAsk::Refused`]). Only the latter should
+    /// be asked again at once.
+    pub fn ask_for_share(&self, now: std::time::Instant, stale: std::time::Duration) -> ShareAsk {
+        // The operator's requests are never held back (see `request`); a
+        // share's yields to any request already waiting for its key frame.
+        let mut pending = self.pending();
+        if pending.is_some_and(|waiting| now.saturating_duration_since(waiting.at) < stale) {
+            return ShareAsk::InFlight;
+        }
+        if self.send_idr() {
+            *pending = Some(PendingKeyFrame {
+                at: now,
+                from_share: true,
+            });
+            ShareAsk::Sent
+        } else {
+            ShareAsk::Refused
         }
     }
 
@@ -1164,7 +1244,35 @@ impl IdrRequester {
     /// Request one keyframe. Non-blocking and independent of bitrate/framerate
     /// control commands, so client recovery is never hidden behind a full
     /// control mailbox.
+    ///
+    /// The operator's request has priority: it is published, and recorded as
+    /// pending under the same lock a share's need takes, so a share asks for
+    /// nothing while it is waiting. The one request it does not publish is
+    /// when a share's request went out within [`SHARE_COALESCE`]: that key
+    /// frame is on its way and answers both, so one request reaches the child
+    /// (and `true` says it is in flight).
     pub fn request(&self) -> bool {
+        self.request_at(std::time::Instant::now())
+    }
+
+    fn request_at(&self, now: std::time::Instant) -> bool {
+        let mut pending = self.pending();
+        if pending.is_some_and(|waiting| {
+            waiting.from_share && now.saturating_duration_since(waiting.at) < SHARE_COALESCE
+        }) {
+            return true;
+        }
+        let sent = self.send_idr();
+        if sent {
+            *pending = Some(PendingKeyFrame {
+                at: now,
+                from_share: false,
+            });
+        }
+        sent
+    }
+
+    fn send_idr(&self) -> bool {
         let tx = self
             .idr_tx
             .read()
@@ -1201,33 +1309,62 @@ impl IdrRequester {
         &self,
         command: arcen_media::capenc_control::CapencControlCommand,
     ) -> bool {
-        self.request_refine(command)
+        let reset = matches!(
+            command,
+            arcen_media::capenc_control::CapencControlCommand::CanvasReset { .. }
+        );
+        let mut pending = self.pending();
+        let sent = self.request_refine(command);
+        if sent && reset {
+            *pending = Some(PendingKeyFrame {
+                at: std::time::Instant::now(),
+                from_share: false,
+            });
+        }
+        sent
     }
 
     /// Point this requester — and every clone sharing its slot — at a newly
     /// spawned capenc. Used by the mid-session stream resize after the old
     /// child was shut down.
     pub fn retarget(&self, session: &CapencSession) {
-        let mut idr_tx = self
+        self.swap_senders(
+            session.idr_tx.clone(),
+            session.stdin_tx.clone(),
+            std::sync::Arc::clone(&session.canvas_input),
+            session.canvas_plan().is_on(),
+        );
+    }
+
+    /// The whole update of a retarget under the slot's one lock order
+    /// (pending state first): a request racing it waits for one or the other,
+    /// never for a lock the other holds.
+    fn swap_senders(
+        &self,
+        idr: mpsc::UnboundedSender<()>,
+        control: mpsc::Sender<StdinCmd>,
+        canvas_input: std::sync::Arc<CanvasInputSlot>,
+        canvas_on: bool,
+    ) {
+        let mut pending = self.pending();
+        *self
             .idr_tx
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *idr_tx = session.idr_tx.clone();
-        let mut control_tx = self
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = idr;
+        *self
             .control_tx
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *control_tx = session.stdin_tx.clone();
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = control;
         *self
             .canvas_input
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) =
-            std::sync::Arc::clone(&session.canvas_input);
-        self.canvas.store(
-            session.canvas_plan().is_on(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = canvas_input;
+        self.canvas
+            .store(canvas_on, std::sync::atomic::Ordering::Relaxed);
         self.note_relaunch();
+        // A request made of the child that was replaced is lost with it; the
+        // new child starts at a key frame.
+        *pending = None;
     }
 
     /// Marks that this slot now serves a newly launched child, which runs at
@@ -4989,5 +5126,217 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    fn requester_with_both_mailboxes() -> (
+        IdrRequester,
+        mpsc::UnboundedReceiver<()>,
+        mpsc::Receiver<StdinCmd>,
+    ) {
+        let (idr_tx, idr_rx) = mpsc::unbounded_channel();
+        let (control_tx, control_rx) = mpsc::channel::<StdinCmd>(8);
+        (
+            IdrRequester::new(idr_tx, control_tx, true, std::sync::Arc::default()),
+            idr_rx,
+            control_rx,
+        )
+    }
+
+    const STALE: std::time::Duration = std::time::Duration::from_secs(2);
+
+    /// A share's need for a key frame is arbitrated with the operator's: one
+    /// request waiting for its key frame serves them all (ADR 0037).
+    #[test]
+    fn a_share_asks_for_no_key_frame_while_one_is_already_awaited() {
+        let now = std::time::Instant::now();
+        // The share asks first; the operator's request is not held back, and
+        // a second need waits for the key frame already asked for.
+        let (idr, mut asked, _control) = requester_with_both_mailboxes();
+        assert!(idr.request_for_share(now, STALE));
+        assert!(!idr.request_for_share(now, STALE));
+        assert!(asked.try_recv().is_ok() && asked.try_recv().is_err());
+        // Produced: the next need asks again.
+        idr.note_key_frame();
+        assert!(idr.request_for_share(now, STALE));
+        // A request the operator (the Deck, or the send queue's recovery) made
+        // and no key frame answered yet is not asked for again.
+        let (idr, mut asked, _control) = requester_with_both_mailboxes();
+        assert!(idr.request());
+        assert!(!idr.request_for_share(now, STALE));
+        assert!(asked.try_recv().is_ok() && asked.try_recv().is_err());
+        // A canvas reset is such a request too.
+        let (idr, mut asked, _control) = requester_with_both_mailboxes();
+        assert!(idr.request_canvas(
+            arcen_media::capenc_control::CapencControlCommand::CanvasReset {
+                monitor_id: 0,
+                generation: 1,
+            }
+        ));
+        assert!(!idr.request_for_share(now, STALE));
+        assert!(asked.try_recv().is_err(), "no key frame beside the reset");
+        // A request that was never answered is taken for lost.
+        let (idr, mut asked, _control) = requester_with_both_mailboxes();
+        assert!(idr.request());
+        assert!(idr.request_for_share(std::time::Instant::now() + STALE, STALE));
+        assert!(asked.try_recv().is_ok() && asked.try_recv().is_ok());
+    }
+
+    #[test]
+    fn simultaneous_share_needs_before_the_encoder_answers_send_one_request() {
+        let (idr, mut asked, _control) = requester_with_both_mailboxes();
+        let now = std::time::Instant::now();
+        let sent = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| {
+                    if idr.request_for_share(now, STALE) {
+                        sent.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                });
+            }
+        });
+        assert_eq!(sent.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(asked.try_recv().is_ok() && asked.try_recv().is_err());
+    }
+
+    /// One arbitration point, both orders: a request already published by one
+    /// source is answered by the same key frame for the other, so exactly one
+    /// request reaches the child; the operator's is only ever coalesced with a
+    /// share's that is still fresh.
+    #[test]
+    fn operator_and_share_requests_coalesce_in_both_orders() {
+        let now = std::time::Instant::now();
+        let drained = |asked: &mut mpsc::UnboundedReceiver<()>| {
+            let mut count = 0;
+            while asked.try_recv().is_ok() {
+                count += 1;
+            }
+            count
+        };
+        // The operator first: the share waits for that key frame.
+        let (idr, mut asked, _control) = requester_with_both_mailboxes();
+        assert!(idr.request_at(now));
+        assert!(!idr.request_for_share(now, STALE));
+        assert_eq!(drained(&mut asked), 1);
+        // The share first: the operator's request rides the same key frame
+        // (and says so: it is in flight), so the child gets one.
+        let (idr, mut asked, _control) = requester_with_both_mailboxes();
+        assert!(idr.request_for_share(now, STALE));
+        assert!(idr.request_at(now + std::time::Duration::from_millis(10)));
+        assert_eq!(drained(&mut asked), 1);
+        // A share's request that may have been lost does not hold the operator
+        // back: past the coalescing window it publishes its own.
+        let (idr, mut asked, _control) = requester_with_both_mailboxes();
+        assert!(idr.request_for_share(now, STALE));
+        assert!(idr.request_at(now + SHARE_COALESCE));
+        assert_eq!(drained(&mut asked), 2);
+        // Two operator requests are never coalesced with each other (the
+        // operator's own guard paces them).
+        let (idr, mut asked, _control) = requester_with_both_mailboxes();
+        assert!(idr.request_at(now));
+        assert!(idr.request_at(now + std::time::Duration::from_millis(1)));
+        assert_eq!(drained(&mut asked), 2);
+        // The key frame answers everyone: the next share need asks again.
+        idr.note_key_frame();
+        assert!(idr.request_for_share(now + STALE, STALE));
+        assert_eq!(drained(&mut asked), 1);
+    }
+
+    #[test]
+    fn an_operator_racing_share_needs_sends_one_request_whoever_wins() {
+        for _ in 0..200 {
+            let (idr, mut asked, _control) = requester_with_both_mailboxes();
+            let now = std::time::Instant::now();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    assert!(idr.request_at(now));
+                });
+                for _ in 0..8 {
+                    scope.spawn(|| {
+                        let _ = idr.request_for_share(now, STALE);
+                    });
+                }
+            });
+            let mut published = 0;
+            while asked.try_recv().is_ok() {
+                published += 1;
+            }
+            assert_eq!(published, 1);
+        }
+    }
+
+    /// R3-06: a retarget and a request take the slot's locks in one order. Under
+    /// the old order (retarget held the senders, then wanted the pending state;
+    /// a request held the pending state, then wanted the senders) this hangs.
+    #[test]
+    fn a_retarget_racing_requests_never_deadlocks() {
+        let (idr, _asked, _control) = requester_with_both_mailboxes();
+        let (done, finished) = std::sync::mpsc::channel();
+        let workers: Vec<_> = (0..4)
+            .map(|kind| {
+                let idr = idr.clone();
+                let done = done.clone();
+                std::thread::spawn(move || {
+                    for round in 0..2000_u32 {
+                        match kind {
+                            0 => {
+                                idr.request();
+                            }
+                            1 => {
+                                idr.request_for_share(
+                                    std::time::Instant::now(),
+                                    std::time::Duration::ZERO,
+                                );
+                            }
+                            2 => {
+                                idr.request_canvas(
+                                    arcen_media::capenc_control::CapencControlCommand::CanvasReset {
+                                        monitor_id: 0,
+                                        generation: round,
+                                    },
+                                );
+                            }
+                            _ => {
+                                let (idr_tx, idr_rx) = mpsc::unbounded_channel();
+                                let (control_tx, control_rx) = mpsc::channel::<StdinCmd>(8);
+                                idr.swap_senders(
+                                    idr_tx,
+                                    control_tx,
+                                    std::sync::Arc::default(),
+                                    true,
+                                );
+                                drop((idr_rx, control_rx));
+                            }
+                        }
+                    }
+                    let _ = done.send(());
+                })
+            })
+            .collect();
+        for _ in 0..workers.len() {
+            finished
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("a retarget and a request waited for each other");
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    }
+
+    /// The two-step pacing a share's request feeds: what came of the ask says
+    /// whether the pacing may be committed (an encoder that refused is asked
+    /// again at once; one that has it, or has one in flight, is not).
+    #[test]
+    fn a_share_ask_says_whether_the_encoder_took_it() {
+        let now = std::time::Instant::now();
+        let (idr, _asked, _control) = requester_with_both_mailboxes();
+        assert_eq!(idr.ask_for_share(now, STALE), ShareAsk::Sent);
+        assert_eq!(idr.ask_for_share(now, STALE), ShareAsk::InFlight);
+        // The child is gone: the request is refused, and nothing is recorded as
+        // waiting, so the next ask tries again.
+        let (idr, asked, _control) = requester_with_both_mailboxes();
+        drop(asked);
+        assert_eq!(idr.ask_for_share(now, STALE), ShareAsk::Refused);
+        assert_eq!(idr.ask_for_share(now, STALE), ShareAsk::Refused);
     }
 }

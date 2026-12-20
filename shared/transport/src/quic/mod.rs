@@ -28,6 +28,7 @@
 
 mod carrier_bench;
 mod config;
+mod crypto;
 mod direct;
 mod error;
 mod feedback;
@@ -68,6 +69,10 @@ pub use config::{
     monitor_carrier_transport_config, monitor_carrier_transport_config_arc,
     recommended_transport_config, recommended_transport_config_arc,
 };
+pub use crypto::{
+    client_crypto, complete_handshake, is_key_exchange_refusal, note_handshake_complete,
+    note_handshake_failure, server_crypto,
+};
 pub use direct::{DirectQuicDialParams, DirectQuicStream, accept_direct, connect_direct};
 pub use error::QuicTransportError;
 pub use feedback::{DatagramDropReason, FeedbackSnapshot};
@@ -91,7 +96,7 @@ pub use lane_runtime::{
     LANE_TELEMETRY_BURST, LANE_TELEMETRY_PER_SECOND, LOW_PRIORITY_WRITE_CHUNK_BYTES, Lane,
     LaneConnection, LaneDropCounts, LaneDuplex, LaneExit, LaneOpenFailure, LaneQueueBounds,
     LaneReceiver, LaneRoleStatus, LaneRuntimeConfig, LaneSendError, LaneSender, LaneStatusSnapshot,
-    LaneTelemetrySink, LaneWaitError, MAX_CONCURRENT_PREFACE_READS, ObservabilityLaneSink,
+    LaneTap, LaneTelemetrySink, LaneWaitError, MAX_CONCURRENT_PREFACE_READS, ObservabilityLaneSink,
     classify_peer_close, connection_end,
 };
 pub use liveness::{
@@ -288,7 +293,9 @@ pub async fn connect(params: QuicDialParams<'_>) -> Result<QuicPeer, QuicTranspo
         .endpoint
         .connect_with(params.client_config, params.remote_addr, params.server_name)
         .map_err(QuicTransportError::Connect)?;
-    let connection = connecting.await.map_err(QuicTransportError::Connection)?;
+    let connection = complete_handshake(connecting, "Pier")
+        .await
+        .map_err(QuicTransportError::Connection)?;
     QuicPeer::establish_initiator(connection, params.admission, params.runtime).await
 }
 

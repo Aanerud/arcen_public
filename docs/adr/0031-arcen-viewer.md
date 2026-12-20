@@ -2,7 +2,10 @@
 <!-- Copyright (C) 2026 TUTTIFRUTTI AS -->
 # ADR 0031: Arcen Viewer — a monitor for the client
 
-**Status:** Accepted 2026-12-08 (proposed the same day). Amended
+**Status:** Superseded 2026-12-19 by
+[ADR 0037](0037-share-a-display-through-a-paired-broker.md). Arcen ships no
+Viewer apps (#608 closed as not planned). Only the fan-out idea survives, as
+a Deck's display share through a paired broker. Was: Accepted 2026-12-08 (proposed the same day). Amended
 2026-12-08: §7, the Deck's *Collaborate* menu; §3, one reusable invitation
 per collaboration with a separate passcode (decisions 7 and 9 as amended).
 Decided at acceptance:

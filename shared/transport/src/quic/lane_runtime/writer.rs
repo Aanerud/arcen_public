@@ -185,6 +185,7 @@ impl SenderInner {
                 max: self.max_frame,
             });
         }
+        let tapped = self.shared.tap_wanted().then(|| record.clone());
         {
             let mut queue = self.queue();
             if queue.closed || queue.finishing || self.control.token().is_cancelled() {
@@ -215,6 +216,9 @@ impl SenderInner {
             add(&stats.queued_bytes, len as u64);
         }
         self.item_ready.notify_one();
+        if let Some(record) = tapped {
+            self.shared.tap_enqueued(self.role, &record);
+        }
         Ok(())
     }
 

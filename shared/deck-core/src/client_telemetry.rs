@@ -66,6 +66,22 @@ pub struct ClientTelemetry {
     /// The Pier's wire clock against this Deck's (ADR 0026), from the
     /// health ping/pong.
     pier_clock: Mutex<arcen_media::timeline::PierClockSync>,
+    /// Recent decode-time frame ages ([`Self::record_capture_age`]).
+    capture_ages: Mutex<CaptureAges>,
+}
+
+/// Frames the age median is taken over: about a second at 60 fps.
+const CAPTURE_AGE_WINDOW: usize = 60;
+/// A frame-age sample older than this is not shown: decoding has stalled, and
+/// a stall must not leave the last figure on the screen.
+pub const CAPTURE_AGE_MAX_AGE: Duration = Duration::from_secs(3);
+
+/// Frame ages with the instant each was taken, and the share they were taken
+/// under ([`crate::frame_clock::share_key`]).
+#[derive(Debug, Default)]
+struct CaptureAges {
+    key: Option<String>,
+    samples: std::collections::VecDeque<(Instant, i32)>,
 }
 
 impl Default for ClientTelemetry {
@@ -99,6 +115,7 @@ impl Default for ClientTelemetry {
             worst_health: AtomicU32::new(0),
             reconnects: AtomicU64::new(0),
             pier_clock: Mutex::new(arcen_media::timeline::PierClockSync::default()),
+            capture_ages: Mutex::new(CaptureAges::default()),
         }
     }
 }
@@ -475,6 +492,61 @@ impl ClientTelemetry {
         }
     }
 
+    /// Records the age of a frame the decoder just finished: this Deck's
+    /// wire clock now minus the Pier's stamp in the frame's header
+    /// (`timestamp_ms`, taken when the Pier received the encoded frame). It
+    /// ends at decode completion; the encoder before the stamp and the
+    /// presenter after the decoder are not in it. It is a latency only when
+    /// the two clocks are shared ([`crate::frame_clock`]); the statistics
+    /// decide whether to show it.
+    pub fn record_capture_age(&self, frame_timestamp_ms: u32) {
+        self.record_capture_age_at(
+            Instant::now(),
+            arcen_protocol::wire::now_wire_timestamp_ms(),
+            frame_timestamp_ms,
+        );
+    }
+
+    fn record_capture_age_at(&self, now: Instant, wire_now_ms: u32, frame_timestamp_ms: u32) {
+        let age = arcen_media::timeline::wire_delta_ms(wire_now_ms, frame_timestamp_ms);
+        let mut ages = self
+            .capture_ages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if ages.samples.len() >= CAPTURE_AGE_WINDOW {
+            ages.samples.pop_front();
+        }
+        ages.samples.push_back((now, age));
+    }
+
+    /// The median recent frame age in milliseconds under the share `key`
+    /// ([`crate::frame_clock::share_key`]); `None` before a fresh sample.
+    ///
+    /// A sample older than [`CAPTURE_AGE_MAX_AGE`] is dropped, and so is every
+    /// sample when `key` differs from the last call's (the clocks stopped being
+    /// comparable, or the server changed), so neither a stall nor a
+    /// resynchronisation shows a figure taken before it.
+    pub fn capture_age_ms(&self, key: Option<&str>) -> Option<i32> {
+        self.capture_age_ms_at(Instant::now(), key)
+    }
+
+    fn capture_age_ms_at(&self, now: Instant, key: Option<&str>) -> Option<i32> {
+        let mut ages = self
+            .capture_ages
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if ages.key.as_deref() != key {
+            ages.samples.clear();
+            ages.key = key.map(str::to_owned);
+        }
+        ages.samples
+            .retain(|(at, _)| now.saturating_duration_since(*at) <= CAPTURE_AGE_MAX_AGE);
+        key?;
+        let mut values: Vec<i32> = ages.samples.iter().map(|(_, age)| *age).collect();
+        values.sort_unstable();
+        values.get(values.len() / 2).copied()
+    }
+
     /// The current estimate of the Pier's wire clock, once a ping/pong
     /// sample exists.
     pub fn pier_clock(&self) -> Option<arcen_media::timeline::PierClockEstimate> {
@@ -790,6 +862,43 @@ mod tests {
             media_started: Mutex::new(Some(Instant::now() - FPS_WARMUP - Duration::from_secs(1))),
             ..ClientTelemetry::default()
         }
+    }
+
+    #[test]
+    fn the_frame_age_is_the_median_of_recent_samples_under_one_share() {
+        let telemetry = ClientTelemetry::default();
+        let now = Instant::now();
+        assert_eq!(telemetry.capture_age_ms_at(now, Some("t")), None);
+        for ago in [40_u32, 41, 42, 900, 41] {
+            telemetry.record_capture_age_at(now, 10_000, 10_000 - ago);
+        }
+        assert_eq!(telemetry.capture_age_ms_at(now, Some("t")), Some(41));
+        // Not comparable: no figure, whatever was recorded.
+        assert_eq!(telemetry.capture_age_ms_at(now, None), None);
+    }
+
+    #[test]
+    fn a_stall_and_a_resynchronisation_never_show_an_earlier_figure() {
+        let telemetry = ClientTelemetry::default();
+        let start = Instant::now();
+        // The share is established first: samples taken before it are not its.
+        assert_eq!(telemetry.capture_age_ms_at(start, Some("t")), None);
+        for _ in 0..5 {
+            telemetry.record_capture_age_at(start, 10_000, 9_960);
+        }
+        assert_eq!(telemetry.capture_age_ms_at(start, Some("t")), Some(40));
+        // Decoding stops while health continues: the figure expires.
+        let stalled = start + CAPTURE_AGE_MAX_AGE + Duration::from_millis(1);
+        assert_eq!(telemetry.capture_age_ms_at(stalled, Some("t")), None);
+        // The clocks lose their share and regain it before any new sample:
+        // the old figure does not come back.
+        telemetry.record_capture_age_at(start, 10_000, 9_960);
+        assert_eq!(telemetry.capture_age_ms_at(start, Some("t")), Some(40));
+        assert_eq!(telemetry.capture_age_ms_at(start, None), None);
+        assert_eq!(telemetry.capture_age_ms_at(start, Some("t")), None);
+        // A different server is a different share.
+        telemetry.record_capture_age_at(start, 10_000, 9_960);
+        assert_eq!(telemetry.capture_age_ms_at(start, Some("u")), None);
     }
 
     #[test]

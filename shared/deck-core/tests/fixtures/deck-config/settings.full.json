@@ -23,6 +23,7 @@
   "keyboard_switch": "Ctrl+Alt+Shift+Z",
   "log_level": 3,
   "mac_system_shortcut_offer_answered": true,
+  "ntp_server": "time.example.internal",
   "option_key_mode": "both_alt",
   "option_keys": "both_alt",
   "paste_chars_per_second": 10,

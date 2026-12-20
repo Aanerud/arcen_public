@@ -69,17 +69,18 @@ unexpected classes, and mismatched sequence/session/peer evidence.
 The QUIC adapter (`arcen_transport::quic`) is built on:
 
 - **Quinn `0.11.11`** (pinned, `default-features = false`, features
-  `runtime-tokio`, `rustls-ring`) for the QUIC protocol implementation and
+  `runtime-tokio`, `rustls-aws-lc-rs`) for the QUIC protocol implementation and
   async I/O integration with Tokio.
-- **rustls `0.23.41`** (pinned, `default-features = false`, features `ring`,
-  `std`) for QUIC transport-layer TLS 1.3 cryptography. The dormant
+- **rustls `0.23.46`** (pinned, `default-features = false`, features
+  `aws-lc-rs`, `std`; the provider changed from `ring` so that every
+  connection can use the post-quantum key exchange, [ADR 0032](0032-post-quantum-key-exchange.md)) for QUIC transport-layer TLS 1.3 cryptography. The dormant
   `wss-compat` feature adds rustls `tls12` only to compatibility builds. This is the
   *only* cryptography this crate uses. There is no custom UDP encryption, no
   bespoke handshake cipher, and no vendor keying scheme; all confidentiality,
   integrity, and key exchange are exactly what Quinn/rustls implement for
   QUIC per RFC 9000/9001.
 - Quinn `0.11.11` declares Rust `1.85` as its MSRV, exactly matching the
-  workspace. rustls `0.23.41` declares Rust `1.71`, so it remains compatible
+  workspace. rustls `0.23.46` declares Rust `1.71`, so it remains compatible
   with that floor. The adapter is edition 2024 and uses no newer language API.
 
 Each QUIC caller constructs and owns the actual

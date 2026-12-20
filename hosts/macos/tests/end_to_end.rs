@@ -67,12 +67,12 @@ impl rustls::client::danger::ServerCertVerifier for PinnedServer {
             message,
             cert,
             dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+            &arcen_transport::tls::crypto_provider().signature_verification_algorithms,
         )
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        arcen_transport::tls::crypto_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -246,7 +246,7 @@ async fn connect_pinned(certificate: &std::path::Path, bound: std::net::SocketAd
 #[tokio::test]
 #[allow(clippy::expect_used)]
 async fn a_second_client_is_refused_while_a_session_is_active() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    arcen_transport::tls::install_default_provider();
     let dir = temp_dir("session-admission");
     arcen_pier_macos::host_cert::provision(
         &dir,
@@ -323,13 +323,14 @@ fn pinned_client_config(certificate_pem: &[u8], alpn: Vec<Vec<u8>>) -> quinn::Cl
         .expect("parses")
         .as_ref()
         .to_vec();
-    let mut crypto = rustls::ClientConfig::builder()
+    let mut crypto = arcen_transport::tls::client_config_builder()
+        .expect("tls13 builder")
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinnedServer { expected }))
         .with_no_client_auth();
     crypto.alpn_protocols = alpn;
     let mut config = quinn::ClientConfig::new(Arc::new(
-        quinn::crypto::rustls::QuicClientConfig::try_from(crypto).expect("quic crypto"),
+        arcen_transport::quic::client_crypto(crypto).expect("quic crypto"),
     ));
     // The Deck's lane limits: the Pier opens video and audio lanes.
     config.transport_config(arcen_transport::quic::lane_transport_config_arc(
@@ -401,7 +402,7 @@ fn on_video_lane(bytes: &[u8]) -> bool {
 
 #[tokio::test]
 async fn a_client_connects_over_quic_and_completes_the_handshake() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    arcen_transport::tls::install_default_provider();
     let dir = temp_dir("handshake");
 
     // Real material, produced by the real provisioning path.
@@ -492,7 +493,7 @@ async fn frames_reach_the_client_and_a_full_frame_request_forces_a_keyframe() {
     let _desktop = exclusive_desktop();
     // The point of the whole exercise: a client that connects must actually
     // receive pictures, not just a handshake.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    arcen_transport::tls::install_default_provider();
     let dir = temp_dir("frames");
     arcen_pier_macos::host_cert::provision(
         &dir,
@@ -651,7 +652,7 @@ async fn frames_reach_the_client_and_a_full_frame_request_forces_a_keyframe() {
 #[tokio::test]
 async fn a_grading_stream_for_an_srgb_deck_says_srgb_in_its_sps() {
     let _desktop = exclusive_desktop();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    arcen_transport::tls::install_default_provider();
     let dir = temp_dir("grading-srgb");
     arcen_pier_macos::host_cert::provision(
         &dir,
@@ -770,7 +771,7 @@ async fn idle_desktop_full_frame_request_reencodes_the_last_frame_as_a_keyframe(
         std::env::set_var("ARCEN_FRAME_TIMEOUT_MS", "500");
     }
     let _frame_timeout_override = FrameTimeoutOverride;
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    arcen_transport::tls::install_default_provider();
     let dir = temp_dir("idle-full-frame");
     arcen_pier_macos::host_cert::provision(
         &dir,
@@ -909,7 +910,7 @@ async fn input_sent_during_a_stream_moves_the_real_pointer() {
     let _desktop = exclusive_desktop();
     // A desktop you can see but not drive is not a desktop. This sends a
     // pointer move over the live session and checks the physical cursor.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    arcen_transport::tls::install_default_provider();
     if arcen_pier_macos::input::current_pointer_position().is_none() {
         // No window server session to drive; nothing to assert against.
         return;
@@ -1071,7 +1072,7 @@ async fn the_pier_asks_for_credentials_before_it_greets() {
     //
     // This needs no valid account, because the order is visible before any
     // credential is sent.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    arcen_transport::tls::install_default_provider();
     let dir = temp_dir("auth-order");
     arcen_pier_macos::host_cert::provision(
         &dir,
@@ -1123,7 +1124,7 @@ async fn the_pier_asks_for_credentials_before_it_greets() {
 async fn an_unauthenticated_client_gets_no_desktop() {
     // Reaching the port and pinning the certificate proves which machine the
     // client is talking to. It does not prove anyone may use it.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    arcen_transport::tls::install_default_provider();
     let dir = temp_dir("auth");
     arcen_pier_macos::host_cert::provision(
         &dir,
@@ -1177,7 +1178,7 @@ async fn an_unauthenticated_client_gets_no_desktop() {
 async fn a_client_clipboard_reaches_the_real_pasteboard() {
     let _desktop = exclusive_desktop();
     // Clipboard is only a feature if it crosses the wire into the desktop.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    arcen_transport::tls::install_default_provider();
     let dir = temp_dir("clipboard");
     arcen_pier_macos::host_cert::provision(
         &dir,
@@ -1322,7 +1323,7 @@ async fn a_client_clipboard_reaches_the_real_pasteboard() {
 async fn a_client_without_the_right_alpn_is_refused() {
     // A browser or generic QUIC client must be rejected during the handshake,
     // before it can speak to the session layer at all.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    arcen_transport::tls::install_default_provider();
     let dir = temp_dir("alpn");
     arcen_pier_macos::host_cert::provision(
         &dir,
@@ -1372,7 +1373,7 @@ async fn a_client_without_the_right_alpn_is_refused() {
 #[tokio::test]
 async fn a_streamed_session_records_what_it_measured() {
     let _desktop = exclusive_desktop();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    arcen_transport::tls::install_default_provider();
     let dir = temp_dir("telemetry");
     arcen_pier_macos::host_cert::provision(
         &dir,
@@ -1509,7 +1510,7 @@ async fn a_streamed_session_records_what_it_measured() {
 #[tokio::test]
 async fn pen_samples_sent_by_a_client_are_injected_as_tablet_events() {
     let _desktop = exclusive_desktop();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    arcen_transport::tls::install_default_provider();
     if arcen_pier_macos::input::InputController::new(arcen_pier_macos::input::DesktopBounds::new(
         0.0, 0.0, 100.0, 100.0,
     ))
@@ -1710,7 +1711,7 @@ async fn committed_text_is_typed_and_health_stats_carry_the_path() {
     };
     let abort_file = std::env::var("ARCEN_E2E_TEXT_ABORT_FILE").ok();
     let _desktop = exclusive_desktop();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    arcen_transport::tls::install_default_provider();
     let dir = temp_dir("text");
     arcen_pier_macos::host_cert::provision(
         &dir,
@@ -1894,7 +1895,7 @@ async fn committed_text_is_typed_and_health_stats_carry_the_path() {
 #[tokio::test]
 async fn host_audio_reaches_the_client_when_capture_is_available() {
     let _desktop = exclusive_desktop();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    arcen_transport::tls::install_default_provider();
 
     // A machine with no capturable audio is a legitimate build agent, and a
     // test that asserted otherwise would fail for the wrong reason.
@@ -2117,7 +2118,7 @@ async fn every_attached_display_can_be_captured_at_once() {
 #[tokio::test]
 async fn a_thirty_fps_session_delivers_near_thirty_fps() {
     let _desktop = exclusive_desktop();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    arcen_transport::tls::install_default_provider();
     let dir = temp_dir("fps");
     arcen_pier_macos::host_cert::provision(
         &dir,
@@ -2329,7 +2330,7 @@ fn capture_carries_the_compositor_s_damage() {
 #[tokio::test]
 async fn a_still_desktop_sends_almost_nothing() {
     let _desktop = exclusive_desktop();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    arcen_transport::tls::install_default_provider();
     let dir = temp_dir("idle");
     arcen_pier_macos::host_cert::provision(
         &dir,
@@ -2489,7 +2490,7 @@ async fn a_still_screen_stays_healthy_for_a_minute() {
         .and_then(|value| value.parse().ok())
         .unwrap_or(75);
     let _desktop = exclusive_desktop();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    arcen_transport::tls::install_default_provider();
     let dir = temp_dir("still");
     arcen_pier_macos::host_cert::provision(
         &dir,
@@ -2672,7 +2673,7 @@ async fn a_bridged_tablet_is_published_as_hid_devices_fed_and_torn_down() {
         return;
     };
     let _desktop = exclusive_desktop();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    arcen_transport::tls::install_default_provider();
     let probe = |arguments: &[&str]| {
         let output = std::process::Command::new(&program)
             .arg("probe-bridged-hid")

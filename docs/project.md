@@ -175,6 +175,10 @@ is macOS-only, the Windows host is Windows-only, the Linux host is Linux-only.
       channel with `clippy` and `rustfmt`. Do not build with a distribution
       or Homebrew `cargo` ahead of rustup's on `PATH`.
 - [ ] **CMake** on every platform (the vendored Opus build needs it).
+- [ ] **A C compiler on every platform** for `aws-lc-sys` (the TLS provider,
+      [ADR 0032](adr/0032-post-quantum-key-exchange.md)): Command Line Tools,
+      gcc or clang, MSVC. It needs no NASM (`rustls` enables `prebuilt-nasm`)
+      and no CMake beyond what Opus already needs.
 - [ ] **macOS:** Xcode or the Command Line Tools (an Intel Mac builds with
       Command Line Tools 14.2).
 - [ ] **Linux:** a C toolchain, `libpam0g-dev` and `libpulse-dev`

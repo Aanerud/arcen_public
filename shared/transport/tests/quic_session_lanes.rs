@@ -71,20 +71,18 @@ fn endpoints_with(lane_server: bool, lane_client: bool, idle: Option<Duration>) 
     let policy = BoundedTransportPolicy::default();
     let server = server_identity();
     let client = client_identity();
-    let server_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(
-        build_server_rustls_config(&server, &client.cert_der),
-    )
-    .unwrap();
+    let server_crypto =
+        arcen_transport::quic::server_crypto(build_server_rustls_config(&server, &client.cert_der))
+            .unwrap();
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(server_crypto));
     server_config.transport_config(if lane_server {
         lane_config(LaneEndpoint::Pier)
     } else {
         recommended_transport_config_arc(&policy)
     });
-    let client_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(
-        build_client_rustls_config(&client, &server.cert_der),
-    )
-    .unwrap();
+    let client_crypto =
+        arcen_transport::quic::client_crypto(build_client_rustls_config(&client, &server.cert_der))
+            .unwrap();
     let mut client_config = quinn::ClientConfig::new(Arc::new(client_crypto));
     client_config.transport_config(if lane_client {
         lane_config(LaneEndpoint::Deck)
@@ -117,6 +115,10 @@ async fn session() -> Session {
 }
 
 async fn session_on(endpoints: Endpoints) -> Session {
+    session_for(endpoints, arcen_protocol::lanes::LanePurpose::Session).await
+}
+
+async fn session_for(endpoints: Endpoints, purpose: arcen_protocol::lanes::LanePurpose) -> Session {
     let server = endpoints.server.clone();
     let accept = tokio::spawn(async move {
         let connection = server.accept().await.unwrap().await.unwrap();
@@ -131,7 +133,7 @@ async fn session_on(endpoints: Endpoints) -> Session {
             remote_addr: endpoints.address,
             server_name: "localhost",
         },
-        LaneRuntimeConfig::new(LaneEndpoint::Deck),
+        LaneRuntimeConfig::new(LaneEndpoint::Deck).with_purpose(purpose),
     ))
     .await
     .unwrap();
@@ -171,6 +173,22 @@ async fn attach(session: &mut Session) {
     let roles = accept_attachment(&session.deck, &message).unwrap();
     for role in LaneRole::ALL {
         assert_eq!(roles.contains(role), role != LaneRole::Control, "{role}");
+    }
+}
+
+/// A connection states what it is for in its control lane's opening preface
+/// (ADR 0033, ADR 0036), before any record, so a Pier reads it at once.
+#[tokio::test]
+async fn a_connection_states_its_purpose_before_any_record() {
+    use arcen_protocol::lanes::LanePurpose;
+    for purpose in [
+        LanePurpose::Session,
+        LanePurpose::Status,
+        LanePurpose::Pair,
+        LanePurpose::BrokerPair,
+    ] {
+        let session = session_for(endpoints(true, true), purpose).await;
+        assert_eq!(session.pier.peer_purpose(), Some(purpose));
     }
 }
 

@@ -682,6 +682,7 @@ async fn run(args: &[String]) -> Result<(), String> {
         canvas: arcen_deck_core::canvas::CanvasRequest::Unavailable,
         account_switch: arcen_deck_core::account_switch::AccountSwitchMode::Off,
         usb_forward: ForwardChoice::nothing().with(tick),
+        broker_route: None,
     };
     let mut session = spawn_session(options);
     let mut seen = Seen::default();

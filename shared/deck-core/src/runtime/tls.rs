@@ -251,10 +251,10 @@ impl TlsTrustConfig {
 
     pub fn quic_rustls_config(&self, alpn_protocol: &[u8]) -> Result<ClientConfig, TlsTrustError> {
         let mut config = match &self.mode {
-            TlsTrustMode::SystemCa => ClientConfig::builder()
+            TlsTrustMode::SystemCa => client_builder()?
                 .with_root_certificates(native_roots()?)
                 .with_no_client_auth(),
-            TlsTrustMode::PrivateCa { ca_bundle } => ClientConfig::builder()
+            TlsTrustMode::PrivateCa { ca_bundle } => client_builder()?
                 .with_root_certificates(roots_with_private_ca(ca_bundle)?)
                 .with_no_client_auth(),
             TlsTrustMode::TofuPinned { pin } => {
@@ -266,7 +266,7 @@ impl TlsTrustConfig {
                     *pin,
                     webpki_verifier(native_roots()?)?,
                     self.captured_certificate.clone(),
-                )))
+                )))?
             }
             TlsTrustMode::TofuPending => {
                 *self
@@ -277,7 +277,7 @@ impl TlsTrustConfig {
                     webpki_verifier(native_roots()?)?,
                     self.tofu_endpoint.clone().unwrap_or_default(),
                     self.captured_certificate.clone(),
-                )))
+                )))?
             }
             TlsTrustMode::InsecureSkipVerify => {
                 if !insecure_tls_allowed(self.insecure_cli_flag) {
@@ -285,7 +285,7 @@ impl TlsTrustConfig {
                 }
                 custom_verifier_client_config(Arc::new(InsecureVerifier::new(webpki_verifier(
                     native_roots()?,
-                )?)))
+                )?)))?
             }
         };
         config.alpn_protocols = vec![alpn_protocol.to_vec()];
@@ -348,6 +348,8 @@ pub enum TlsTrustError {
     EmptyCaBundle(PathBuf),
     #[error("failed to add CA certificate from {0}")]
     AddCaCertificate(PathBuf),
+    #[error("failed to set up the TLS crypto provider: {0}")]
+    CryptoProvider(String),
     #[error("failed to build rustls verifier: {0}")]
     VerifierBuilder(#[from] rustls::client::VerifierBuilderError),
     #[error("--insecure-skip-verify also requires ARCEN_ACCEPT_INSECURE=1")]
@@ -441,11 +443,19 @@ pub fn is_tofu_capture_reject_message(error: &str) -> bool {
     error.contains(TOFU_CAPTURE_REJECT_ERROR)
 }
 
-fn custom_verifier_client_config(verifier: Arc<dyn ServerCertVerifier>) -> ClientConfig {
-    ClientConfig::builder()
+fn client_builder()
+-> Result<rustls::ConfigBuilder<ClientConfig, rustls::WantsVerifier>, TlsTrustError> {
+    arcen_transport::tls::client_config_builder()
+        .map_err(|error| TlsTrustError::CryptoProvider(error.to_string()))
+}
+
+fn custom_verifier_client_config(
+    verifier: Arc<dyn ServerCertVerifier>,
+) -> Result<ClientConfig, TlsTrustError> {
+    Ok(client_builder()?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth()
+        .with_no_client_auth())
 }
 
 fn native_roots() -> Result<RootCertStore, TlsTrustError> {
@@ -509,7 +519,11 @@ fn roots_with_private_ca_reader(
 fn webpki_verifier(
     roots: RootCertStore,
 ) -> Result<Arc<dyn ServerCertVerifier>, rustls::client::VerifierBuilderError> {
-    Ok(WebPkiServerVerifier::builder(Arc::new(roots)).build()?)
+    Ok(WebPkiServerVerifier::builder_with_provider(
+        Arc::new(roots),
+        arcen_transport::tls::crypto_provider(),
+    )
+    .build()?)
 }
 
 fn invalid_certificate(error: CertificateError) -> RustlsError {
@@ -839,7 +853,7 @@ pub fn diagnostic_quic_rustls_config(
         expected,
         system_verifier,
         captured: Arc::clone(&slot),
-    }));
+    }))?;
     config.alpn_protocols = vec![alpn_protocol.to_vec()];
     Ok((config, slot))
 }

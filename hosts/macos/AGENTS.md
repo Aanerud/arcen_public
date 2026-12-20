@@ -109,6 +109,55 @@ strings "Arcen Pier.app/Contents/MacOS/arcen-pier-macos" | grep -c <a-new-string
 A zero there means you are debugging a binary that does not contain your
 change.
 
+## A display share is the service's, not the agent's (ADR 0037)
+
+The offer, the tap, the share connection and the end of a share are the shared
+driver (`arcen_session::share_driver`); `share.rs` and `relay.rs` keep only
+what the OS and the sockets force. It lives in the network service, which
+already holds the paired-broker book, the Deck's connection and the operator's
+lanes (the driver's tap sits in their writers, after the final enqueue), so the
+agent, capture and encoder are untouched and nothing is captured, converted or
+encoded for a share.
+
+- **Nothing on the relay reads a file.** The `sharing` key and the paired
+  broker are read by the snapshot refresher's own thread
+  (`share::snapshot_reader`; an unreadable key keeps the last good one). Share
+  text for the Deck is `ShareSession::deliver`, offered each tick and on the
+  session's wake with a non-waiting write (`send_best_effort`): a refused text
+  stays queued in the driver, and a write failure is never an operator
+  failure. The session owner closes the session when dropped, so an aborted
+  relay needs no cleanup call. The hub's event sink writes the log
+  (`share::log_event`: reason tokens and `log_token()` only).
+- **Key frames** are asked of the agent the way the Deck asks, with
+  `request_full_frame`, when `key_frame_due` says a share needs one; the
+  agent's coalescer merges it with the operator's requests. The relay's tick
+  for it runs for the whole session: a `select!` guard is read once per
+  wake-up, and an idle desktop wakes nothing.
+- **Served monitors** come from the `server_hello` the relay passes on
+  (`arcen_protocol::share::served_monitors_of_hello_text`; no
+  `multi_monitor_v1` is a single stream, session monitor 1).
+- **Lock** is the agent's own observation (`screen_lock::LockWatch`, the
+  session's `CGSessionCopyCurrentDictionary`, which the service cannot read),
+  sent as the shared `NativeStateReport`: one `initial` report as the stream
+  starts (the service calls `require_native_state` when it opens the session,
+  so no share starts before it) and one per health tick; every lock raises
+  `lock_epoch`, so a lock undone between two reports still ends the shares
+  (`locked`). The service consumes the report; it never reaches the Deck.
+- **Sign-out** is read by the service from the account's own console record
+  (`share::watch_sign_out`, only while a share is live) and applied as a
+  `NativeStateReport` with `signed_out`, independently of the agent's
+  connection: the shares end with `signed_out` while the agent is still
+  running. The agent ending ends them with `session_ended`.
+- **Close.** The agent's own Close is deferred until the shares have ended and
+  their `share_ended` texts are handed to the still-open control lane
+  (`share::finish_shares`); a Deck already gone is not waited for.
+- **Key frames for a share** are asked per display, re-evaluated each poll (no stored need), written to the
+  agent only when its socket takes it now (`try_send_nowait`); a slow agent
+  costs the share a retry, a failed write is the share's.
+- **Places.** A share connection holds a pre-sign-in place only until it is
+  attached (`serve_share_admitted`); a Deck and its second display do not
+  compete for the source's places.
+
 ## Audio, end to end
 
 With sound playing on the host, `media-smoke` must report non-zero samples
@@ -854,3 +903,15 @@ window.** Every piece above is documented on its own, but the combination is
 observed practice. Cold-boot operation after a reboot, across macOS versions,
 remains unqualified. It is a Release/Security decision before it is a supported
 claim.
+
+## Pairing and status (ADR 0033, #1051)
+
+The Pier adds only storage and wiring for pairing and the `paired-peers` admin
+command (`main.rs` calls the shared `run_admin`). Ordering matters on macOS: the
+service serves a connection that states a peer purpose in its opening
+preface (status, pair, broker_pair; `LanePurpose`) **before any agent is
+attached** (`serve_peer_purpose` in `relay.rs`), so none of them starts,
+attaches or wakes the console user's agent. There is no timed peek: an
+ordinary Deck states no purpose and pays no wait. A pairing-only sign-in needs `platform.service_checks_sign_in` (PD-059).
+Pairing on first sign-in (#1051) is one Pier, one broker; changing brokers
+needs `paired-peers revoke-all`.

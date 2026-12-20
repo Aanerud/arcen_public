@@ -43,6 +43,90 @@ impl std::error::Error for LockError {}
 /// How long a lock is given to show before it is reported as failed.
 pub const LOCK_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How often the agent samples its session's lock between reports.
+const WATCH_EVERY: Duration = Duration::from_millis(200);
+
+#[derive(Debug, Default)]
+struct WatchState {
+    known: std::sync::atomic::AtomicBool,
+    locked: std::sync::atomic::AtomicBool,
+    /// Counts the locks seen since the watch began.
+    epoch: std::sync::atomic::AtomicU64,
+    reported: std::sync::atomic::AtomicBool,
+    stop: std::sync::atomic::AtomicBool,
+}
+
+/// Watches this GUI session's lock while a Deck streams, finer than the
+/// health tick, and reports it to the network service as the shared
+/// [`arcen_session::native_state::NativeStateReport`] (the service cannot read
+/// the user's own session dictionary). Every lock raises the epoch, so a lock
+/// undone between two reports is still seen.
+#[derive(Debug)]
+pub struct LockWatch {
+    state: std::sync::Arc<WatchState>,
+}
+
+impl LockWatch {
+    /// Starts watching this session. The state is read once before it
+    /// returns, so the first [`Self::report`] already says it.
+    #[must_use]
+    pub fn start() -> Self {
+        Self::start_with(screen_is_locked, WATCH_EVERY)
+    }
+
+    /// [`Self::start`], reading the lock with `sample` every `every`.
+    #[must_use]
+    pub fn start_with(sample: impl Fn() -> Option<bool> + Send + 'static, every: Duration) -> Self {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+        let state = std::sync::Arc::new(WatchState::default());
+        let observe = |state: &WatchState, read: Option<bool>| {
+            if let Some(locked) = read {
+                state.known.store(true, Release);
+                if !state.locked.swap(locked, AcqRel) && locked {
+                    state.epoch.fetch_add(1, AcqRel);
+                }
+            }
+        };
+        observe(&state, sample());
+        let shared = std::sync::Arc::clone(&state);
+        let _ = std::thread::Builder::new()
+            .name("lock-watch".to_owned())
+            .spawn(move || {
+                while !shared.stop.load(Acquire) {
+                    std::thread::sleep(every);
+                    observe(&shared, sample());
+                }
+            });
+        Self { state }
+    }
+
+    /// The report to send now (the first one is flagged `initial`), or `None`
+    /// while the window server has not said (nothing is reported then, and
+    /// the service starts no share).
+    #[must_use]
+    pub fn report(&self) -> Option<String> {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        self.state.known.load(Acquire).then(|| {
+            let initial = !self.state.reported.swap(true, AcqRel);
+            arcen_session::native_state::NativeStateReport::new(
+                self.state.locked.load(Acquire),
+                false,
+                initial,
+                self.state.epoch.load(Acquire),
+            )
+            .to_text()
+        })
+    }
+}
+
+impl Drop for LockWatch {
+    fn drop(&mut self) {
+        self.state
+            .stop
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 /// Whether this GUI session's screen is locked, or `None` when the window
 /// server does not say (no GUI session).
 #[must_use]

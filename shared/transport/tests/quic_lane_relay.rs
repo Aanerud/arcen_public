@@ -76,15 +76,17 @@ async fn session() -> Session {
     let policy = BoundedTransportPolicy::default();
     let server_id = server_identity();
     let client_id = client_identity();
-    let server_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(
-        build_server_rustls_config(&server_id, &client_id.cert_der),
-    )
+    let server_crypto = arcen_transport::quic::server_crypto(build_server_rustls_config(
+        &server_id,
+        &client_id.cert_der,
+    ))
     .unwrap();
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(server_crypto));
     server_config.transport_config(lane_transport_config_arc(&policy, LaneEndpoint::Pier));
-    let client_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(
-        build_client_rustls_config(&client_id, &server_id.cert_der),
-    )
+    let client_crypto = arcen_transport::quic::client_crypto(build_client_rustls_config(
+        &client_id,
+        &server_id.cert_der,
+    ))
     .unwrap();
     let mut client_config = quinn::ClientConfig::new(Arc::new(client_crypto));
     client_config.transport_config(lane_transport_config_arc(&policy, LaneEndpoint::Deck));

@@ -120,7 +120,7 @@ const CLIENT_PROOF_INTERVALS: u64 = 12;
 
 type DirectQuicSocket = crate::runtime::lanes::DeckLaneSocket;
 
-enum DirectSessionSocket {
+pub(super) enum DirectSessionSocket {
     Quic(DirectQuicSocket),
 }
 
@@ -136,6 +136,13 @@ impl DirectSessionSocket {
     fn record_local_stall(&self) {
         match self {
             Self::Quic(socket) => socket.record_local_stall(),
+        }
+    }
+
+    /// The SHA-256 of the certificate the peer presented, lowercase hex.
+    pub(super) fn peer_certificate_sha256(&self) -> Option<String> {
+        match self {
+            Self::Quic(socket) => socket.peer_certificate_sha256(),
         }
     }
 
@@ -568,6 +575,10 @@ pub struct ConnectOptions {
     /// the user, and a test tool told what to answer. Every other
     /// connection keeps the refusal it always had.
     pub account_switch: crate::account_switch::AccountSwitchMode,
+    /// Where to dial when it is not `host`: the address of the broker that
+    /// listed this machine (ADR 0034). `host` is then the TLS server name the
+    /// broker routes on and the machine's certificate is checked under.
+    pub broker_route: Option<crate::broker::BrokerRoute>,
 }
 
 impl fmt::Debug for ConnectOptions {
@@ -594,6 +605,7 @@ impl fmt::Debug for ConnectOptions {
             .field("display_refresh", &self.display_refresh)
             .field("canvas", &self.canvas)
             .field("account_switch", &self.account_switch)
+            .field("broker_route", &self.broker_route)
             .field("telemetry", &"<atomic counters>")
             .finish()
     }
@@ -643,6 +655,7 @@ impl ConnectOptions {
             display_refresh: self.display_refresh.clone(),
             services: Arc::clone(&self.services),
             account_switch: self.account_switch,
+            broker_route: self.broker_route.clone(),
         }
     }
 }
@@ -4422,7 +4435,7 @@ async fn run_session_correlated(
     }
 }
 
-async fn open_websocket(
+pub(super) async fn open_websocket(
     options: &ConnectOptions,
     status_tx: Option<&PeerEventSender>,
     session_log_id: &CorrelationId,
@@ -4496,9 +4509,15 @@ async fn open_quic_socket(
         });
     // The TLS configuration is built per attempt, below, so that each dialled
     // address captures into its own slot. Nothing shared is constructed here.
+    let (dial_host, dial_port) = options
+        .broker_route
+        .as_ref()
+        .map_or((options.host.as_str(), options.port), |route| {
+            (route.host.as_str(), route.port)
+        });
     let addresses = timeout(
         options.timeout,
-        tokio::net::lookup_host((options.host.as_str(), options.port)),
+        tokio::net::lookup_host((dial_host, dial_port)),
     )
     .await
     .map_err(|_| ConnectSmokeError::Timeout)?
@@ -4548,7 +4567,7 @@ async fn open_quic_socket(
             .quic_rustls_config(DIRECT_QUIC_ALPN_PROTOCOL)
             .map_err(ConnectSmokeError::Tls)
             .and_then(|rustls_config| {
-                quinn::crypto::rustls::QuicClientConfig::try_from(rustls_config).map_err(|error| {
+                arcen_transport::quic::client_crypto(rustls_config).map_err(|error| {
                     ConnectSmokeError::TransportUnavailable(format!(
                         "QUIC TLS configuration is unavailable: {error}"
                     ))
@@ -4912,6 +4931,13 @@ fn quic_connect_error(error: QuicTransportError) -> ConnectSmokeError {
     match error {
         QuicTransportError::Endpoint(error) => {
             ConnectSmokeError::WebSocket(WebSocketError::Io(error))
+        }
+        QuicTransportError::Connection(error)
+            if arcen_transport::quic::is_key_exchange_refusal(&error) =>
+        {
+            ConnectSmokeError::TransportUnavailable(
+                arcen_transport::tls::DECK_NEEDS_NEWER_PIER_MESSAGE.to_owned(),
+            )
         }
         QuicTransportError::Connection(error) => {
             let is_tls_error = matches!(
@@ -5684,9 +5710,26 @@ where
             &options.profile,
         ))?),
         cancellation,
-        close_receiver,
+        close_receiver.as_deref_mut(),
     )
     .await?;
+    // A session opened through a broker names the broker to the Pier (ADR
+    // 0036). A direct session sends nothing new.
+    if let Some(fingerprint) = options
+        .broker_route
+        .as_ref()
+        .and_then(|route| route.fingerprint.as_deref())
+    {
+        send_setup_message(
+            ws,
+            Message::Text(serde_json::to_string(
+                &arcen_protocol::broker_pairing::ViaBrokerMsg::new(fingerprint),
+            )?),
+            cancellation,
+            close_receiver,
+        )
+        .await?;
+    }
     Ok(())
 }
 
@@ -6236,7 +6279,7 @@ async fn clipboard_send_turn(
     Ok(())
 }
 
-fn fresh_session_log_id() -> Result<CorrelationId, ConnectSmokeError> {
+pub(super) fn fresh_session_log_id() -> Result<CorrelationId, ConnectSmokeError> {
     let mut bytes = [0_u8; 16];
     getrandom::getrandom(&mut bytes)
         .map_err(|error| ConnectSmokeError::Randomness(error.to_string()))?;
@@ -7075,7 +7118,7 @@ fn epoch_ms() -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-fn classify_disconnect(error: &ConnectSmokeError) -> SessionEnd {
+pub(super) fn classify_disconnect(error: &ConnectSmokeError) -> SessionEnd {
     classify_disconnect_at(error, Instant::now())
 }
 
@@ -7623,6 +7666,7 @@ mod tests {
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Off,
             usb_forward: crate::hid_devices::ForwardChoice::nothing(),
+            broker_route: None,
         }
     }
 
@@ -7781,6 +7825,7 @@ mod tests {
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Off,
             usb_forward: crate::hid_devices::ForwardChoice::nothing(),
+            broker_route: None,
         };
         let started = Instant::now();
         let error = match open_quic_socket(&options, None, None).await {
@@ -8768,12 +8813,13 @@ mod tests {
         let certificate = params.self_signed(&key_pair).unwrap();
         let certificate_der: CertificateDer<'static> = certificate.der().clone();
         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
-        let mut rustls_config = rustls::ServerConfig::builder()
+        let mut rustls_config = arcen_transport::tls::server_config_builder()
+            .expect("tls13 builder")
             .with_no_client_auth()
             .with_single_cert(vec![certificate_der.clone()], private_key)
             .unwrap();
         rustls_config.alpn_protocols = vec![DIRECT_QUIC_ALPN_PROTOCOL.to_vec()];
-        let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(rustls_config).unwrap();
+        let quic_crypto = arcen_transport::quic::server_crypto(rustls_config).unwrap();
         let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
         server_config.transport_config(lane_transport_config_arc(
             &BoundedTransportPolicy::default(),
@@ -8857,6 +8903,7 @@ mod tests {
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Off,
             usb_forward: crate::hid_devices::ForwardChoice::nothing(),
+            broker_route: None,
         };
         let mut ws = open_quic_socket(&options, None, None).await.unwrap();
         // `lane_attachment` is consumed by the socket, never seen here.
@@ -9330,6 +9377,7 @@ mod tests {
             resumed,
             error_code: None,
             session_setup_failed: false,
+            status_token: None,
         }
     }
 
@@ -10126,6 +10174,7 @@ mod tests {
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Off,
             usb_forward: crate::hid_devices::ForwardChoice::nothing(),
+            broker_route: None,
         };
         let debug = format!("{options:?}");
         assert!(debug.contains("<redacted>"));
@@ -10329,6 +10378,7 @@ mod tests {
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Off,
             usb_forward: crate::hid_devices::ForwardChoice::nothing(),
+            broker_route: None,
         };
         let auth = auth_response_with_metadata(AuthResponse::none(), &options);
         let hello =
@@ -10396,6 +10446,7 @@ mod tests {
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Off,
             usb_forward: crate::hid_devices::ForwardChoice::nothing(),
+            broker_route: None,
         };
         let hello =
             client_hello_with_metadata(&options, &CorrelationId::from_uuid_v4_bytes([0; 16]));
@@ -11310,13 +11361,13 @@ mod tests {
             let certificate_der: CertificateDer<'static> = certificate.der().clone();
             let private_key =
                 PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
-            let mut rustls_config = rustls::ServerConfig::builder()
+            let mut rustls_config = arcen_transport::tls::server_config_builder()
+                .expect("tls13 builder")
                 .with_no_client_auth()
                 .with_single_cert(vec![certificate_der.clone()], private_key)
                 .unwrap();
             rustls_config.alpn_protocols = vec![DIRECT_QUIC_ALPN_PROTOCOL.to_vec()];
-            let quic_crypto =
-                quinn::crypto::rustls::QuicServerConfig::try_from(rustls_config).unwrap();
+            let quic_crypto = arcen_transport::quic::server_crypto(rustls_config).unwrap();
             let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
             server_config.transport_config(lane_transport_config_arc(
                 &BoundedTransportPolicy::default(),
@@ -11459,6 +11510,7 @@ mod tests {
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Off,
             usb_forward: crate::hid_devices::ForwardChoice::nothing(),
+            broker_route: None,
         })
         .await
         .unwrap();
@@ -11722,6 +11774,7 @@ mod tests {
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Off,
             usb_forward: crate::hid_devices::ForwardChoice::nothing(),
+            broker_route: None,
         });
 
         let event = next_session_event(&mut handle).await;
@@ -11817,6 +11870,7 @@ mod tests {
                 canvas: crate::canvas::CanvasRequest::Unavailable,
                 account_switch: crate::account_switch::AccountSwitchMode::Off,
                 usb_forward: crate::hid_devices::ForwardChoice::nothing(),
+                broker_route: None,
             },
             "03".repeat(32),
         );
@@ -11950,6 +12004,7 @@ mod tests {
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Off,
             usb_forward: crate::hid_devices::ForwardChoice::nothing(),
+            broker_route: None,
         });
         let auth_request = next_session_event(&mut handle).await;
         match auth_request {
@@ -12032,6 +12087,7 @@ mod tests {
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Off,
             usb_forward: crate::hid_devices::ForwardChoice::nothing(),
+            broker_route: None,
         });
         assert!(matches!(
             next_session_event(&mut handle).await,
@@ -12097,6 +12153,7 @@ mod tests {
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Off,
             usb_forward: crate::hid_devices::ForwardChoice::nothing(),
+            broker_route: None,
         })
         .await
         .unwrap_err();
@@ -12170,6 +12227,7 @@ mod tests {
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Off,
             usb_forward: crate::hid_devices::ForwardChoice::nothing(),
+            broker_route: None,
         });
         let _ = next_session_event(&mut handle).await;
         handle
@@ -12363,6 +12421,7 @@ mod tests {
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Interactive,
             usb_forward: crate::hid_devices::ForwardChoice::nothing(),
+            broker_route: None,
         }
     }
 

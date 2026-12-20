@@ -855,6 +855,30 @@ macOS Pier (its virtual HID route ignores lock states, and Secure Event Input
 reads a posted key's string without Caps Lock) `unavailable`; clients leave
 it `unknown`.
 
+### A Pier's clock claim (additive, ADR 0035)
+
+`server_hello.clock` is present only when the Pier's `pier.json` names
+`time.ntp_server`:
+
+| Field | Type | Notes |
+|---|---|---|
+| `source` | string | `ntp`. Any other value is read as no claim. |
+| `server` | string | The configured server, as written (at most 255 bytes). |
+| `synced` | bool | The Pier's clock agreed with `server` within 50 ms at a check under three minutes old. |
+| `offset_ms` | number, optional | Server time minus the Pier's, at the last check; absent before the first. A `synced` claim without a finite `offset_ms` is malformed and read as no claim. |
+
+`health_stats.clock` (same shape) restates the claim in every health window.
+A receiver reads the hello's claim only until the first window arrives and
+only the windows' claim after that, treating one older than three minutes as
+out of date.
+
+Absent means "clock: none": no server named, or an older Pier. A receiver
+compares a frame's `timestamp_ms` (the Pier's wall clock in epoch
+milliseconds, ADR 0026) with its own clock only when both ends are `synced`
+against the same server (compared without case, trailing dot or `:123`); the
+figure's uncertainty is the two offsets added. The Pier never sets its clock.
+No frame header field is added.
+
 ### Host platform (additive)
 
 `ServerHelloMsg.platform` is the host's operating system: `"windows"`,
@@ -1193,6 +1217,82 @@ credential; logs and support bundles must not contain them. See
 
 ---
 
+### Paired-peer status (protocol v3, additive; ADR 0033)
+
+A peer that signed in once may hold a **status token** and ask the Pier whether
+it is free, before any sign-in. Additive and omitted when unused; no version
+bump and no new capability: a Pier that does not know the fields ignores them.
+
+| Message | Field/value | Contract |
+|---|---|---|
+| `AuthResponse` | `status_token_requested: bool = false` | Asks for a status token. Honoured only when the sign-in succeeds. |
+| `AuthResponse` | `purpose: "session" \| "pair"`, omitted for `session` | `pair` checks the credentials and issues a token and nothing else: no session slot is claimed, no desktop or display is touched, nobody is displaced. Display fields are ignored. |
+| `AuthResult` | `status_token: {token, valid_secs}` | The token: 64 lowercase hexadecimal characters (32 random bytes), and the seconds it stays valid (90 days). A secret: redacted in `Debug`, never logged. A pairing-only sign-in that cannot issue one answers `success: false`. |
+| `status_query` | `{type, token}` | The first record of a connection that stated the `status` purpose (below), on its control lane; sent at once, without waiting for the Pier's prompt. |
+| `status` | `{type, state: "ready" \| "in_use"}` | The whole answer to a valid query; the Pier then closes. |
+
+An unknown, expired, revoked or malformed token, a query without a token, and
+a Pier that cannot read its store all get the same thing: the connection is
+closed with no message. Every query is held for the same floor time (250 ms)
+before the reply or the close, so timing does not tell them apart. The answer
+never says who is signed in. "In use" is the Pier's admission decision
+(`SessionAdmissionRuntime::observe_use`), never a copy of it. A peer sends the
+token only after verifying the Pier's pinned certificate. A pairing that
+meets a disclaimer sends nothing until the caller supplies the exact text a
+person accepted.
+
+#### Connection purpose (additive; ADR 0033, ADR 0036)
+
+The control lane's opening preface (lane protocol v1, 36 bytes) carries a
+`flags` byte that was reserved and zero. It now states what the connection is
+for, before any prompt:
+
+| `flags` | Purpose | The Pier then accepts only |
+|---|---|---|
+| 0 | `session` (every earlier Deck wrote it) | the ordinary sign-in, `purpose` omitted or `session` |
+| 1 | `status` | `status_query`, then closes |
+| 2 | `pair` | a pairing-only sign-in (`AuthResponse.purpose: "pair"`); the Pier prompts first |
+| 3 | `broker_pair` | `broker_pair_begin` and its proof |
+| 4 | `share` | `share_attach` (ADR 0037), then only `share_keyframe_request` and `share_detach` |
+
+Any other value, and any non-zero value on a non-control lane, is refused as
+reserved. On a connection with a peer purpose anything else is closed with no
+word; a `purpose: "pair"` sign-in on a `session` connection is refused. A Pier
+serves a peer purpose before it attaches, starts or wakes anything for a
+session (the macOS service dispatches it itself). An earlier Pier refuses a
+non-zero flags byte, which the peer reads as no answer.
+
+---
+
+### Pairing on the first sign-in through a broker (additive; ADR 0036)
+
+A Pier and a broker pair automatically on the first successful sign-in that
+came through that broker. Additive; a Deck that did not come through a broker
+sends nothing new, and a Pier that does not know these messages ignores
+`via_broker` and closes a `broker_pair_begin` as it closes any other message
+that is not a sign-in answer.
+
+| Message | Direction, lane | Fields |
+|---|---|---|
+| `via_broker` | Deck → Pier, inside the session, control | `fingerprint`: 64 lowercase hexadecimal characters, the SHA-256 of the broker certificate's DER as the Deck pinned it at the broker's sign-in. Sent once, after the session is set up. The Pier records it as pending with the connection's source address and trusts nothing. |
+| `broker_pair_begin` | broker → Pier, control | `fingerprint`. The first record of a connection that stated the `broker_pair` purpose; sent at once, without waiting for the Pier's prompt (a Pier that prompts first has its prompt skipped). |
+| `broker_pair_challenge` | Pier → broker, control | `nonce`: 64 lowercase hexadecimal characters (32 random bytes), fresh for this connection. |
+| `broker_pair_proof` | broker → Pier, control | `certificate` (the DER, hexadecimal, at most 4096 bytes), `scheme` (the TLS `SignatureScheme` code point), `signature` (hexadecimal, at most 1024 bytes) over `"arcen-broker-pair-v1" 0x00 nonce 0x00 pier_identity`, `pier_identity` being the Pier's `spki-sha256:<hex>` identity of the key the broker dialled. |
+| `broker_paired` | Pier → broker, control | `status_token {token, valid_secs}` (ADR 0033). The Pier then closes. |
+
+The Pier answers `broker_pair_begin` only on a connection that stated the
+`broker_pair` purpose (below), and only when a pending fingerprint matches
+and the connection comes from the same source address the session came
+through, and only when no other broker is paired. In every other case, and for
+a bad proof, it closes with no message, after the same floor time as a status
+question (250 ms). The certificate's SHA-256 must equal the pending
+fingerprint and the signature must verify under that certificate's public key.
+A pending entry lives 10 minutes; a Pier holds at most 4, dropping the oldest.
+The first broker to complete pairing wins; the administrator's
+`paired-peers revoke-all` (or revoking the broker's token) frees the Pier.
+
+---
+
 ### Confirmed change of account (protocol v3, additive, capability-gated)
 
 A Deck whose account authenticated may find another account's session
@@ -1239,6 +1339,116 @@ attached, the same ownership epoch. A returning client, an expired, replayed
 or mismatched `offer_id`, a reply from another connection, or a Pier restart
 makes the offer void. The logout is the operating system's graceful one; it
 is never forced (`arcen_session::session_handover`).
+
+### Broker conversation (protocol v5, additive, capability-gated; ADR 0034)
+
+A broker is an Arcen endpoint a Deck signs in to once; it lists the machines
+the user may open. It is an ordinary QUIC connection (UDP 18444, the same TLS,
+the broker's certificate pinned on first use like a Pier's). Its
+`server_hello` carries `device_capabilities.broker_v1 = true`
+(`BROKER_V1_CAPABILITY`); a hello without it is not a broker and the Deck
+sends nothing.
+
+| Rust type | Wire `type` | Direction, lane | Fields |
+|---|---|---|---|
+| `BrokerSignInMsg` | `broker_sign_in` | Deck → broker, control | `username` (1..=256 bytes, no control characters), `password` (1..=1024 bytes). `Debug` redacts the password. |
+| `BrokerMachinesMsg` | `broker_machines` | broker → Deck, control | `machines`: at most 256 of `{id, name, server_name, status}`. `id` is 1..=64 bytes and unique in the list; `name` is 1..=128 bytes of printable text; `server_name` is a DNS name of at most 253 bytes; `status` is `ready`, `in_use` or `unreachable` (`#[serde(other)]`: a status a Deck does not know reads as `unreachable`). Sent after a sign-in and again whenever the set or a status changes; each list replaces the one before. |
+| `BrokerRefusedMsg` | `broker_refused` | broker → Deck, control | `reason` (1..=240 bytes, no control characters), in words a user can read. The broker closes the connection after it. |
+
+Opening a machine is not a message. The Deck dials the broker's address with
+TLS server name (SNI) set to the machine's `server_name`. The broker forwards
+that connection to the machine without decrypting it. The Deck then pins and
+checks the machine's own certificate under `server_name` exactly as on a
+direct connection, and signs in to the machine with the same username and
+password. A Pier changes nothing: it sees an ordinary Deck.
+
+A Deck that receives a list that fails `validate()`, or a `broker_machines`
+or `broker_refused` before it sent `broker_sign_in`, ends the conversation.
+Connect is offered for `ready` and `in_use` only.
+
+### Sharing one display through a paired broker (additive; ADR 0037)
+
+A Deck user in a session may share one display with people a paired broker
+serves. Additive: a Pier that does not know these messages never sends
+`share_available`, so no Deck shows a Share button for it, and it refuses
+`flags` = 4 as it refuses any unknown purpose. Nothing here changes what the
+operator's Deck receives.
+
+**Session, control lane (Deck ↔ Pier).**
+
+| Message | Direction | Fields |
+|---|---|---|
+| `share_available` | Pier → Deck | `available` (bool), optional `reason` (1..=240 bytes of printable text, only with `available: false`). True: show the Share button. False with a `reason`: show it disabled and say the reason. False without one: hide it. Sent after the session is set up, and again when the answer changes. |
+| `share_start` | Deck → Pier | `session_monitor_id` (1..=65535), a display the session is served. |
+| `share_started` | Pier → Deck | `share_id` (32 lowercase hexadecimal characters, 128 random bits, bound to the session, the monitor and the paired broker), `session_monitor_id`, optional `replay` (true only on a start the Pier says again to reconcile after lost texts; a Deck that knows the share ignores it, one that does not adopts it; absent otherwise). |
+| `share_refused` | Pier → Deck | `reason` (1..=240 bytes, in words), optional `session_monitor_id` (the display of the `share_start` it answers, 1.., so a Deck can match a late or replayed refusal to its own request; absent when the Pier cannot say, for example a refusal lost with the text queue or an unreadable request). |
+| `share_stop` | Deck → Pier | `share_id`. |
+| `share_ended` | Pier → Deck | `share_id`, `reason`: `stopped`, `signed_out`, `locked`, `disconnected`, `session_ended`, `monitor_left`, `blocked`, `broker_detached`, `broker_unpaired`. A reason a Deck does not know reads as `other`. |
+
+**Share connection (broker → Pier).** The broker dials the Pier with the
+`share` purpose. The first record is `share_attach {status_token, share_id}`.
+The Pier accepts only if, checked in this order, the token is the paired
+broker's valid ADR 0033 token, the connection comes from the address the
+session came from, `share_id` is live and no other connection is attached to
+it. Anything else is closed with no message after the 250 ms floor of ADR
+0033. After an accepted attach the Pier sends the ordinary `lane_attachment`
+grant (ADR 0014), so the connection's lanes work as a Deck's do, and then:
+
+- **Where the records ride.** On the media lanes the Pier opens, never on the
+  control lane (whose frames are bounded at 1 MiB): every picture and cursor
+  record (video access units, canvas operations, refinement, the cursor image
+  and position) on the **video** lane in the order the operator's lane accepted
+  them, audio on the **audio-output** lane. Each record is one length-prefixed
+  lane frame (at most 64 MiB on the video lane, so the largest legal key frame
+  or canvas reset fits; audio keeps its own, much smaller, frame bound); a Pier queues up to one such record plus 8 MiB per share before it
+  drops to the next key frame. `share_stats` stays on the control lane.
+
+- the display's own records (on the lanes above), byte for byte what the
+  operator's Deck receives for that monitor: the video access units (with their frame headers), canvas
+  operations, still-image refinement, the cursor position update, and the
+  session's audio, each as one binary record in the same framing as on the
+  operator's lanes. Nothing is decoded, converted or re-encoded;
+- `share_stats` once a second: `sent_records`, `sent_bytes`,
+  `dropped_to_key_frame` (times the share fell behind and dropped to the next
+  key frame), `dropped_records`, `queue_depth`, `skipping`.
+  The Pier sends the same record, with `share_id` (always present there), to
+  the Deck on the session control lane once a second while the share lives,
+  zeros until a broker attaches, so
+  the Deck can show one row per share. On the share connection `share_id` is
+  optional.
+
+**Which monitor, and what a share carries.** `session_monitor_id` of a share
+is the id the video, canvas and cursor-position records name. A session
+without `multi_monitor_v1` serves one stream whose records use 0; the wire
+forbids 0 as a session monitor id, so that stream is shared as session monitor
+**1** (`arcen_protocol::share::share_monitor_id`; the Pier and the Deck both
+map with it). Canvas operations and still-image refinement exist only for the
+primary display (a single stream), so a share of another display carries none.
+The latest cursor image (`0x50`) is sent first when a share attaches, and again
+when it resumes after dropping to a key frame, before any cursor position
+(`0x51`).
+
+The broker may send only `share_keyframe_request` and `share_detach` (text
+records of at most 4096 bytes); every other record, of any kind (binary, ping,
+pong, close or other text), closes the connection. A
+share starts at a key frame; after it falls behind, it resumes at one. A
+key-frame request is honoured at most once every 2 seconds per share and is
+coalesced with the operator's own requests.
+
+**Broker conversation (Deck ↔ broker, ADR 0034).**
+
+| Message | Direction | Fields |
+|---|---|---|
+| `broker_share_offer` | Deck → broker | `server_name` (the machine's, as listed), `share_id`, `display {session_monitor_id, name, width_px, height_px, codec, chroma, bit_depth, transfer?, primaries?, range?}` as the Deck received them. |
+| `broker_share_watcher` | broker → Deck | `share_id`, `watcher_id` (1..=64 bytes), `name` (1..=128 bytes). |
+| `broker_share_watcher_decision` | Deck → broker | `share_id`, `watcher_id`, `allow`. |
+| `broker_share_watcher_remove` | Deck → broker | `share_id`, `watcher_id`. |
+| `broker_share_end` | Deck → broker | `share_id`. |
+
+A Pier logs share start, attach, refusal (one reason token), end and its
+cause; never a token or a whole `share_id`.
+
+---
 
 ### QUIC lane preface v1 (dormant, ADR 0014)
 
@@ -1469,6 +1679,52 @@ legacy `common/session_fsm.py` contract.
 ---
 
 ## Changelog
+
+- **2026-12-19 — share records ride media lanes (additive)** — The records of
+  a share connection travel on the video lane (64 MiB frames) and the
+  audio-output lane (its own frame bound), not the 1 MiB control lane (`arcen_session::share_driver`, ADR
+  0037).
+
+- **2026-12-19 — sharing one display through a paired broker (additive)** —
+  Add the connection purpose `share` (`flags` = 4) and the messages
+  `share_available`, `share_start`, `share_started`, `share_refused`,
+  `share_stop`, `share_ended`, `share_attach`, `share_keyframe_request`,
+  `share_detach`, `share_stats` and the broker conversation's
+  `broker_share_offer`, `broker_share_watcher`,
+  `broker_share_watcher_decision`, `broker_share_watcher_remove` and
+  `broker_share_end` (`arcen_protocol::share`, ADR 0037). No
+  protocol-version bump.
+
+- **2026-12-18 — protocol v5 additive broker conversation** — Add the
+  `broker_v1` hello capability and `broker_sign_in`, `broker_machines` and
+  `broker_refused` (`arcen_protocol::broker`, ADR 0034). A machine is opened by
+  an SNI-routed dial of the broker's address, not by a message. No
+  protocol-version bump.
+
+- **2026-12-18 — a Pier's clock claim (additive)** — Add
+  `ServerHelloMsg.clock` (`source` `ntp`, `server`, `synced`, optional
+  `offset_ms`), omitted when the Pier's `pier.json` names no `time.ntp_server`
+  and from older Piers, and the same claim on `HealthStatsMsg.clock` in every
+  health window. No frame field changes: the header's `timestamp_ms`
+  (ADR 0026) is the Pier's wall clock. No version bump (ADR 0035).
+
+- **2026-12-18 — connection purpose (additive)** — The control preface's
+  reserved `flags` byte states the purpose (`session`, `status`, `pair`,
+  `broker_pair`) before any prompt; a Pier serves a peer purpose without
+  attaching anything (ADR 0033 item 11, ADR 0036). Zero is unchanged. No
+  version bump.
+
+- **2026-12-18 — pairing on the first sign-in through a broker (additive)** —
+  Add the messages `via_broker`, `broker_pair_begin`, `broker_pair_challenge`,
+  `broker_pair_proof` and `broker_paired` (ADR 0036). Nothing is sent unless a
+  Deck signed in through a broker. No version bump. Needs Shared/Architecture
+  and Release/Security review.
+
+- **2026-12-18 — paired-peer status (additive)** — Add
+  `AuthResponse.purpose` (`pair`), `AuthResponse.status_token_requested`,
+  `AuthResult.status_token` and the messages `status_query` and `status`
+  (ADR 0033). Nothing is sent unless a peer asks. No version bump. Needs
+  Shared/Architecture review.
 
 - **2026-12-14 — input revision 5** — Distinguish pixels from wheel
   fractions, negotiate gesture and button support, and require the same input

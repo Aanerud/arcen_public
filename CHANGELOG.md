@@ -6,6 +6,32 @@ All notable changes to Arcen are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.25.0] — 2026-12-20
+
+0.25.0 breaks compatibility. Update every Deck and Pier together. Every
+session's keys are now agreed with a post-quantum hybrid key exchange, and a
+Deck and a Pier from before 0.25.0 refuse each other and say why. This release
+also adds broker connections, display sharing through a paired broker, paired
+status with automatic pairing, an optional shared clock for frame age, and one
+C crypto library in a Deck.
+
+### Every Pier
+
+- Paired status: a Pier tells a peer it already trusts whether it is ready or in use, without a sign-in and without disturbing a running session. A peer pairs once, and `arcen-pier paired-peers` lists and revokes paired peers ([ADR 0033](docs/adr/0033-paired-peer-status.md)).
+- Automatic pairing: a Pier and a broker pair on the first sign-in through that broker, with no administrator step. One Pier pairs with one broker, and `paired-peers revoke-all` frees it ([ADR 0036](docs/adr/0036-pair-on-first-sign-in-through-a-broker.md)).
+
+### Every Pier and Deck
+
+- An optional shared clock: name an NTP server in `pier.json` (`time.ntp_server`) and in the Deck's `settings.json` (`ntp_server`), and Stream Statistics shows an encoder-output-to-decode latency estimate with its clock offsets. Without it, or with different servers, it says the clock is not shared. Neither side sets its clock. Off by default ([ADR 0035](docs/adr/0035-optional-ntp-server-and-a-shared-frame-clock.md)).
+- Post-quantum encrypted sessions: every session's keys are agreed with hybrid ML-KEM (X25519MLKEM768), and every stream is encrypted with 256-bit AES-GCM or ChaCha20. There is no classical-only fallback: a Deck and a Pier from before 0.25.0 refuse each other with a plain message, and Stream Statistics shows the negotiated key exchange ([ADR 0032](docs/adr/0032-post-quantum-key-exchange.md)).
+- A Deck and a Pier now build one C crypto library (aws-lc), except the Windows Pier's sign-in screen component.
+- Share a display: in a session opened through a paired broker, the Deck can share one display read-only with people the broker lets watch, and you approve each one. Nothing is re-encoded ([ADR 0037](docs/adr/0037-share-a-display-through-a-paired-broker.md)).
+
+### macOS Deck and Windows Deck
+
+- Broker connections: a Deck can connect to a broker you name, sign in once and list the machines it offers, then open a Pier through it. The Deck still pins each Pier's own certificate ([ADR 0034](docs/adr/0034-deck-broker-connections.md)).
+- Share Display…: when you opened a computer through your broker and it is paired with that computer, Connection ▸ Share Display… lets you pick one display to share. A note stays on screen while it is shared, with Stop sharing, and you allow or decline each person who asks to watch and can remove them. If an administrator has turned sharing off, the item is greyed and says so.
+
 ## [0.24.2] — 2026-12-17
 
 A fixes release. Scrolling, gestures and display colour now agree across every
@@ -3753,7 +3779,8 @@ exist.
   and SmartScreen prompts.
 - The macOS Pier, a Linux Deck and a Windows Deck do not exist yet.
 
-[Unreleased]: https://github.com/Aanerud/arcen_public/compare/v0.24.2...HEAD
+[Unreleased]: https://github.com/Aanerud/arcen_public/compare/v0.25.0...HEAD
+[0.25.0]: https://github.com/Aanerud/arcen_public/compare/v0.24.2...v0.25.0
 [0.24.2]: https://github.com/Aanerud/arcen_public/compare/v0.24.1...v0.24.2
 [0.24.1]: https://github.com/Aanerud/arcen_public/compare/v0.24.0...v0.24.1
 [0.24.0]: https://github.com/Aanerud/arcen_public/compare/v0.23.2...v0.24.0

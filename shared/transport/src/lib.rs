@@ -20,6 +20,9 @@ pub mod cert_publication;
 pub mod cert_store;
 pub mod cert_transaction;
 pub mod host_material;
+#[cfg(feature = "test-support")]
+pub mod initial_sni;
+pub mod key_proof;
 pub mod lanes;
 pub mod liveness;
 pub mod path_signal;

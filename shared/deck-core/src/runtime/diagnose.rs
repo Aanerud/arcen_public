@@ -413,13 +413,30 @@ async fn udp_probe(address: SocketAddr) -> UdpProbe {
     }
 }
 
-struct Dial {
-    outcome: HandshakeOutcome,
-    capture: Option<DiagnosticCapture>,
-    socket: Option<DeckLaneSocket>,
+pub(crate) struct Dial {
+    pub(crate) outcome: HandshakeOutcome,
+    pub(crate) capture: Option<DiagnosticCapture>,
+    pub(crate) socket: Option<DeckLaneSocket>,
 }
 
-async fn dial(address: SocketAddr, request: &DiagnoseRequest, budget: Duration) -> Dial {
+pub(crate) async fn dial(address: SocketAddr, request: &DiagnoseRequest, budget: Duration) -> Dial {
+    dial_for(
+        address,
+        request,
+        budget,
+        arcen_protocol::lanes::LanePurpose::Session,
+    )
+    .await
+}
+
+/// [`dial`] for a connection with `purpose`, stated in the control lane's
+/// preface before anything else (ADR 0033, ADR 0036).
+pub(crate) async fn dial_for(
+    address: SocketAddr,
+    request: &DiagnoseRequest,
+    budget: Duration,
+    purpose: arcen_protocol::lanes::LanePurpose,
+) -> Dial {
     let failed = |detail: String| Dial {
         outcome: HandshakeOutcome::Failed { detail },
         capture: None,
@@ -432,7 +449,7 @@ async fn dial(address: SocketAddr, request: &DiagnoseRequest, budget: Duration) 
         Ok(config) => config,
         Err(error) => return failed(error.to_string()),
     };
-    let crypto = match quinn::crypto::rustls::QuicClientConfig::try_from(rustls_config) {
+    let crypto = match arcen_transport::quic::client_crypto(rustls_config) {
         Ok(crypto) => crypto,
         Err(error) => return failed(format!("QUIC TLS configuration is unavailable: {error}")),
     };
@@ -460,7 +477,7 @@ async fn dial(address: SocketAddr, request: &DiagnoseRequest, budget: Duration) 
                 remote_addr: address,
                 server_name: request.target.host.as_str(),
             },
-            LaneRuntimeConfig::new(arcen_protocol::lanes::LaneEndpoint::Deck),
+            LaneRuntimeConfig::new(arcen_protocol::lanes::LaneEndpoint::Deck).with_purpose(purpose),
         ),
     )
     .await;
@@ -637,12 +654,13 @@ mod tests {
         let certificate = params.self_signed(&key_pair).unwrap();
         let certificate_der: CertificateDer<'static> = certificate.der().clone();
         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
-        let mut rustls_config = rustls::ServerConfig::builder()
+        let mut rustls_config = arcen_transport::tls::server_config_builder()
+            .expect("tls13 builder")
             .with_no_client_auth()
             .with_single_cert(vec![certificate_der.clone()], private_key)
             .unwrap();
         rustls_config.alpn_protocols = vec![DIRECT_QUIC_ALPN_PROTOCOL.to_vec()];
-        let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(rustls_config).unwrap();
+        let crypto = arcen_transport::quic::server_crypto(rustls_config).unwrap();
         let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
         server_config.transport_config(lane_transport_config_arc(
             &BoundedTransportPolicy::default(),

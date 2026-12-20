@@ -39,6 +39,7 @@ mod region_activity;
 mod region_frame;
 mod region_negotiation;
 pub mod session_plan;
+pub mod share_fanout;
 pub mod stats_overlay;
 pub mod test_pattern;
 pub mod timeline;

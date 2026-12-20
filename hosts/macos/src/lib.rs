@@ -96,6 +96,8 @@ pub mod screen_lock;
 pub mod service;
 #[cfg(target_os = "macos")]
 pub mod session;
+#[cfg(target_os = "macos")]
+pub mod share;
 pub mod sign_in_grant;
 #[cfg(target_os = "macos")]
 pub mod stream;
@@ -508,6 +510,8 @@ pub fn default_config() -> PierFileConfig {
         wayland: arcen_session::pier_config::WaylandConfig::default(),
         usb: arcen_session::pier_config::UsbConfig::default(),
         privacy: arcen_session::pier_config::PrivacyConfig::default(),
+        time: arcen_session::pier_config::TimeConfig::default(),
+        sharing: arcen_session::pier_config::SharingPolicy::default(),
         platform: MacOsPlatformConfig::default(),
     }
 }

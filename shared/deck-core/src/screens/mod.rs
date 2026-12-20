@@ -15,6 +15,7 @@
 
 pub mod about;
 pub mod account_switch;
+pub mod broker;
 pub mod certificate;
 pub mod colour_check;
 pub mod connecting;
@@ -34,6 +35,7 @@ pub mod menu;
 pub mod profile;
 pub mod reconnect;
 pub mod settings;
+pub mod share;
 pub mod sign_in;
 pub mod statistics;
 pub mod support_bundle;

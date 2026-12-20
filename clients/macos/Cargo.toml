@@ -3,7 +3,7 @@
 
 [package]
 name = "arcen-deck-macos"
-version = "0.24.2"
+version = "0.25.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Arcen Deck — the macOS QUIC client (egui + VideoToolbox)."
@@ -87,7 +87,7 @@ tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync",
 tracing = "0.1"
 tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "registry", "std"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 rustls-native-certs = "0.8"
 rustls-pemfile = "2"
 rustls-pki-types = "1"
@@ -140,4 +140,4 @@ winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 # The shared canvas corpus the Metal canvas executor is tested against, and
 # the sized synthetic bitstreams the decoder's budget tests use.
 arcen-media = { workspace = true, features = ["canvas-corpus", "bitstream-fixtures"] }
-rcgen = "0.14.8"
+rcgen = { workspace = true }

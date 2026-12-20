@@ -14,6 +14,17 @@
   "consumers": [
     {
       "package": "arcen-deck-core",
+      "dependency_kind": "dev",
+      "contracts": [
+        "key_proof",
+        "quic"
+      ],
+      "features": [
+        "test-support"
+      ]
+    },
+    {
+      "package": "arcen-deck-core",
       "dependency_kind": "normal",
       "contracts": [
         "quic",
@@ -191,6 +202,21 @@
           "build_profiles": ["linux-pier-installer"],
           "validation": ["linux-pier-installer-build"],
           "owner": "Linux Host"
+        }
+      ]
+    },
+    {
+      "package": "arcen-pier-macos",
+      "dependency_kind": "dev",
+      "contracts": ["tls"],
+      "features": ["test-support"],
+      "paths": [
+        {
+          "id": "macos-pier-handshake-test",
+          "entry_points": ["hosts/macos/src/net.rs"],
+          "build_profiles": ["macos-pier"],
+          "validation": ["macos-pier-test"],
+          "owner": "macOS Host"
         }
       ]
     },
@@ -476,7 +502,10 @@
       "dependency_kind": "normal",
       "contracts": ["crate"],
       "optional": true,
-      "enabled_by": ["resume-registry"]
+      "enabled_by": ["paired-status", "resume-registry", "share-driver"],
+      "forwarded_features": {
+        "share-driver": ["quic"]
+      }
     }
   ]
 }

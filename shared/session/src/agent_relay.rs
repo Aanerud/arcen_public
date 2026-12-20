@@ -168,6 +168,12 @@ pub enum ServiceMessage {
         /// What is left of the hand-over's guard, in milliseconds.
         time_left_ms: u64,
     },
+    /// Sent to a *parked* agent when a paired peer asks whether the Pier is
+    /// in use (ADR 0033): answer with [`AgentMessage::UseAnswer`], read from
+    /// the agent's own `SessionAdmissionRuntime::observe_use`, and park
+    /// again. Nothing is claimed or changed. Old agents end the parking
+    /// connection on it, which the service reads as no answer.
+    UseQuery,
     /// The registration was refused; the service closes the connection.
     Refused {
         /// Why, in words an operator can act on.
@@ -209,13 +215,14 @@ pub enum ServiceMessage {
 
 impl ServiceMessage {
     /// Every `type` this enum is tagged with.
-    pub const TYPES: [&'static str; 10] = [
+    pub const TYPES: [&'static str; 11] = [
         "registered",
         "attach",
         "path_signal",
         "video_released",
         "sign_out",
         "hold_sign_in",
+        "use_query",
         "refused",
         "incumbent_proof",
         "prove_identity",
@@ -289,6 +296,13 @@ pub enum AgentMessage {
     GrantChallenge {
         /// [`IdentityNonce::to_hex`] of the challenge.
         nonce: String,
+    },
+    /// The answer to [`ServiceMessage::UseQuery`]: whether a stranger's claim
+    /// of the agent's session slot would find it held
+    /// (`PierUse::InUse`). Never says by whom.
+    UseAnswer {
+        /// The agent's slot is held, or cannot be read.
+        in_use: bool,
     },
     /// Sent on every health tick while the agent streams, to the service
     /// only: the state the attached session has committed
@@ -666,6 +680,20 @@ mod tests {
             assert_eq!(
                 serde_json::from_str::<AgentMessage>(&text).expect("decode"),
                 AgentMessage::CommittedHealth { committed }
+            );
+        }
+    }
+
+    #[test]
+    fn the_use_question_and_answer_round_trip() {
+        let query = serde_json::to_string(&ServiceMessage::UseQuery).expect("encode");
+        assert_eq!(query, r#"{"type":"use_query"}"#);
+        assert!(ServiceMessage::is_service_type("use_query"));
+        for in_use in [false, true] {
+            let text = serde_json::to_string(&AgentMessage::UseAnswer { in_use }).expect("encode");
+            assert_eq!(
+                serde_json::from_str::<AgentMessage>(&text).expect("decode"),
+                AgentMessage::UseAnswer { in_use }
             );
         }
     }

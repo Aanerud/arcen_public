@@ -392,6 +392,7 @@ mod tests {
             canvas: crate::canvas::CanvasRequest::Unavailable,
             account_switch: crate::account_switch::AccountSwitchMode::Off,
             usb_forward: crate::hid_devices::ForwardChoice::nothing(),
+            broker_route: None,
         }
     }
 

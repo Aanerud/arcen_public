@@ -14,6 +14,7 @@
 //! - [`wire`]     — binary media framing (video/audio headers) + [`wire::PROTOCOL_VERSION`].
 //! - [`messages`] — JSON control messages (hellos, auth, health, input, …).
 //! - [`fsm`]      — client + server session state-machine contract.
+//! - [`broker`]   — the broker conversation (ADR 0034).
 //! - [`auth`]     — SHA-256 challenge/response (`hash_password`, `generate_challenge`).
 //! - [`lanes`]    — QUIC lane roles and the bounded lane preface (lane protocol v1).
 //! - [`cursor`]   — the `CursorUpdate` host cursor image record.
@@ -29,10 +30,13 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod broker;
+pub mod broker_pairing;
 pub mod build_identity;
 mod bytes;
 pub mod canvas;
 pub mod clipboard;
+pub mod clock;
 pub mod cursor;
 pub mod cursor_position;
 pub mod fsm;
@@ -40,9 +44,11 @@ pub mod keys;
 pub mod lanes;
 pub mod messages;
 mod multi_monitor;
+pub mod paired_status;
 pub mod refine;
 mod region_input;
 pub mod served_layout;
+pub mod share;
 pub mod usb_component;
 pub mod wire;
 

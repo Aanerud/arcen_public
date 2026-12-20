@@ -18,7 +18,7 @@ fn main() -> ExitCode {
     }
     if wants_general_help(&args) {
         println!(
-            "Usage: arcen-pier-macos [--config PATH] [daemon|agent|serve|install-service|uninstall-service|validate-config|inventory|diagnose displays [--json]|permissions|diagnostics|probe-media|probe-input|probe-keyboard|probe-keymap|probe-clipboard|probe-cursor|probe-desk-privacy|probe-modes|probe-scroll|probe-audio|probe-microphone|register-audio-consent|core-audio-ready|request-permissions|new-host-cert|support-bundle]"
+            "Usage: arcen-pier-macos [--config PATH] [daemon|agent|serve|install-service|uninstall-service|validate-config|inventory|diagnose displays [--json]|permissions|diagnostics|probe-media|probe-input|probe-keyboard|probe-keymap|probe-clipboard|probe-cursor|probe-desk-privacy|probe-modes|probe-scroll|probe-audio|probe-microphone|register-audio-consent|core-audio-ready|request-permissions|new-host-cert|paired-peers [--directory DIR] list|revoke ID|revoke-all|support-bundle]"
         );
         return ExitCode::SUCCESS;
     }
@@ -192,6 +192,18 @@ fn main() -> ExitCode {
     }
     if command == "new-host-cert" {
         return run_host_cert(&support_args);
+    }
+    if command == "paired-peers" {
+        return match run_paired_peers(&support_args) {
+            Ok(text) => {
+                println!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("paired-peers: {error}");
+                ExitCode::FAILURE
+            }
+        };
     }
     if command == "probe-keyboard" {
         return match arcen_pier_macos::input::probe_keyboard() {
@@ -1619,9 +1631,25 @@ fn run_daemon(arguments: &[String], config_path: &std::path::Path) -> ExitCode {
              accounts and gives their agents a grant instead"
         );
     }
+    // The administrator's `sharing` key (ADR 0037) is read again while a
+    // session is served, so blocking it ends the shares that are live.
+    let sharing_path = config_path.to_path_buf();
+    let sharing_source: arcen_pier_macos::share::PolicySource = std::sync::Arc::new(move || {
+        arcen_pier_macos::load_config(&sharing_path)
+            .ok()
+            .map(|(config, _)| config.sharing)
+    });
+    let paired = std::sync::Arc::new(
+        arcen_pier_macos::relay::PairedPeers::new(
+            std::sync::Arc::clone(&tls),
+            options.directory.clone(),
+        )
+        .with_sharing(host_setup.file_config.sharing, Some(sharing_source)),
+    );
     let code = runtime.block_on(daemon_loop(
         config,
         tls,
+        paired,
         host,
         port,
         host_setup.telemetry,
@@ -1663,6 +1691,7 @@ async fn daemon_stop_requested(signal: &mut Option<tokio::signal::unix::Signal>)
 async fn daemon_loop(
     config: quinn::ServerConfig,
     tls: std::sync::Arc<arcen_pier_macos::tls_material::TlsLifecycle>,
+    paired: std::sync::Arc<arcen_pier_macos::relay::PairedPeers>,
     host: String,
     port: u16,
     telemetry: arcen_pier_macos::observability::HostTelemetry,
@@ -1796,7 +1825,7 @@ async fn daemon_loop(
     }
 
     tokio::select! {
-        code = serve_decks(&listener, &registry, refine_allowed, checks_sign_in) => code,
+        code = serve_decks(&listener, &registry, &paired, refine_allowed, checks_sign_in) => code,
         () = daemon_stop_requested(&mut stop_signal) => {
             // A Deck's session lives in its agent, which locks the desk when
             // the relay goes: the service ends no session and waits for none.
@@ -1841,6 +1870,7 @@ fn watch_tls(
 async fn serve_decks(
     listener: &arcen_pier_macos::net::Listener,
     registry: &std::sync::Arc<arcen_pier_macos::relay::AgentRegistry>,
+    paired: &std::sync::Arc<arcen_pier_macos::relay::PairedPeers>,
     refine_allowed: bool,
     checks_sign_in: bool,
 ) -> ExitCode {
@@ -1886,6 +1916,7 @@ async fn serve_decks(
             };
         let relays = std::sync::Arc::clone(&relays);
         let registry = std::sync::Arc::clone(registry);
+        let paired = std::sync::Arc::clone(paired);
         tokio::spawn(async move {
             let admitted = arcen_pier_macos::net::Listener::admit(
                 incoming,
@@ -1901,8 +1932,16 @@ async fn serve_decks(
             // and per address, so a silent peer holds one sign-in slot rather
             // than the whole host.
             match relays.try_enter(peer.ip()) {
+                Ok(held)
+                    if deck.lanes().peer_purpose()
+                        == Some(arcen_protocol::lanes::LanePurpose::Share) =>
+                {
+                    // The place covers the attach check only (ADR 0037).
+                    arcen_pier_macos::relay::serve_share_admitted(deck, &paired, peer.ip(), held)
+                        .await;
+                }
                 Ok(held) => {
-                    relay_one(deck, peer, registry, refine_allowed, checks_sign_in).await;
+                    relay_one(deck, peer, registry, paired, refine_allowed, checks_sign_in).await;
                     drop(held);
                 }
                 Err(refusal) => {
@@ -1951,9 +1990,26 @@ async fn relay_one(
     mut deck: arcen_transport::quic::SessionLaneSocket,
     peer: std::net::SocketAddr,
     registry: std::sync::Arc<arcen_pier_macos::relay::AgentRegistry>,
+    paired: std::sync::Arc<arcen_pier_macos::relay::PairedPeers>,
     refine_allowed: bool,
     checks_sign_in: bool,
 ) {
+    // A peer that stated a purpose in its opening preface (a status question,
+    // a pairing, a broker's proof) is served here, before any agent is
+    // attached, started or woken (ADR 0033, ADR 0036). An ordinary Deck states
+    // none: this returns at once, with no read and no timer.
+    let purpose = deck.lanes().peer_purpose().unwrap_or_default();
+    if arcen_pier_macos::relay::serve_peer_purpose(
+        &mut deck,
+        &(std::sync::Arc::clone(&paired), checks_sign_in),
+        &registry,
+        peer.ip(),
+        purpose,
+    )
+    .await
+    {
+        return;
+    }
     let mut connection = None;
     let mut replay = None;
     loop {
@@ -2036,6 +2092,7 @@ async fn relay_one(
             // The agent was told the service checks this sign-in: the gate
             // must, and a proved other account goes to the hand-over here.
             .checking(agent_checks, true)
+            .paired(std::sync::Arc::clone(&paired), checks_sign_in)
             .replayed(replay.is_some()),
         );
         let sign_in = gate
@@ -2754,6 +2811,13 @@ async fn agent_slot(
                         "the service was not told about the streamed sign-in's hand-over"
                     );
                 }
+            }
+            // A paired peer asked whether the Pier is in use: read it from
+            // this agent's own admission, answer, and park again.
+            Err(arcen_pier_macos::relay::RelayError::UseQuery(request)) => {
+                let in_use =
+                    admission.observe_use() == arcen_session::session_admission::PierUse::InUse;
+                let _ = request.answer(in_use).await;
             }
             // The service is another install's (an upgrade in progress):
             // retrying this program can never register, so the agent exits
@@ -6360,6 +6424,30 @@ async fn serve_loop(
     }
 }
 
+/// `arcen-pier-macos paired-peers [--directory DIR] list | revoke <id> |
+/// revoke-all`, on the installed certificate's identity, without starting
+/// the service.
+fn run_paired_peers(arguments: &[String]) -> Result<String, String> {
+    let (directory, rest) = match arguments {
+        [flag, value, rest @ ..] if flag == "--directory" => {
+            (std::path::PathBuf::from(value), rest)
+        }
+        rest => (
+            std::path::PathBuf::from(arcen_pier_macos::service::TLS_DIRECTORY),
+            rest,
+        ),
+    };
+    let paths = arcen_pier_macos::host_cert::MaterialPaths::in_directory(&directory);
+    let identity = arcen_pier_macos::tls_material::load(&paths.certificate, &paths.key)
+        .and_then(|material| material.host_identity())
+        .map_err(|error| format!("the Pier's certificate cannot be read: {error}"))?;
+    arcen_session::paired_status::run_admin(
+        &arcen_session::paired_status::PairedPeerBook::in_directory(&directory, identity.as_str()),
+        rest,
+        arcen_session::paired_status::epoch_secs(),
+    )
+}
+
 /// Runs `new-host-cert`, matching the Linux host's flag vocabulary so the same
 /// runbook works on either platform.
 fn run_host_cert(arguments: &[String]) -> ExitCode {
@@ -6618,6 +6706,7 @@ fn parse_args(args: &[String]) -> Result<(&str, PathBuf, Vec<String>), String> {
                 | "register-audio-consent"
                 | "hid-injector"
         ) || command == "probe-desk-privacy"
+            || command == "paired-peers"
             || command == "probe-microphone"
             || command == "diagnose"
             || command == "probe-cursor"
@@ -6654,6 +6743,7 @@ fn parse_args(args: &[String]) -> Result<(&str, PathBuf, Vec<String>), String> {
             "probe-clipboard" => command = "probe-clipboard",
             "probe-keyboard" => command = "probe-keyboard",
             "new-host-cert" => command = "new-host-cert",
+            "paired-peers" => command = "paired-peers",
             "serve" => command = "serve",
             "daemon" => command = "daemon",
             "agent" => command = "agent",

@@ -60,7 +60,7 @@ arcen-keel = { workspace = true }
 arcen-media = { workspace = true, features = ["audio-opus"] }
 arcen-outputs.workspace = true
 arcen-protocol = { path = "../../shared/protocol", default-features = false }
-arcen-session.workspace = true
+arcen-session = { workspace = true, features = ["paired-status", "share-driver"] }
 arcen-telemetry.workspace = true
 arcen-usb-bridge.workspace = true
 # `issuer`: the shared certificate issuer behind `new-host-cert`.
@@ -70,7 +70,7 @@ getrandom.workspace = true
 mach2.workspace = true
 libc = "0.2"
 quinn.workspace = true
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 rustls-pki-types = "1"
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time", "signal"] }
 tokio-tungstenite = { version = "0.24", default-features = false }
@@ -106,7 +106,8 @@ objc2-screen-capture-kit = { version = "0.3.2", default-features = false, featur
 videotoolbox = { version = "0.18.1", features = ["async"] }
 
 [dev-dependencies]
-rcgen = "=0.14.8"
+arcen-transport = { workspace = true, features = ["test-support"] }
+rcgen = { workspace = true }
 rustls-pemfile = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "test-util"] }
 

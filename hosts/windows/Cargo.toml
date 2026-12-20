@@ -3,7 +3,7 @@
 
 [package]
 name = "arcen-pier-windows"
-version = "0.24.2"
+version = "0.25.0"
 edition = "2021"
 description = "Arcen Pier (Windows) — native Rust QUIC host with LogonUser auth, WTS session attachment, SendInput injection, and DXGI/WGC->NVENC capture."
 publish.workspace = true
@@ -27,7 +27,7 @@ usb-forward-lab = []
 
 [dependencies]
 futures-util = "0.3"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2.workspace = true
@@ -37,7 +37,7 @@ arcen-media = { workspace = true, features = ["audio-opus"] }
 arcen-input.workspace = true
 arcen-usb-bridge.workspace = true
 arcen-iddcx-provider.workspace = true
-arcen-session = { workspace = true, features = ["resume-registry"] }
+arcen-session = { workspace = true, features = ["resume-registry", "paired-status", "share-driver"] }
 arcen-identity.workspace = true
 arcen-telemetry.workspace = true
 arcen-observability = { workspace = true, features = ["support-bundle"] }
@@ -114,4 +114,6 @@ windows = { version = "0.58", features = [
 quick-xml = "=0.37.5"
 
 [dev-dependencies]
-rcgen = "=0.14.8"
+rcgen = { workspace = true }
+# The loopback broker double (ADR 0037 tests): a real QUIC share connection.
+arcen-deck-core = { workspace = true, features = ["test-support"] }

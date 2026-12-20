@@ -54,6 +54,7 @@
 
 pub mod about;
 pub mod account_switch;
+pub mod broker;
 pub mod canvas;
 pub mod client_os;
 pub mod client_telemetry;
@@ -72,6 +73,7 @@ pub mod display_follow;
 pub mod display_note;
 #[cfg(feature = "doc-shots")]
 pub mod doc_shots;
+pub mod frame_clock;
 pub mod hid_devices;
 pub mod input;
 pub mod installed_copies;
@@ -96,6 +98,7 @@ pub mod services;
 pub mod session_devices;
 pub mod session_truth;
 pub mod settings;
+pub mod share;
 pub mod sign_in;
 pub mod smoke_contract;
 pub mod support_bundle;

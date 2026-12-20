@@ -1763,6 +1763,100 @@ Protect that console on the platform,
 with its console access permissions, or with a virtual GPU profile that has no
 console display.
 
+### Shared clock and encoder-to-decode latency (`time.ntp_server`)
+
+Every frame a Pier sends carries the Pier's wall-clock time in its header
+(`timestamp_ms`, [ADR 0026](../adr/0026-one-timeline-for-every-monitor.md)).
+Against a Deck's own clock that is a latency only if the two clocks agree. A
+Deck already estimates the difference from the health ping, which is good
+enough for the multi-monitor timeline but assumes a symmetric path and holds
+for one connection only. Naming one NTP server on both ends replaces the
+estimate with a stated fact: both clocks agree with the same reference.
+
+```json
+{ "time": { "ntp_server": "time.example.internal" } }
+```
+
+- **Off by default.** Without `time.ntp_server` nothing is checked, the hello
+  carries no `clock`, and the session behaves as it always did.
+- **The Pier never sets its clock.** Keep the machine's own time service
+  (chrony, `systemd-timesyncd`, Windows Time, `timed`) pointed at the same
+  server; Arcen only checks the result. The check is one SNTP exchange on UDP
+  123 to the named server every minute, so that port must be reachable from the
+  Pier. It works the same on Linux, Windows and macOS.
+- **What "synced" means.** The last check got a valid reply from a server that
+  reports itself synchronised (stratum 1 to 15, not an alarm or a
+  kiss-o'-death reply), the Pier's clock was within 50 ms of it, and the check
+  is under three minutes old. A server that goes quiet makes the Pier report
+  `synced: false` within three minutes. `offset_ms` is the server's time minus
+  the Pier's at the last check.
+- **On the Deck.** Add `"ntp_server": "time.example.internal"` to the Deck's
+  `settings.json` (read when the Deck starts). When the Pier and the Deck both
+  report `synced` against the same server (names compare without case, a
+  trailing dot or the default port), Stream Statistics shows
+  `Encoder output to decode: 41 ms (estimate; clock offsets 4 ms; shared clock
+  time.example.internal)`. It is an estimate: the offsets are the two ends'
+  measured distances from the server, added, and are not an error bound,
+  because each came from a round trip that assumes the two directions take
+  equally long. Otherwise it shows
+  `Encoder output to decode: clock not shared` and the reason: the Pier names no
+  server, a clock is not synchronised, or the servers differ. A Deck that names
+  no server shows no such row. An older Pier says nothing about its clock and
+  reads as "names no time server". The Pier restates its clock state in every
+  health window (about every five seconds), so a server that becomes
+  unreachable turns the row to "not shared" within the Pier's three-minute
+  validity, not at the end of the session.
+- **What the figure measures.** From the moment the Pier stamps the frame (when
+  it receives it from its encoder) to the moment this Deck's decoder finishes
+  it. It is not capture-to-display: the time the encoder spent before the stamp,
+  and the presenter and the display after the decoder, are not in it, so a
+  camera reading at the glass will be higher. A claim, and the figure, expire:
+  a Pier claim older than three minutes (from the hello, or from the last health
+  window) reads as out of date, and if decoding stops the figure disappears
+  after three seconds instead of staying on screen.
+
+### Sharing a display (Linux Pier)
+
+The rules of sharing (one share per display, the `sharing` key, what the Deck
+shows, what a broker may do, the log events) are
+[the same on every Pier](#sharing-a-display-through-the-paired-broker-every-pier)
+and are not repeated here. What is particular to the Linux Pier:
+
+```json
+{ "sharing": "allowed" }
+```
+
+- **The key is read by the Pier's own loader.** Every two seconds a thread of its
+  own loads `pier.json` through the loader the Pier starts with, so a document the
+  Pier would refuse (not JSON, an unknown key, an unknown `sharing` token) leaves
+  the last valid policy in force. Nothing on the session's lanes reads a file.
+- **The lock is logind's.** The Pier reads `LockedHint` of the logind session the
+  Deck is bound to (a joined console, or a desktop Arcen created through logind;
+  X11 or Wayland), from two sources on tasks of their own. The first subscribes
+  to the session object's `org.freedesktop.DBus.Properties.PropertiesChanged`
+  signals before it reads `LockedHint` once, and takes the value from each
+  signal's own payload (rereading it only when a signal merely invalidates it),
+  so a lock and an unlock between two reads are both seen, in order. When that
+  stream ends or logind cannot be reached the shares end with `locked` (a lock
+  may have come and gone unheard), starts are refused, and it is tried again
+  after five seconds; only a reading taken after the new subscription re-arms.
+  The second reads `LockedHint` every two seconds; a read that an event
+  overtook is dropped, never applied over it, and while the first source is
+  configured a poll alone never opens the start gate. This runs whether or not a
+  share is live. No share starts until logind has answered once (no answer is
+  unknown, never unlocked), and the Deck's own stream never waits for it. A lock
+  ends the shares with `locked`, the session goes on, and nothing starts until
+  the desktop is unlocked. A sign-out of the joined
+  session ends them with `signed_out`; the Deck leaving ends them with
+  `disconnected` (the console is then locked as always); a display whose capture
+  ends ends its share with `monitor_left`.
+- **A single stream without `multi_monitor_v1` is display 1.**
+- **Key frames.** A share's need for a key frame is asked of the display's
+  encoder through the same arbitration as the Deck's own requests: a request
+  already waiting for its key frame serves the other, so one request reaches the
+  encoder whichever came first. The Deck's own request is never held back: one
+  that finds a share's older than a quarter of a second is sent.
+
 ### Automatic Deck policy and administrator overrides
 
 Production Deck users choose one complete streaming preset: **Auto**, **Speed**,
@@ -2206,7 +2300,7 @@ added, which reported only `1066/4` from the service control manager.
 
 ## 5. TLS
 
-Pier uses an operator-managed PEM for direct QUIC. It never issues, fetches, renews, or rotates certificates at runtime. QUIC always uses TLS 1.3. The shared rustls/ring cipher list is the nine suites listed in the configuration section. Disabling every usable suite fails startup.
+Pier uses an operator-managed PEM for direct QUIC. It never issues, fetches, renews, or rotates certificates at runtime. QUIC always uses TLS 1.3. The shared rustls/aws-lc-rs posture offers two 256-bit TLS 1.3 suites and the X25519MLKEM768 key exchange (ADR 0032); the configuration section lists the nine names `tls.disabled_cipher_suites` still accepts. Disabling every usable suite fails startup.
 
 Certificate requirements: current validity, not a CA leaf, DNS or IP SAN present, `digitalSignature` key usage when key usage is present, `serverAuth` EKU when EKU is present, matching private key, RSA 2048-bit or stronger, P-256, P-384, or Ed25519. SAN-less CN-only leaves are refused.
 
@@ -2826,6 +2920,27 @@ If a live resize is attempted without that proof, `retarget_exact` fails with
 `live display backend did not prove NVAPI retarget and rollback capability`
 (`hosts/windows/src/display.rs:625-628`).
 
+## Sharing a display (Windows)
+
+What is specific to the Windows Pier; the rules every Pier follows are in
+[Sharing a display through the paired broker (every Pier)](#sharing-a-display-through-the-paired-broker-every-pier).
+
+- **Where it runs.** In the broker service, in session 0. It never captures,
+  converts or encodes for a share: a share is the operator's own encoded records
+  (access units, canvas operations, refinement, the cursor and the session's
+  audio), taken from the operator connection's own lanes after the operator's
+  record is queued, and sent a second time to the paired broker. The operator's
+  stream is unchanged and never waits for a share.
+- **The key.** `sharing` is in `%ProgramData%\Arcen\pier.json`. The service reads
+  the file and the paired-broker file for the identity it serves now, from a
+  thread of its own; a replaced key is followed without a restart.
+- **A single display** (no Match My Layout) is shared as display 1.
+- **Ends.** A lock or a sign-out of the Windows session, the agent ending and the
+  service stopping end the shares, and the Deck is told why before its terminal
+  Close.
+- **Pairing.** A broker that paired before this version pairs again: the pairing
+  now records the address it came from.
+
 ## Choosing which GPU encodes (Windows)
 
 On a host with more than one GPU, which card streams is an explicit operator
@@ -3084,3 +3199,31 @@ These are open findings, listed so an administrator is not surprised by them.
   `"encoder": "software-h264"` works at any client size. Windows resolves a
   non-NVIDIA output to OpenH264 before display creation, fits the desktop to
   OpenH264's own 3840x2160, and degrades the codec to h264/yuv420 visibly.
+
+## Sharing a display through the paired broker (every Pier)
+
+[ADR 0037](../adr/0037-share-a-display-through-a-paired-broker.md). A Deck user in
+a session that came through this Pier's paired broker may share displays with
+the people that broker serves. The rules are the shared driver's, the same on
+every Pier:
+
+- **One share per display, several at once.** Each display is its own share with
+  its own indicator and Stop on the Deck; a session may share every display it is
+  served. A share never outlives its session, a lock, a sign-out or its display.
+- **The key.** `sharing = "blocked"` in `pier.json` (see the
+  [configuration reference](config-reference.md)) shows the Deck's Share button
+  disabled with a reason and ends every live share; `allowed`, the default, offers
+  it. A running Pier re-reads the key every few seconds, off the session path; a
+  file it cannot read keeps the last valid value. Without a paired broker the
+  button is hidden whatever the key says.
+- **What the Deck shows.** The Pier sends the Deck one `share_stats` per live
+  share per second, from the moment the share exists (zeros until a broker
+  attaches). The Deck never receives an initial "hidden" notice; it receives one
+  only when an offer or a block is withdrawn.
+- **What a broker may do.** Attach with its status token from the address it paired
+  from; receive the display's own records on media lanes; ask for a key frame (at
+  most once every two seconds per share); detach. Any other record, a ping or a
+  pong included, ends the connection.
+- **Log events.** One line per start, start refusal, attach, attach refusal, end
+  (also for a share that never attached) and connection end, with a reason token
+  and the first characters of the share id, never a token or a whole id.

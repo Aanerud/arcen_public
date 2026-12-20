@@ -403,6 +403,35 @@ mod issuer {
         );
     }
 
+    // Key files written before rcgen moved from ring to aws-lc (their PKCS#8
+    // carries ring's layout) must still renew over the same pin.
+    #[test]
+    fn renewing_over_keys_written_by_the_previous_provider_keeps_the_pin() {
+        const P256: &str = "-----BEGIN PRIVATE KEY-----\n\
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgL0T1/OHeSyOwDvKK\n\
+660E+xbVE1eUAk/iKF6cabovUl+hRANCAATNOXxK8wMC2oGoYuVbpiMAu4X16rtV\n\
+fLfiCUER4qv0a0equ2Aq72nbusQIyqg56X4fSMUZxzd0maBGm+aDlZz9\n\
+-----END PRIVATE KEY-----\n";
+        const P384: &str = "-----BEGIN PRIVATE KEY-----\n\
+MIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDA44DLBZjxqCU9aZ38d\n\
+7TJJ0q/n/P13Az2r0PtWcjnSJNL5KaFApKWf83kjgJifIwuhZANiAASGArWrhuUU\n\
+xG8xwQjQSiXHwUAZczpfGepEsO6dSwg1yiTTYXyO5+B8BLtZu+EfX1FEWDskOdxy\n\
+wmtjTmfmyHMzDHF67OVOzWKqvFAqDGGJMznkvp6NqLWYA8Nfgb+nJoM=\n\
+-----END PRIVATE KEY-----\n";
+        for (pem, curve) in [(P256, KeyCurve::P256), (P384, KeyCurve::P384)] {
+            let host_key = HostKey::from_pem(pem.as_bytes()).expect("key");
+            assert_eq!(host_key.curve(), curve);
+            let profile = IssuanceProfile::new(&names(&["pier.example"]), NOW).expect("p");
+            let issued = issue(&profile, IssuerKey::Existing(&host_key)).expect("issued");
+            assert_eq!(
+                cert_marker::pins_from_pem(issued.certificate_pem.as_bytes())
+                    .expect("pins")
+                    .spki,
+                host_key.spki_pin()
+            );
+        }
+    }
+
     #[test]
     fn a_new_key_is_p256_pkcs8_and_its_certificate_is_the_profile() {
         let profile =

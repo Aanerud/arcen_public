@@ -450,6 +450,9 @@ impl Listener {
         let connecting = match incoming.accept() {
             Ok(connecting) => connecting,
             Err(error) => {
+                // The ClientHello is read here, so a Deck without the
+                // post-quantum key exchange fails at this point.
+                arcen_transport::quic::note_handshake_failure(&error, "Deck");
                 tracing::debug!(target: "arcen::net", %peer, %error, "refused a connection");
                 return None;
             }
@@ -457,7 +460,12 @@ impl Listener {
         let deadline = TokioInstant::now() + admission_budget;
         let connection = match connecting.into_0rtt() {
             Ok((connection, _accepted)) => connection,
-            Err(connecting) => match tokio::time::timeout_at(deadline, connecting).await {
+            Err(connecting) => match tokio::time::timeout_at(
+                deadline,
+                arcen_transport::quic::complete_handshake(connecting, "Deck"),
+            )
+            .await
+            {
                 Ok(Ok(connection)) => connection,
                 Ok(Err(error)) => {
                     tracing::debug!(target: "arcen::net", %peer, %error, "refused a connection");
@@ -640,9 +648,13 @@ async fn wait_for_tls(
 ) -> Result<(), String> {
     loop {
         if connection.handshake_data().is_some() {
+            arcen_transport::quic::note_handshake_complete(connection, "Deck");
             return Ok(());
         }
         if let Some(reason) = connection.close_reason() {
+            // `into_0rtt` always succeeds on a server, so a Deck without the
+            // post-quantum key exchange is only seen failing here.
+            arcen_transport::quic::note_handshake_failure(&reason, "Deck");
             return Err(reason.to_string());
         }
         if TokioInstant::now() >= deadline {
@@ -770,21 +782,83 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[tokio::test]
+    async fn a_deck_without_the_post_quantum_key_exchange_is_named_at_admission() {
+        let dir = std::env::current_dir()
+            .expect("current dir")
+            .join("target")
+            .join("arcen-net-pq-tests")
+            .join(format!("{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("test dir");
+        let cert = dir.join("host.crt");
+        let key = dir.join("host.key");
+        let key_pair = rcgen::KeyPair::generate().expect("key");
+        let certificate = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
+            .expect("params")
+            .self_signed(&key_pair)
+            .expect("cert");
+        std::fs::write(&cert, certificate.pem()).expect("write cert");
+        std::fs::write(&key, key_pair.serialize_pem()).expect("write key");
+        std::fs::set_permissions(
+            &key,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+        )
+        .expect("key mode");
+        let listener = Listener::bind(
+            "127.0.0.1:0".parse().expect("addr"),
+            server_config(&cert, &key).expect("config"),
+        )
+        .expect("listener");
+        let server_addr = listener.local_addr().expect("local addr");
+        let server_cert = rustls_pemfile::certs(&mut certificate.pem().as_bytes())
+            .next()
+            .expect("one cert")
+            .expect("parse cert");
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(server_cert).expect("add root");
+        // A 0.24-style Deck: classical X25519 only.
+        let classical = arcen_transport::tls::classical_only_client_config(
+            roots,
+            arcen_transport::quic::DIRECT_QUIC_ALPN_PROTOCOL,
+        )
+        .expect("classical client config");
+        let client_config = quinn::ClientConfig::new(std::sync::Arc::new(
+            arcen_transport::quic::client_crypto(classical).expect("client crypto"),
+        ));
+        let client = quinn::Endpoint::client("127.0.0.1:0".parse().expect("client addr"))
+            .expect("client endpoint");
+        let dialling = tokio::spawn(async move {
+            client
+                .connect_with(client_config, server_addr, "localhost")
+                .expect("connect")
+                .await
+        });
+
+        let incoming = listener.next_incoming().await.expect("incoming");
+        let refusal = incoming
+            .accept()
+            .expect_err("a classical-only Deck must not pass TLS admission");
+        assert!(
+            arcen_transport::quic::note_handshake_failure(&refusal, "Deck"),
+            "{refusal:?}"
+        );
+        assert!(dialling.await.expect("dial task").is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     fn client_config_for_test(
         server_cert: rustls::pki_types::CertificateDer<'static>,
     ) -> quinn::ClientConfig {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(server_cert).expect("add root");
-        let mut rustls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let mut rustls =
+            rustls::ClientConfig::builder_with_provider(arcen_transport::tls::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .expect("versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth();
         rustls.alpn_protocols = vec![arcen_transport::quic::DIRECT_QUIC_ALPN_PROTOCOL.to_vec()];
-        let crypto =
-            quinn::crypto::rustls::QuicClientConfig::try_from(rustls).expect("quic client config");
+        let crypto = arcen_transport::quic::client_crypto(rustls).expect("quic client config");
         let mut config = quinn::ClientConfig::new(std::sync::Arc::new(crypto));
         config.transport_config(arcen_transport::quic::lane_transport_config_arc(
             &arcen_transport::BoundedTransportPolicy::default(),

@@ -318,6 +318,13 @@ pub fn build_server_hello(
         precise_scroll_v1: false,
         login_window: false,
         desk_privacy: desk_privacy_status(cfg, session).map(|status| status.token().to_owned()),
+        clock: arcen_telemetry::clock::process_status().map(|status| {
+            arcen_protocol::clock::ClockClaimMsg::ntp(
+                status.server,
+                status.synced,
+                status.offset_ms,
+            )
+        }),
     }
     .with_build_identity(crate::build_identity())
     // Device forwarding (ADR 0030): on by default, for any session with a

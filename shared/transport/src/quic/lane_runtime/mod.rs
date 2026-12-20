@@ -47,6 +47,7 @@ use arcen_protocol::lanes::{LaneEndpoint, LaneRole};
 
 use crate::BoundedTransportPolicy;
 
+pub use connection::LaneTap;
 pub use connection::{
     LaneConnection, LaneOpenFailure, LaneWaitError, classify_peer_close, connection_end,
 };
@@ -95,6 +96,9 @@ pub struct LaneRuntimeConfig {
     pub preface_timeout: Duration,
     /// Non-blocking lifecycle sink; `None` keeps only the status counters.
     pub telemetry: Option<Arc<dyn LaneTelemetrySink>>,
+    /// What the control lane this endpoint opens says the connection is for
+    /// ([`LanePurpose`]); a Deck's ordinary session is the default.
+    pub purpose: arcen_protocol::lanes::LanePurpose,
 }
 
 impl Debug for LaneRuntimeConfig {
@@ -105,6 +109,7 @@ impl Debug for LaneRuntimeConfig {
             .field("policy", &self.policy)
             .field("preface_timeout", &self.preface_timeout)
             .field("telemetry", &self.telemetry.is_some())
+            .field("purpose", &self.purpose)
             .finish()
     }
 }
@@ -118,7 +123,15 @@ impl LaneRuntimeConfig {
             policy: BoundedTransportPolicy::default(),
             preface_timeout: DEFAULT_LANE_PREFACE_TIMEOUT,
             telemetry: None,
+            purpose: arcen_protocol::lanes::LanePurpose::Session,
         }
+    }
+
+    /// States what the connection is for in the control lane's preface.
+    #[must_use]
+    pub const fn with_purpose(mut self, purpose: arcen_protocol::lanes::LanePurpose) -> Self {
+        self.purpose = purpose;
+        self
     }
 
     /// Replaces the preface timeout.

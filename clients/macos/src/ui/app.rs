@@ -1514,6 +1514,16 @@ pub struct ArcenApp {
     sign_in: SignInState,
     /// The host's offer to sign another account out, then its progress.
     account_switch: arcen_deck_core::account_switch::AccountSwitchPrompt,
+    /// Sharing one display through the paired broker (ADR 0037), and the
+    /// picker's own state.
+    share: arcen_deck_core::share::ShareModel,
+    share_ui: arcen_deck_core::screens::share::ShareUi,
+    /// Certificate questions brokers raised, held until Home can ask them.
+    broker_prompts: Vec<arcen_deck_core::runtime::broker::BrokerPrompt>,
+    /// The one display a single-stream session is served, from its hello.
+    share_hello_display: Option<arcen_protocol::share::ShareDisplay>,
+    /// The Share menu line as last given to the menu bar.
+    share_button_shown: Option<arcen_deck_core::share::ShareButton>,
     /// Per-secondary-monitor fractional relative-motion accumulator, keyed
     /// by the negotiated `SessionMonitorId` that owns `secondary_pointer_lock`
     /// -- entirely separate from root's own `relative_motion` above, for the
@@ -1639,6 +1649,8 @@ pub struct ArcenApp {
     last_decode_ms: f64,
     last_upload_ms: f64,
     host_health: Option<HealthStatsMsg>,
+    /// When `host_health` arrived (its clock claim is only as current).
+    host_health_at: Option<Instant>,
     host_build_identity: Option<arcen_protocol::messages::BuildIdentityMsg>,
     last_health_pong: Option<HealthPongMsg>,
     last_telemetry_log_at: Instant,
@@ -1751,6 +1763,8 @@ pub struct ArcenApp {
     pen_notice_pending: bool,
     /// The connection test shown on the Home screen (Test connection).
     connection_test: Option<crate::ui::connection_test::ConnectionTest>,
+    /// The brokers this Deck is signed in to (ADR 0034).
+    broker: arcen_deck_core::runtime::broker::BrokerController,
     /// The changed-identity screen's step (asking, or confirming the trust).
     ///
     /// Held on the app rather than inside the modal so the modal stays a pure
@@ -1911,6 +1925,8 @@ pub struct ArcenApp {
     connection_shortcut_offer_answered: bool,
     /// Mirrors `ClientSettings::keyboard_switch`.
     keyboard_switch: arcen_input::keyboard::KeyboardSwitchChord,
+    /// Mirrors `ClientSettings::ntp_server`; kept so a save writes it back.
+    ntp_server: Option<String>,
     /// The keyboard switch's notice after a flip, while it shows.
     keyboard_toast: Option<arcen_deck_core::screens::keyboard_help::KeyboardToast>,
     /// A flip's notice, shown from the next pass.
@@ -2159,6 +2175,7 @@ impl ArcenApp {
             use_tls: options.use_tls,
             tls_trust: Some(options.tls.clone()),
             auto_reconnect: true,
+            via: None,
         };
         app.apply_saved_connection_to_quick_connect(&mut options, &mut draft);
         app.active_overrides = app.saved_overrides_for(&draft);
@@ -2297,6 +2314,7 @@ impl ArcenApp {
         // Apply the user's saved "Log level" to the already-initialised logging
         // backbone (main() brought it up at Info before the UI existed).
         crate::logging::set_level(settings.log_level.profile());
+        arcen_deck_core::frame_clock::start_clock_check(&settings);
         let region_runtime: SharedRegionRuntime = Rc::new(RefCell::new(None));
         let input_sequence: SharedInputSequence = Rc::new(Cell::new(0));
         Self {
@@ -2424,6 +2442,11 @@ impl ArcenApp {
             pending_desktop_replacement: false,
             sign_in: SignInState::default(),
             account_switch: Default::default(),
+            share: arcen_deck_core::share::ShareModel::new(None),
+            share_ui: Default::default(),
+            share_hello_display: None,
+            broker_prompts: Vec::new(),
+            share_button_shown: None,
             secondary_relative_motion: BTreeMap::new(),
             secondary_last_known_local_fraction: BTreeMap::new(),
             secondary_pointer_contained: BTreeMap::new(),
@@ -2466,6 +2489,7 @@ impl ArcenApp {
             last_decode_ms: 0.0,
             last_upload_ms: 0.0,
             host_health: None,
+            host_health_at: None,
             host_note: None,
             host_build_identity: None,
             last_health_pong: None,
@@ -2539,6 +2563,7 @@ impl ArcenApp {
             home_notice: None,
             pen_notice_pending: settings.pen_notice_pending,
             connection_test: None,
+            broker: arcen_deck_core::runtime::broker::BrokerController::new(),
             certificate_change_step: CertificateChangedStep::default(),
             pending_connection: None,
             last_audio_queued_ms: 0,
@@ -2595,6 +2620,7 @@ impl ArcenApp {
             mac_system_shortcut_offer_pending: false,
             connection_shortcut_offer_answered: false,
             keyboard_switch: settings.keyboard_switch,
+            ntp_server: settings.ntp_server.clone(),
             keyboard_toast: None,
             keyboard_toast_text: None,
             keyboard_owner: arcen_input::keyboard::KeyboardCapture::new(settings.keyboard_capture),
@@ -2916,6 +2942,8 @@ impl eframe::App for ArcenApp {
         self.poll_microphone_teardown();
         self.sync_media_state(ctx);
         self.drive_devices(ctx);
+        self.pump_brokers(ctx);
+        self.drive_share();
         self.sync_session_fullscreen(ctx);
         self.clipboard_controller.sync(
             Instant::now(),
@@ -2948,6 +2976,7 @@ impl eframe::App for ArcenApp {
                 self.account_switch.reset();
             }
         }
+        self.render_share_overlay(ui.ctx());
         self.ui_layout_load.note();
         self.lead_cursor_wanted = false;
         let available = ui.available_size();
@@ -3018,6 +3047,7 @@ impl eframe::App for ArcenApp {
                         if let Some(test) = &mut self.connection_test {
                             test.poll();
                         }
+                        self.poll_brokers(ui.ctx());
                         let system_shortcuts = self
                             .app_shortcut_capture()
                             .to_host(SystemShortcutRoute::MacEventTap);
@@ -3056,6 +3086,7 @@ impl eframe::App for ArcenApp {
                             remember_username: &mut self.remember_username,
                             connection_test: self.connection_test.as_ref(),
                             notice: &mut self.home_notice,
+                            brokers: self.broker.sessions(),
                         };
                         if let Some(action) = render_home(ui, &mut state) {
                             let keeps_test = matches!(
@@ -3079,6 +3110,7 @@ impl eframe::App for ArcenApp {
                             }
                             match outcome.effect {
                                 HomeEffect::None => {}
+                                HomeEffect::BrokerSignOut(id) => self.broker.sign_out(&id),
                                 HomeEffect::ExportProfile(index) => {
                                     let services = crate::platform_services::services();
                                     let outcome = self.profile_sharing.export(
@@ -3409,6 +3441,7 @@ impl ArcenApp {
             self.last_wire_clock_age_ms = state.last_wire_clock_age_ms;
             self.last_wire_delay_ms = state.last_wire_delay_ms;
             self.host_health = state.host_health.clone();
+            self.host_health_at = state.host_health_at;
             let host_note =
                 arcen_deck_core::session_truth::host_notice_note(self.host_health.as_ref());
             if host_note != self.host_note {
@@ -3511,7 +3544,7 @@ impl ArcenApp {
             return;
         }
         self.connection_status_hint = connection_status_hint;
-        let (text_results, host_keymap, account_switch) = {
+        let (text_results, host_keymap, account_switch, share_news) = {
             let mut state = media.lock().expect("media state poisoned");
             self.pending_usb_news
                 .extend(std::mem::take(&mut state.usb_news));
@@ -3519,11 +3552,17 @@ impl ArcenApp {
                 std::mem::take(&mut state.text_commit_results),
                 state.host_keymap.take(),
                 std::mem::take(&mut state.account_switch),
+                state.share_news.take(),
             )
         };
         for news in account_switch {
             self.account_switch.on_news(news, Instant::now());
         }
+        let mut share_sends = Vec::new();
+        for record in &share_news {
+            share_sends.extend(self.share.on_session_message(record));
+        }
+        self.send_share(share_sends);
 
         let native_replacement_presented = native_metadata.is_some();
         if let Some(metadata) = native_metadata {
@@ -3601,6 +3640,7 @@ impl ArcenApp {
                 self.text_input.notify(notes.join(" "));
             }
             self.session_hello_handled = true;
+            self.share_hello_display = arcen_deck_core::share::display_from_hello(&hello);
             self.account_switch.reset();
             // A current Pier serves Auto and Speed at this Deck display's
             // refresh, not the legacy rate the request carried.
@@ -7008,6 +7048,7 @@ impl ArcenApp {
     fn drop_session_handles_preserving_native_hold(&mut self, preserve_native_hold: bool) {
         self.usb_session = None;
         self.account_switch.reset();
+        self.end_shares(None);
         // A recovery screen stores it after this teardown; a recovery choice
         // takes it before the next attempt tears down.
         self.recovery_auth = None;
@@ -7167,6 +7208,7 @@ impl ArcenApp {
             MenuCommand::ToggleLosslessTiles => {
                 self.show_lossless_tiles = !self.show_lossless_tiles;
             }
+            MenuCommand::ShareDisplay => self.share_ui.open_picker(&self.share),
             MenuCommand::Disconnect => {
                 if matches!(
                     self.screen,
@@ -7957,6 +7999,10 @@ impl ArcenApp {
         ctx: &egui::Context,
     ) {
         draft.password.zeroize();
+        if draft.kind == ConnectionKind::Broker {
+            self.start_broker_sign_in(draft, preloaded_auth, ctx);
+            return;
+        }
         self.turn_off_unavailable_hdr();
         // Saved-connection deferred-auth race fix: `preloaded_auth` is the
         // caller's own *explicit* argument for this exact attempt (quick-
@@ -8062,6 +8108,11 @@ impl ArcenApp {
         if let Some(previous) = self.devices.take() {
             previous.end();
         }
+        self.share = arcen_deck_core::share::ShareModel::new(
+            arcen_deck_core::share::ShareVia::from_draft(&draft),
+        );
+        self.share_ui.close();
+        self.share_hello_display = None;
         self.devices = Some(
             arcen_deck_core::screens::devices_menu::DevicesDriver::start(
                 arcen_deck_core::screens::wording::DeckPlatform::Mac,
@@ -8107,6 +8158,159 @@ impl ArcenApp {
         self.deferred_auth = preloaded_auth;
         self.launch_session(options, ctx);
         self.screen = AppScreen::Connecting(draft);
+    }
+
+    /// Signs in to a broker (ADR 0034): no session starts. The machine list
+    /// shows on the broker's card, and a machine opens as an ordinary
+    /// connection from there.
+    fn start_broker_sign_in(
+        &mut self,
+        draft: ConnectionDraft,
+        auth: Option<crate::transport::websocket::AuthSubmission>,
+        ctx: &egui::Context,
+    ) {
+        let Some(auth) = auth else {
+            self.status = "Enter your password to connect.".to_string();
+            self.screen = AppScreen::Home;
+            return;
+        };
+        let mut options = connect_options_from_draft(&draft);
+        if let Some(tls) = &draft.tls_trust {
+            options.tls = tls.clone();
+        } else {
+            let endpoint = connection_endpoint(&draft);
+            let pin = self.effective_tls_pin(&endpoint);
+            if let Some(tls) =
+                arcen_deck_core::connect_plan::tls_trust_for(self.security_mode, endpoint, pin)
+            {
+                options.tls = tls;
+            }
+        }
+        self.remember_submitted_username(&draft, &auth.username);
+        if self
+            .broker
+            .sign_in(&draft, &options, &auth.username, &auth.password)
+        {
+            self.status = "Signing in\u{2026}".to_string();
+        } else {
+            self.status = "This connection cannot be signed in to.".to_string();
+        }
+        self.screen = AppScreen::Home;
+        ctx.request_repaint();
+    }
+
+    /// Sends what sharing produced: to the session's control lane, or over
+    /// the broker's existing connection.
+    fn send_share(&mut self, sends: Vec<arcen_deck_core::share::ShareSend>) {
+        if sends.is_empty() {
+            return;
+        }
+        let commands = self.session_commands.as_ref();
+        arcen_deck_core::runtime::share_relay::deliver(
+            &mut self.share,
+            sends,
+            &mut |record| {
+                commands.is_some_and(|commands| commands.send(SessionCommand::Json(record)).is_ok())
+            },
+            &self.broker,
+        );
+    }
+
+    /// Stops every shared display (sign-out, lock, disconnect) and forgets
+    /// the session's sharing. `notice` is what the user is told, if anything.
+    fn end_shares(&mut self, notice: Option<&str>) {
+        let sends = self.share.end_all(notice);
+        self.send_share(sends);
+        self.share.forget_session();
+        self.share_ui.close();
+        self.share_hello_display = None;
+    }
+
+    /// One pass of sharing: the displays the session is served and the menu
+    /// line.
+    fn drive_share(&mut self) {
+        let displays = match &self.multi_window {
+            MultiWindowSessionState::Active { validated, .. } => {
+                arcen_deck_core::share::displays_from_plans(validated.media_roster.plans())
+            }
+            _ => self.share_hello_display.iter().cloned().collect(),
+        };
+        self.share.set_displays(displays);
+        let button = self.share.button();
+        if self.share_button_shown.as_ref() != Some(&button) {
+            macos_menu::set_share(&button);
+            self.share_button_shown = Some(button);
+        }
+    }
+
+    /// The picker, the indicator that cannot be dismissed, the watcher
+    /// prompt and the notices, over whatever screen the session shows.
+    fn render_share_overlay(&mut self, ctx: &egui::Context) {
+        let sends = arcen_deck_core::screens::share::render_share(
+            ctx,
+            &mut self.share,
+            &mut self.share_ui,
+            Instant::now(),
+        );
+        self.send_share(sends);
+    }
+
+    /// One pass over the brokers on every pass of the app, a session's
+    /// included: a watcher's request or a lost broker reaches sharing while
+    /// a desktop is on screen. A certificate question waits for Home.
+    fn pump_brokers(&mut self, ctx: &egui::Context) {
+        let pump = arcen_deck_core::runtime::share_relay::pump(&mut self.share, &mut self.broker);
+        self.send_share(pump.sends);
+        self.broker_prompts.extend(pump.prompts);
+        if self.broker.is_active() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
+    /// Asks the certificate questions the brokers raised, as for any other
+    /// connection. the user the certificate
+    /// question a broker raised, as for any other connection.
+    fn poll_brokers(&mut self, ctx: &egui::Context) {
+        for prompt in std::mem::take(&mut self.broker_prompts) {
+            let arcen_deck_core::runtime::broker::BrokerPrompt {
+                draft,
+                submission,
+                info,
+                changed,
+            } = prompt;
+            if changed {
+                self.recovery_auth = Some(submission);
+                match arcen_deck_core::screens::certificate::identity_change_outcome(
+                    &draft,
+                    &self.remembered_tls_pins,
+                    &info,
+                ) {
+                    IdentityChangeOutcome::Recover(change) => {
+                        self.certificate_change_step = CertificateChangedStep::default();
+                        self.status = "This computer's identity has changed.".to_string();
+                        self.screen = AppScreen::CertificateChanged(Box::new(ChangedIdentity {
+                            draft,
+                            change,
+                        }));
+                    }
+                    IdentityChangeOutcome::Refuse { detail } => {
+                        self.recovery_auth = None;
+                        self.show_home_outcome(
+                            Some(draft),
+                            SignInFailure::HostIdentityChanged,
+                            Some(detail),
+                        );
+                    }
+                }
+            } else {
+                self.recovery_auth = Some(submission);
+                self.status = format!("Verify server certificate for {}", info.endpoint);
+                self.screen = AppScreen::CertificateWarning(draft, info);
+            }
+        }
+        if self.broker.is_active() {
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
     }
 
     fn configure_reconnect(&mut self, draft: &ConnectionDraft, options: &ConnectOptions) {
@@ -9487,6 +9691,7 @@ impl ArcenApp {
                 capture_mac_system_shortcuts: self.capture_mac_system_shortcuts,
                 mac_system_shortcut_offer_answered: self.mac_system_shortcut_offer_answered,
                 keyboard_switch: self.keyboard_switch,
+                ntp_server: self.ntp_server.clone(),
             },
         )
     }
@@ -10511,6 +10716,18 @@ impl ArcenApp {
             submitted_estimate: Self::instant_rate(&self.presented_frame_times_estimated),
         };
         let exact = self.exact_status_line();
+        let hello_clock = self.media.as_ref().and_then(|media| {
+            let state = media.lock().expect("media state poisoned");
+            let claim = state.server_hello.as_ref()?.clock.clone()?;
+            Some((claim, state.server_hello_at))
+        });
+        let (pier_clock, pier_claim_age) = arcen_deck_core::frame_clock::current_pier_claim(
+            hello_clock.as_ref().map(|(claim, at)| (claim, *at)),
+            self.host_health
+                .as_ref()
+                .map(|stats| (stats, self.host_health_at)),
+        );
+        let deck_clock = arcen_telemetry::clock::process_status();
         let canvas = self.media.as_ref().and_then(|media| {
             media
                 .lock()
@@ -10532,6 +10749,19 @@ impl ArcenApp {
                     .as_ref()
                     .map(|truth| truth.encoder_backend.as_str()),
                 exact: &exact,
+                frame_clock: Some(arcen_deck_core::frame_clock::FrameClockFacts {
+                    local: deck_clock.as_ref(),
+                    pier: pier_clock,
+                    pier_claim_age,
+                    capture_age_ms: self.session_telemetry.as_ref().and_then(|telemetry| {
+                        arcen_deck_core::frame_clock::frame_age_ms(
+                            telemetry,
+                            deck_clock.as_ref(),
+                            pier_clock,
+                            pier_claim_age,
+                        )
+                    }),
+                }),
             },
             [
                 self.decoder_behind.line(),
@@ -10541,7 +10771,9 @@ impl ArcenApp {
                 self.desk_note.map(str::to_owned),
                 self.host_note.map(str::to_owned),
                 self.output_depth_row(),
-            ],
+            ]
+            .into_iter()
+            .chain(self.share.stats_rows().into_iter().map(Some)),
         )
     }
 
@@ -15129,6 +15361,7 @@ fn connect_options_from_draft(draft: &ConnectionDraft) -> ConnectOptions {
         // account out.
         account_switch: arcen_deck_core::account_switch::AccountSwitchMode::Interactive,
         usb_forward: arcen_deck_core::hid_devices::ForwardChoice::nothing(),
+        broker_route: draft.via.as_deref().cloned(),
     }
 }
 
@@ -26586,6 +26819,7 @@ mod tests {
                 capture_mac_system_shortcuts: true,
                 mac_system_shortcut_offer_answered: true,
                 keyboard_switch: arcen_input::keyboard::KeyboardSwitchChord::ALT_F1,
+                ntp_server: Some("time.example.internal".to_owned()),
             },
         )
         .unwrap();
@@ -26610,6 +26844,7 @@ mod tests {
         assert_eq!(loaded.cursor_preference, CursorMode::Host);
         assert!(!loaded.clipboard_enabled);
         assert!(!loaded.microphone_enabled);
+        assert_eq!(loaded.ntp_server.as_deref(), Some("time.example.internal"));
         assert!(loaded.hidpi_streaming);
         assert!(
             loaded.fullscreen_uses_notch_area,

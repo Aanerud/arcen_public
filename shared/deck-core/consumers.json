@@ -14,6 +14,31 @@
   ],
   "consumers": [
     {
+      "package": "arcen-pier-windows",
+      "dependency_kind": "dev",
+      "contracts": [
+        "runtime"
+      ],
+      "features": [
+        "test-support"
+      ],
+      "paths": [
+        {
+          "id": "windows-share-tests",
+          "entry_points": [
+            "hosts/windows/src/session/share_relay_tests.rs"
+          ],
+          "build_profiles": [
+            "windows-pier"
+          ],
+          "validation": [
+            "windows-pier-test"
+          ],
+          "owner": "Windows Host"
+        }
+      ]
+    },
+    {
       "package": "arcen-deck-macos",
       "dependency_kind": "normal",
       "contracts": [
@@ -47,6 +72,7 @@
         "services",
         "session_truth",
         "settings",
+        "share",
         "smoke_contract",
         "support_bundle",
         "trusted_pins"
@@ -250,6 +276,7 @@
         "services",
         "session_truth",
         "settings",
+        "share",
         "support_bundle",
         "ui_pacing"
       ],
@@ -351,6 +378,32 @@
             "windows-deck-session-lab"
           ],
           "owner": "Windows Client"
+        }
+      ]
+    },
+    {
+      "package": "arcen-pier-linux",
+      "dependency_kind": "dev",
+      "contracts": [
+        "runtime"
+      ],
+      "features": [
+        "runtime",
+        "test-support"
+      ],
+      "paths": [
+        {
+          "id": "linux-share-loopback-broker",
+          "entry_points": [
+            "hosts/linux/src/net/share_tests.rs"
+          ],
+          "build_profiles": [
+            "linux-pier"
+          ],
+          "validation": [
+            "linux-pier-test"
+          ],
+          "owner": "Linux Host"
         }
       ]
     },

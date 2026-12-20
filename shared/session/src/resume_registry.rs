@@ -32,7 +32,7 @@ use arcen_identity::{
 use arcen_protocol::messages::{AUTH_METHOD_RESUME, AuthResponse, ResumeErrorCode};
 use arcen_telemetry::CorrelationId;
 use arcen_transport::{ConnectionId, DirectResumeTransportBinding};
-use ring::hmac;
+use aws_lc_rs::hmac;
 use zeroize::Zeroize;
 
 use crate::console_session::desk_privacy::DeckDeskPrivacy;

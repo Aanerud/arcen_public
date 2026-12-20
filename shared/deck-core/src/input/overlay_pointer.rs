@@ -32,7 +32,14 @@ pub struct OverlayPointerRegions {
     /// A modal window of the Deck is open: the UI has the whole window's
     /// pointer and the keyboard; the host gets neither until it closes.
     pub modal: bool,
+    /// Controls the Deck draws over the video while a session runs, whatever
+    /// else is open (the sharing indicator and its notices): the pointer
+    /// over one is the Deck's UI only, windowed or fullscreen.
+    pub local: [Option<ImageRect>; LOCAL_REGIONS],
 }
+
+/// How many always-drawn controls [`OverlayPointerRegions::local`] holds.
+pub const LOCAL_REGIONS: usize = 2;
 
 impl OverlayPointerRegions {
     /// What a session's other windows (Match My Layout's secondary
@@ -45,6 +52,7 @@ impl OverlayPointerRegions {
             owned: None,
             whole_window: false,
             modal: self.modal,
+            local: [None; LOCAL_REGIONS],
         }
     }
 }
@@ -101,7 +109,14 @@ fn contains(rect: Option<ImageRect>, x: f64, y: f64) -> bool {
 /// as `ui_had_pointer`.
 #[must_use]
 pub fn over_ui(regions: OverlayPointerRegions, x: f64, y: f64) -> bool {
-    owns_window(regions) || contains(regions.owned, x, y) || contains(regions.reveal, x, y)
+    owns_window(regions)
+        || contains(regions.owned, x, y)
+        || contains(regions.reveal, x, y)
+        || on_local(regions, x, y)
+}
+
+fn on_local(regions: OverlayPointerRegions, x: f64, y: f64) -> bool {
+    regions.local.iter().any(|rect| contains(*rect, x, y))
 }
 
 /// Whether the host may receive keys now: not while a modal window of the
@@ -137,7 +152,7 @@ pub fn route_pointer(
         Some(HeldBy::Ui) => return PointerRoute::UI,
         None => {}
     }
-    if owns_window(regions) || contains(regions.owned, x, y) {
+    if owns_window(regions) || contains(regions.owned, x, y) || on_local(regions, x, y) {
         return PointerRoute::UI;
     }
     if message == PointerMessage::Move && (ui_had_pointer || contains(regions.reveal, x, y)) {
@@ -169,7 +184,37 @@ mod tests {
         owned: None,
         whole_window: false,
         modal: false,
+        local: [None; LOCAL_REGIONS],
     };
+
+    #[test]
+    fn a_sharing_control_takes_the_pointer_over_it_and_the_host_keeps_the_rest() {
+        let local = OverlayPointerRegions {
+            local: [Some(rect(900.0, 10.0, 200.0, 60.0)), None],
+            ..OverlayPointerRegions::default()
+        };
+        for message in [
+            PointerMessage::Move,
+            PointerMessage::Press,
+            PointerMessage::Release,
+            PointerMessage::Wheel,
+        ] {
+            assert_eq!(
+                route_pointer(local, message, 950.0, 30.0, None, false),
+                PointerRoute::UI,
+                "{message:?} over the control"
+            );
+            assert_eq!(
+                route_pointer(local, message, 100.0, 30.0, None, false),
+                PointerRoute::HOST,
+                "{message:?} elsewhere"
+            );
+        }
+        assert!(over_ui(local, 950.0, 30.0));
+        // The connection bar's menu open or not, the control stays the UI's;
+        // a secondary window has none of it.
+        assert_eq!(local.for_secondary(), OverlayPointerRegions::default());
+    }
 
     #[test]
     fn the_top_edge_strip_shows_the_ui_the_pointer_and_keeps_the_host_in_charge() {

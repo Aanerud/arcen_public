@@ -16,9 +16,10 @@ the image, from the rectangle egui reports for that widget.
 ## What is in a scene
 
 The scene list is the website's `deck-shots/manifest.json` (17 scenes), then
-five scenes the manifest does not list yet: `home-own-settings`,
-`sign-in-refused`, `settings-privacy`, `connecting-one-display` and
-`account-switch` (a run says each "is not in the manifest" and goes on).
+scenes the manifest does not list yet: `home-own-settings`,
+`sign-in-refused`, `settings-privacy`, `connecting-one-display`,
+`account-switch` and `home-broker` (a broker's machine list, ADR 0034; a run
+says each "is not in the manifest" and goes on).
 Each scene is built in `shared/deck-core/src/doc_shots/scenes.rs` from the
 real shared types, and its outcomes come from the real shared mappers:
 

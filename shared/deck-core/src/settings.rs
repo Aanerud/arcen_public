@@ -812,6 +812,11 @@ pub struct ClientSettings {
     /// and this computer. Checked when read
     /// (`arcen_input::keyboard::KeyboardSwitchChord::check`).
     pub keyboard_switch: arcen_input::keyboard::KeyboardSwitchChord,
+    /// The NTP server this Deck's clock is checked against (`ntp_server` in
+    /// `settings.json`, ADR 0035), or `None`: nothing is checked and Stream
+    /// Statistics says the clock is not shared. The Deck never sets its
+    /// clock. Read when the Deck starts.
+    pub ntp_server: Option<String>,
 }
 
 pub const SAVED_CONNECTIONS_VERSION: u32 = 2;
@@ -883,6 +888,7 @@ impl Default for ClientSettings {
             capture_mac_system_shortcuts: false,
             mac_system_shortcut_offer_answered: false,
             keyboard_switch: arcen_input::keyboard::KeyboardSwitchChord::DEFAULT,
+            ntp_server: None,
         }
     }
 }

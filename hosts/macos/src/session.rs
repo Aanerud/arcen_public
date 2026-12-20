@@ -275,7 +275,10 @@ impl SessionPolicy {
                 config.video.lossless_refinement,
             ),
             fps_ceiling: config.video.fps,
-            desk_privacy: config.privacy.desk_policy(),
+            desk_privacy: {
+                arcen_telemetry::clock::start_process_watcher(config.time.ntp_server.as_deref());
+                config.privacy.desk_policy()
+            },
             usb_passthrough: usb_passthrough_policy(&config.usb),
             relay_carrier: None,
             service_checks_sign_in: false,
@@ -1687,6 +1690,13 @@ pub fn server_hello_json_for_multi(
         desk_privacy: capabilities
             .desk_privacy
             .map(|status| status.token().to_owned()),
+        clock: arcen_telemetry::clock::process_status().map(|status| {
+            arcen_protocol::clock::ClockClaimMsg::ntp(
+                status.server,
+                status.synced,
+                status.offset_ms,
+            )
+        }),
     }
     .with_build_identity(crate::build_identity());
     // Forwarded HID devices (ADR 0030) need what Native tablet needs here:
@@ -3942,6 +3952,7 @@ async fn authenticate(
         resumed: false,
         error_code: None,
         session_setup_failed: false,
+        status_token: None,
     };
     let result = serde_json::to_string(&result)
         .map_err(|error| HandshakeError::Transport(format!("encode auth_result: {error}")))?;

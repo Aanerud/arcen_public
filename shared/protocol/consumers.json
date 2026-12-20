@@ -111,9 +111,11 @@
         "canvas",
         "crate",
         "messages",
+        "paired_status",
         "refine",
         "served_layout",
-        "wire"
+        "wire",
+        "share"
       ],
       "production_uses": [
         {
@@ -131,7 +133,20 @@
     {
       "package": "arcen-deck-macos",
       "dependency_kind": "normal",
-      "contracts": ["auth", "build_identity", "clipboard", "crate", "cursor", "cursor_position", "fsm", "lanes", "messages", "served_layout", "wire"],
+      "contracts": [
+        "auth",
+        "build_identity",
+        "clipboard",
+        "crate",
+        "cursor",
+        "cursor_position",
+        "fsm",
+        "lanes",
+        "messages",
+        "served_layout",
+        "wire",
+        "share"
+      ],
       "paths": [
         {
           "id": "macos-deck-apple-silicon-sdr",
@@ -269,7 +284,14 @@
     {
       "package": "arcen-media",
       "dependency_kind": "normal",
-      "contracts": ["canvas", "cursor", "messages", "refine", "wire"]
+      "contracts": [
+        "canvas",
+        "cursor",
+        "messages",
+        "refine",
+        "wire",
+        "share"
+      ]
     },
     {
       "package": "arcen-outputs",
@@ -284,7 +306,20 @@
     {
       "package": "arcen-pier-linux",
       "dependency_kind": "normal",
-      "contracts": ["build_identity", "canvas", "clipboard", "crate", "cursor", "cursor_position", "lanes", "messages", "served_layout", "wire"],
+      "contracts": [
+        "build_identity",
+        "canvas",
+        "clipboard",
+        "crate",
+        "cursor",
+        "cursor_position",
+        "lanes",
+        "messages",
+        "paired_status",
+        "served_layout",
+        "wire",
+        "share"
+      ],
       "production_uses": [
         {
           "id": "usb-out-written-pier",
@@ -457,7 +492,17 @@
     {
       "package": "arcen-pier-macos",
       "dependency_kind": "normal",
-      "contracts": ["build_identity", "clipboard", "crate", "cursor_position", "lanes", "messages", "wire"],
+      "contracts": [
+        "build_identity",
+        "clipboard",
+        "crate",
+        "cursor_position",
+        "lanes",
+        "messages",
+        "paired_status",
+        "wire",
+        "share"
+      ],
       "production_uses": [
         {
           "id": "usb-out-written-pier",
@@ -564,7 +609,20 @@
     {
       "package": "arcen-pier-windows",
       "dependency_kind": "normal",
-      "contracts": ["auth", "build_identity", "canvas", "clipboard", "crate", "fsm", "lanes", "messages", "served_layout", "wire"],
+      "contracts": [
+        "auth",
+        "build_identity",
+        "canvas",
+        "clipboard",
+        "crate",
+        "fsm",
+        "lanes",
+        "messages",
+        "paired_status",
+        "served_layout",
+        "wire",
+        "share"
+      ],
       "production_uses": [
         {"id": "windows-refine-carry-reset", "symbol": "take_reset_request", "reason": "The Windows agent's framed-v2 reader asks capenc for a refinement reset when the shared fence carry gives a generation up. A record that does not decode, or more distinct fences than MAX_CARRIED_RECORDS after merging, costs the generation: nothing passes until a barrier, and the owed reset is sent once (#715 R1-08)."},
         {
@@ -802,7 +860,15 @@
     {
       "package": "arcen-deck-windows",
       "dependency_kind": "normal",
-      "contracts": ["build_identity", "crate", "keys", "messages", "refine", "wire"],
+      "contracts": [
+        "build_identity",
+        "crate",
+        "keys",
+        "messages",
+        "refine",
+        "wire",
+        "share"
+      ],
       "paths": [
         {
           "id": "windows-deck-decode",
@@ -858,9 +924,13 @@
     {
       "package": "arcen-session",
       "dependency_kind": "normal",
-      "contracts": ["messages", "served_layout"],
+      "contracts": [
+        "messages",
+        "served_layout",
+        "share"
+      ],
       "optional": true,
-      "enabled_by": ["resume-registry"]
+      "enabled_by": ["paired-status", "resume-registry"]
     }
   ]
 }

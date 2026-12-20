@@ -459,6 +459,27 @@ impl DeckLaneSocket {
         self.socket.lanes()
     }
 
+    /// The DER of the certificate the peer presented on this connection.
+    #[must_use]
+    pub fn peer_certificate_der(&self) -> Option<Vec<u8>> {
+        let identity = self.lanes().connection().peer_identity()?;
+        let chain = identity
+            .downcast::<Vec<rustls::pki_types::CertificateDer<'static>>>()
+            .ok()?;
+        chain.first().map(|leaf| leaf.as_ref().to_vec())
+    }
+
+    /// The SHA-256 of the certificate the peer presented, lowercase
+    /// hexadecimal: the fingerprint a Deck pins.
+    #[must_use]
+    pub fn peer_certificate_sha256(&self) -> Option<String> {
+        self.peer_certificate_der().map(|der| {
+            arcen_protocol::broker_pairing::to_hex(&arcen_transport::key_proof::certificate_sha256(
+                &der,
+            ))
+        })
+    }
+
     /// Records that the Deck itself gave up on a stalled control lane,
     /// before the socket is dropped, so the log names that as the cause.
     pub fn record_local_stall(&self) {
@@ -1559,7 +1580,7 @@ mod tests {
         }
 
         async fn pair() -> Pair {
-            let _ = rustls::crypto::ring::default_provider().install_default();
+            arcen_transport::tls::install_default_provider();
             let key_pair = KeyPair::generate().unwrap();
             let mut params = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
             params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
@@ -1567,23 +1588,25 @@ mod tests {
             let cert: CertificateDer<'static> = certificate.der().clone();
             let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
             let policy = arcen_transport::BoundedTransportPolicy::default();
-            let mut server_tls = rustls::ServerConfig::builder()
+            let mut server_tls = arcen_transport::tls::server_config_builder()
+                .expect("tls13 builder")
                 .with_no_client_auth()
                 .with_single_cert(vec![cert.clone()], key)
                 .unwrap();
             server_tls.alpn_protocols = vec![b"arcen-lanes-test".to_vec()];
             let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(
-                quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).unwrap(),
+                arcen_transport::quic::server_crypto(server_tls).unwrap(),
             ));
             server_config.transport_config(lane_transport_config_arc(&policy, LaneEndpoint::Pier));
             let mut roots = rustls::RootCertStore::empty();
             roots.add(cert).unwrap();
-            let mut client_tls = rustls::ClientConfig::builder()
+            let mut client_tls = arcen_transport::tls::client_config_builder()
+                .expect("tls13 builder")
                 .with_root_certificates(roots)
                 .with_no_client_auth();
             client_tls.alpn_protocols = vec![b"arcen-lanes-test".to_vec()];
             let mut client_config = quinn::ClientConfig::new(Arc::new(
-                quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap(),
+                arcen_transport::quic::client_crypto(client_tls).unwrap(),
             ));
             client_config.transport_config(lane_transport_config_arc(&policy, LaneEndpoint::Deck));
             let server = quinn::Endpoint::server(

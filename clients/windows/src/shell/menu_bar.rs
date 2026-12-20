@@ -16,9 +16,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateMenu, CreatePopupMenu, DeleteMenu, DrawMenuBar, EnableMenuItem,
-    GetMenuItemCount, HMENU, MF_BYCOMMAND, MF_BYPOSITION, MF_CHECKED, MF_ENABLED, MF_GRAYED,
-    MF_POPUP, MF_RIGHTJUSTIFY, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, ModifyMenuW, SetMenu,
-    WM_COMMAND,
+    GetMenuItemCount, HMENU, InsertMenuW, MF_BYCOMMAND, MF_BYPOSITION, MF_CHECKED, MF_ENABLED,
+    MF_GRAYED, MF_POPUP, MF_RIGHTJUSTIFY, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, ModifyMenuW,
+    SetMenu, WM_COMMAND,
 };
 use windows::core::HSTRING;
 
@@ -26,6 +26,9 @@ use windows::core::HSTRING;
 const FIRST_ID: usize = 0x4100;
 /// The keyboard indicator at the bar's right end.
 const STATUS_ID: usize = FIRST_ID - 1;
+/// Share Display… and the reason line under it (ADR 0037).
+const SHARE_ID: usize = FIRST_ID - 2;
+const SHARE_NOTE_ID: usize = FIRST_ID - 3;
 const SUBCLASS_ID: usize = 0x4152_4d42; // "ARMB"
 /// The Devices menu's boxes: id = `FIRST_DEVICE_ID` + the device's id in
 /// the session (menu ids are 16 bits).
@@ -57,6 +60,10 @@ pub(super) struct MenuBar {
     /// The Devices menu, and what it shows now.
     devices: HMENU,
     devices_shown: Option<Option<arcen_deck_core::session_devices::DevicesMenu>>,
+    /// The Connection menu and the place Share Display… takes in it.
+    share_menu: HMENU,
+    share_at: u32,
+    share_shown: arcen_deck_core::share::ShareButton,
 }
 
 fn wide(text: &str) -> HSTRING {
@@ -72,6 +79,8 @@ impl MenuBar {
     ) -> Result<Self, String> {
         let mut commands = Vec::new();
         let mut devices = HMENU::default();
+        let mut share_menu = HMENU::default();
+        let mut share_at = 0;
         // SAFETY: plain Win32 menu construction on the window's thread; the
         // menu handles are owned by the window once `SetMenu` succeeds.
         let menu = unsafe {
@@ -90,6 +99,11 @@ impl MenuBar {
                         }
                         // Filled by the session (`set_devices`).
                         MenuEntry::Devices => devices = popup,
+                        // Put in, or left out, by the session (`set_share`).
+                        MenuEntry::Share => {
+                            share_menu = popup;
+                            share_at = u32::try_from(GetMenuItemCount(popup)).unwrap_or(0);
+                        }
                         MenuEntry::Submenu {
                             title,
                             commands: items,
@@ -137,7 +151,55 @@ impl MenuBar {
             switch: arcen_input::keyboard::KeyboardSwitchChord::DEFAULT,
             devices,
             devices_shown: None,
+            share_menu,
+            share_at,
+            share_shown: arcen_deck_core::share::ShareButton::Hidden,
         })
+    }
+
+    /// Puts Share Display… in the Connection menu as the session's Pier
+    /// allows: left out, greyed with its reason under it, or enabled.
+    pub(super) fn set_share(&mut self, button: &arcen_deck_core::share::ShareButton) {
+        use arcen_deck_core::share::ShareButton;
+        if &self.share_shown == button || self.share_menu.is_invalid() {
+            return;
+        }
+        // SAFETY: the Connection menu belongs to this window, on its thread.
+        unsafe {
+            let _ = DeleteMenu(self.share_menu, SHARE_ID as u32, MF_BYCOMMAND);
+            let _ = DeleteMenu(self.share_menu, SHARE_NOTE_ID as u32, MF_BYCOMMAND);
+            let title = wide(MenuCommand::ShareDisplay.title(DeckPlatform::Pc));
+            match button {
+                ShareButton::Hidden => {}
+                ShareButton::Offered => {
+                    let _ = InsertMenuW(
+                        self.share_menu,
+                        self.share_at,
+                        MF_BYPOSITION | MF_STRING | MF_ENABLED,
+                        SHARE_ID,
+                        &title,
+                    );
+                }
+                ShareButton::Blocked { reason } => {
+                    let _ = InsertMenuW(
+                        self.share_menu,
+                        self.share_at,
+                        MF_BYPOSITION | MF_STRING | MF_GRAYED,
+                        SHARE_ID,
+                        &title,
+                    );
+                    let _ = InsertMenuW(
+                        self.share_menu,
+                        self.share_at + 1,
+                        MF_BYPOSITION | MF_STRING | MF_GRAYED,
+                        SHARE_NOTE_ID,
+                        &wide(&format!("    {reason}")),
+                    );
+                }
+            }
+            let _ = DrawMenuBar(self.hwnd);
+        }
+        self.share_shown = button.clone();
     }
 
     /// Fills the Devices menu: the quiet first line, then one box per
@@ -345,6 +407,15 @@ unsafe extern "system" fn menu_proc(
     // A menu's WM_COMMAND has 0 in the high word of wParam.
     if message == WM_COMMAND && wparam.0 & 0xffff_0000 == 0 {
         let id = wparam.0 & 0xffff;
+        if id == SHARE_ID
+            && let Some(installed) = INSTALLED.get()
+        {
+            if let Ok(mut queue) = QUEUE.lock() {
+                queue.push(MenuCommand::ShareDisplay);
+            }
+            (installed.wake)();
+            return LRESULT(0);
+        }
         if id == STATUS_ID
             && let Some(installed) = INSTALLED.get()
         {

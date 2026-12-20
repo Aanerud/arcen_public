@@ -873,6 +873,7 @@ mod lab {
             // A tool that cannot answer keeps the host's refusal.
             account_switch: arcen_deck_core::account_switch::AccountSwitchMode::Off,
             usb_forward: arcen_deck_core::hid_devices::ForwardChoice::nothing(),
+            broker_route: None,
         };
         let mut auth = Some(AuthSubmission { username, password });
         let mut handle = spawn_session(options);

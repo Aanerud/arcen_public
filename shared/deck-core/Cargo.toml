@@ -52,6 +52,11 @@ wgpu-presenter = ["egui", "dep:egui-wgpu", "dep:wgpu"]
 # The support bundle writer (`support_bundle::create`), on the collector every
 # Pier and Deck shares (`arcen_observability::support_bundle`).
 support-bundle = ["dep:arcen-observability", "arcen-observability/support-bundle"]
+# The loopback broker test double (`runtime::loopback_broker`, ADR 0037):
+# pairs with a Pier, receives a share offer, attaches with the `share`
+# purpose and records what arrives. For Pier and Deck tests and lab runs;
+# never in a product build.
+test-support = ["runtime", "dep:rcgen", "arcen-session/share-driver"]
 # Developer-only streaming overrides (the macOS Deck's `dev-tools`).
 dev-tools = []
 # Developer-only: renders the Deck manual's scenes offscreen to PNG, with the
@@ -91,7 +96,7 @@ url = { version = "2", optional = true }
 # runtime: TLS trust (pins, TOFU, certificate facts) and the lane message type
 # (tungstenite's message framing, carried on the QUIC control lane; no
 # WebSocket network connection), at the versions the macOS Deck builds with.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"], optional = true }
 rustls-native-certs = { version = "0.8", optional = true }
 rustls-pemfile = { version = "2", optional = true }
 rustls-pki-types = { version = "1", optional = true }
@@ -105,6 +110,7 @@ wgpu = { version = "29", default-features = false, features = ["std", "wgsl"], o
 # versions the macOS and Windows Decks already build with.
 png = { workspace = true, optional = true }
 pollster = { version = "0.4", optional = true }
+rcgen = { workspace = true, optional = true }
 
 # Lab only: a headless Deck session forwarding an emulated HID device.
 [[example]]
@@ -112,7 +118,9 @@ name = "usb_forward_lab"
 required-features = ["native-tablet"]
 
 [dev-dependencies]
-rcgen = "0.14.8"
+arcen-transport = { workspace = true, features = ["test-support"] }
+arcen-session = { workspace = true, features = ["paired-status"] }
+rcgen = { workspace = true }
 tracing-subscriber.workspace = true
 zip.workspace = true
 

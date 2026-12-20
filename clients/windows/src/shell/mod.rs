@@ -467,6 +467,7 @@ impl DeckWindow {
         self.menu_bar
             .set_switch_chord(self.launcher.keyboard_switch());
         self.menu_bar.set_devices(self.launcher.devices_menu());
+        self.menu_bar.set_share(&self.launcher.share_button());
         self.backdrop.set_fill(if self.launcher.in_session() {
             egui::Color32::BLACK
         } else {

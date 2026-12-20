@@ -56,20 +56,42 @@ impl FromStr for TlsVersionFloor {
     }
 }
 
-/// One cipher suite supplied by rustls's ring provider.
+/// The one key exchange every Arcen connection uses: the hybrid of X25519 and
+/// ML-KEM-768. There is no classical-only fallback (ADR 0032).
+pub const KEY_EXCHANGE_GROUP_NAME: &str = "X25519MLKEM768";
+
+/// How the key exchange is shown to a person (Stream Statistics, logs).
+pub const KEY_EXCHANGE_LABEL: &str = "X25519MLKEM768 (post-quantum)";
+
+/// What a Pier says (in its log) when a Deck cannot do the post-quantum key
+/// exchange. An earlier Deck cannot say anything itself.
+pub const PIER_NEEDS_NEWER_DECK_MESSAGE: &str =
+    "This Pier needs a newer Deck (post-quantum security)";
+
+/// What a Deck shows when a Pier cannot do the post-quantum key exchange.
+pub const DECK_NEEDS_NEWER_PIER_MESSAGE: &str =
+    "This Pier is too old for this Deck: update the Pier (post-quantum security)";
+
+/// One TLS 1.3 cipher suite Arcen names in configuration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum RingCipherSuite {
+pub enum TlsCipherSuite {
     /// TLS 1.3 AES-256-GCM with SHA-384.
     Tls13Aes256GcmSha384,
-    /// TLS 1.3 AES-128-GCM with SHA-256.
+    /// TLS 1.3 AES-128-GCM with SHA-256. Never offered since ADR 0032; the
+    /// name still parses so an earlier `disabled_cipher_suites` list loads.
     Tls13Aes128GcmSha256,
     /// TLS 1.3 ChaCha20-Poly1305 with SHA-256.
     Tls13Chacha20Poly1305Sha256,
 }
 
-impl RingCipherSuite {
-    /// All TLS 1.3 ring suites in provider preference order.
-    pub const ALL: [Self; 3] = [
+impl TlsCipherSuite {
+    /// The TLS 1.3 suites offered, in preference order: only 256-bit keys.
+    pub const ALL: [Self; 2] = [
+        Self::Tls13Aes256GcmSha384,
+        Self::Tls13Chacha20Poly1305Sha256,
+    ];
+
+    const NAMED: [Self; 3] = [
         Self::Tls13Aes256GcmSha384,
         Self::Tls13Aes128GcmSha256,
         Self::Tls13Chacha20Poly1305Sha256,
@@ -94,29 +116,29 @@ impl RingCipherSuite {
     }
 }
 
-impl Display for RingCipherSuite {
+impl Display for TlsCipherSuite {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(self.as_str())
     }
 }
 
-impl FromStr for RingCipherSuite {
+impl FromStr for TlsCipherSuite {
     type Err = TlsError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::ALL
+        Self::NAMED
             .into_iter()
             .find(|suite| suite.as_str() == value)
             .ok_or(TlsError::UnsupportedCipherSuite)
     }
 }
 
-/// Explicit rustls/ring protocol and cipher-suite posture.
+/// Explicit rustls protocol and cipher-suite posture.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TlsPosture {
     version_floor: TlsVersionFloor,
-    disabled_suites: BTreeSet<RingCipherSuite>,
-    enabled_suites: Vec<RingCipherSuite>,
+    disabled_suites: BTreeSet<TlsCipherSuite>,
+    enabled_suites: Vec<TlsCipherSuite>,
 }
 
 impl Default for TlsPosture {
@@ -124,7 +146,7 @@ impl Default for TlsPosture {
         Self {
             version_floor: TlsVersionFloor::default(),
             disabled_suites: BTreeSet::new(),
-            enabled_suites: RingCipherSuite::ALL.to_vec(),
+            enabled_suites: TlsCipherSuite::ALL.to_vec(),
         }
     }
 }
@@ -138,10 +160,10 @@ impl TlsPosture {
     /// protocol floor.
     pub fn new(
         version_floor: TlsVersionFloor,
-        disabled_suites: impl IntoIterator<Item = RingCipherSuite>,
+        disabled_suites: impl IntoIterator<Item = TlsCipherSuite>,
     ) -> Result<Self, TlsError> {
         let disabled_suites = disabled_suites.into_iter().collect::<BTreeSet<_>>();
-        let enabled_suites = RingCipherSuite::ALL
+        let enabled_suites = TlsCipherSuite::ALL
             .into_iter()
             .filter(|suite| !disabled_suites.contains(suite))
             .collect::<Vec<_>>();
@@ -162,13 +184,13 @@ impl TlsPosture {
 
     /// Returns the explicit disabled-suite blacklist.
     #[must_use]
-    pub const fn disabled_suites(&self) -> &BTreeSet<RingCipherSuite> {
+    pub const fn disabled_suites(&self) -> &BTreeSet<TlsCipherSuite> {
         &self.disabled_suites
     }
 
-    /// Returns enabled suites in ring provider preference order.
+    /// Returns enabled suites in provider preference order.
     #[must_use]
-    pub fn enabled_suites(&self) -> &[RingCipherSuite] {
+    pub fn enabled_suites(&self) -> &[TlsCipherSuite] {
         &self.enabled_suites
     }
 
@@ -192,7 +214,7 @@ impl TlsPosture {
     }
 
     fn checked_provider(&self) -> Result<Arc<CryptoProvider>, TlsError> {
-        let mut provider = rustls::crypto::ring::default_provider();
+        let mut provider = base_provider();
         provider.cipher_suites = self
             .enabled_suites
             .iter()
@@ -214,8 +236,77 @@ fn protocol_versions(
     }
 }
 
-fn supported_suite(suite: RingCipherSuite) -> Result<SupportedCipherSuite, TlsError> {
-    rustls::crypto::ring::ALL_CIPHER_SUITES
+fn base_provider() -> CryptoProvider {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    provider.cipher_suites = TlsCipherSuite::ALL
+        .iter()
+        .filter_map(|suite| supported_suite(*suite).ok())
+        .collect();
+    provider
+}
+
+/// The one crypto provider every Deck and Pier connection is built with:
+/// X25519MLKEM768 as the only key exchange and only the 256-bit TLS 1.3
+/// suites. Callers name no crypto backend; this is the single place it is
+/// chosen (ADR 0032).
+#[must_use]
+pub fn crypto_provider() -> Arc<CryptoProvider> {
+    static PROVIDER: std::sync::OnceLock<Arc<CryptoProvider>> = std::sync::OnceLock::new();
+    Arc::clone(PROVIDER.get_or_init(|| Arc::new(base_provider())))
+}
+
+/// A rustls client configuration builder on [`crypto_provider`], TLS 1.3 only.
+///
+/// # Errors
+///
+/// Returns an error if the provider and version selection is unusable.
+pub fn client_config_builder()
+-> Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>, TlsError> {
+    rustls::ClientConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&TLS13_ONLY)
+        .map_err(|_| TlsError::InvalidTlsPosture)
+}
+
+/// A rustls server configuration builder on [`crypto_provider`], TLS 1.3 only.
+///
+/// # Errors
+///
+/// Returns an error if the provider and version selection is unusable.
+pub fn server_config_builder()
+-> Result<rustls::ConfigBuilder<ServerConfig, rustls::WantsVerifier>, TlsError> {
+    ServerConfig::builder_with_provider(crypto_provider())
+        .with_protocol_versions(&TLS13_ONLY)
+        .map_err(|_| TlsError::InvalidTlsPosture)
+}
+
+/// A client configuration like a 0.24.x Deck's: TLS 1.3 with classical X25519
+/// only. For tests that prove such a peer is refused (ADR 0032).
+#[cfg(feature = "test-support")]
+#[must_use]
+pub fn classical_only_client_config(
+    roots: rustls::RootCertStore,
+    alpn: &[u8],
+) -> Option<rustls::ClientConfig> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&TLS13_ONLY)
+        .ok()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![alpn.to_vec()];
+    Some(config)
+}
+
+/// Installs [`crypto_provider`] as the process default, so rustls builders that
+/// name no provider use it. Safe to call again.
+pub fn install_default_provider() {
+    let _ = base_provider().install_default();
+}
+
+fn supported_suite(suite: TlsCipherSuite) -> Result<SupportedCipherSuite, TlsError> {
+    rustls::crypto::aws_lc_rs::ALL_CIPHER_SUITES
         .iter()
         .copied()
         .find(|candidate| candidate.suite() == suite.rustls_name())
@@ -513,15 +604,13 @@ impl ValidatedCertificate {
         certificate_chain: Vec<CertificateDer<'static>>,
         private_key: PrivateKeyDer<'static>,
     ) -> Result<CertifiedKey, TlsError> {
-        let certified_key = CertifiedKey::from_der(
-            certificate_chain,
-            private_key,
-            &rustls::crypto::ring::default_provider(),
-        )
-        .map_err(|error| match error {
-            rustls::Error::InconsistentKeys(_) => TlsError::CertificateKeyMismatch,
-            _ => TlsError::PrivateKeyRejected,
-        })?;
+        let certified_key =
+            CertifiedKey::from_der(certificate_chain, private_key, &crypto_provider()).map_err(
+                |error| match error {
+                    rustls::Error::InconsistentKeys(_) => TlsError::CertificateKeyMismatch,
+                    _ => TlsError::PrivateKeyRejected,
+                },
+            )?;
         certified_key
             .keys_match()
             .map_err(|_| TlsError::CertificateKeyMismatch)?;
@@ -951,7 +1040,7 @@ impl Display for TlsError {
     fn fmt(&self, formatter: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnsupportedVersionFloor => formatter.write_str("unsupported TLS version floor"),
-            Self::UnsupportedCipherSuite => formatter.write_str("unsupported ring cipher suite"),
+            Self::UnsupportedCipherSuite => formatter.write_str("unsupported TLS cipher suite"),
             Self::InvalidTlsPosture => formatter.write_str("TLS posture has no usable suite"),
             Self::EmptyCertificateChain => formatter.write_str("certificate chain is empty"),
             Self::MalformedCertificate => formatter.write_str("certificate DER is malformed"),
@@ -1107,31 +1196,37 @@ mod tests {
 
     #[test]
     fn suite_names_parse_format_order_and_filter() {
-        let parsed = RingCipherSuite::ALL
-            .map(|suite| suite.to_string().parse::<RingCipherSuite>().expect("suite"));
-        assert_eq!(parsed, RingCipherSuite::ALL);
-        let provider_names = rustls::crypto::ring::ALL_CIPHER_SUITES
+        let parsed = TlsCipherSuite::ALL
+            .map(|suite| suite.to_string().parse::<TlsCipherSuite>().expect("suite"));
+        assert_eq!(parsed, TlsCipherSuite::ALL);
+        let provider_names = crypto_provider()
+            .cipher_suites
             .iter()
             .map(|suite| suite.suite())
             .collect::<Vec<_>>();
-        let contract_names = RingCipherSuite::ALL
+        let contract_names = TlsCipherSuite::ALL
             .iter()
             .map(|suite| suite.rustls_name())
             .collect::<Vec<_>>();
         assert_eq!(contract_names, provider_names);
 
-        let disabled = [RingCipherSuite::Tls13Aes128GcmSha256];
+        let disabled = [TlsCipherSuite::Tls13Aes256GcmSha384];
         let posture = TlsPosture::new(TlsVersionFloor::default(), disabled).expect("posture");
         assert_eq!(
             posture.enabled_suites(),
-            RingCipherSuite::ALL
+            TlsCipherSuite::ALL
                 .iter()
                 .filter(|suite| !disabled.contains(suite))
                 .copied()
                 .collect::<Vec<_>>()
         );
         assert_eq!(
-            "not-a-suite".parse::<RingCipherSuite>(),
+            "TLS13_AES_128_GCM_SHA256".parse::<TlsCipherSuite>(),
+            Ok(TlsCipherSuite::Tls13Aes128GcmSha256),
+            "an earlier disabled_cipher_suites list still loads"
+        );
+        assert_eq!(
+            "not-a-suite".parse::<TlsCipherSuite>(),
             Err(TlsError::UnsupportedCipherSuite)
         );
     }
@@ -1139,7 +1234,7 @@ mod tests {
     #[test]
     fn empty_or_version_incompatible_suite_sets_fail() {
         assert_eq!(
-            TlsPosture::new(TlsVersionFloor::default(), RingCipherSuite::ALL),
+            TlsPosture::new(TlsVersionFloor::default(), TlsCipherSuite::ALL),
             Err(TlsError::InvalidTlsPosture)
         );
         assert_eq!(

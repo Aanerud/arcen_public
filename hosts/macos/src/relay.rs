@@ -73,6 +73,10 @@ pub enum RelayError {
     /// ([`ServiceMessage::HoldSignIn`]): the agent holds it, answers
     /// ([`SignInHoldRequest::answer`]) and parks again.
     SignInHold(SignInHoldRequest),
+    /// The service asked this parked agent whether the Pier is in use
+    /// ([`ServiceMessage::UseQuery`]): the agent answers
+    /// ([`UseQueryRequest::answer`]) and parks again.
+    UseQuery(UseQueryRequest),
 }
 
 /// A parked agent's [`ServiceMessage::HoldSignIn`], to be answered once the
@@ -92,6 +96,24 @@ impl SignInHoldRequest {
     /// Returns the socket error.
     pub async fn answer(mut self, held: bool) -> Result<(), RelayError> {
         write_line(&mut self.stream, &AgentMessage::SignInHeld { held }).await
+    }
+}
+
+/// A parked agent's [`ServiceMessage::UseQuery`], to be answered from the
+/// agent's own admission runtime.
+#[derive(Debug)]
+pub struct UseQueryRequest {
+    stream: UnixStream,
+}
+
+impl UseQueryRequest {
+    /// Tells the service whether this agent's session slot is held.
+    ///
+    /// # Errors
+    ///
+    /// Returns the socket error.
+    pub async fn answer(mut self, in_use: bool) -> Result<(), RelayError> {
+        write_line(&mut self.stream, &AgentMessage::UseAnswer { in_use }).await
     }
 }
 
@@ -116,6 +138,7 @@ impl std::fmt::Display for RelayError {
                 "asked to hold a streamed sign-in's hand-over ({} ms left)",
                 request.time_left.as_millis()
             ),
+            Self::UseQuery(_) => formatter.write_str("asked whether the Pier is in use"),
         }
     }
 }
@@ -265,6 +288,21 @@ impl QueuedRegistration {
 /// How often the service forgets parked agents whose socket has closed, so
 /// an idle service does not keep the sockets of agents that are gone.
 const PARKED_SWEEP: Duration = Duration::from_secs(30);
+
+/// The longest the service waits for the agents' answers to a status
+/// question.
+const USE_QUERY_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Asks the parked agent on `stream` whether its slot is held; `None` when
+/// it did not answer as asked.
+async fn ask_use(stream: &mut UnixStream) -> Option<bool> {
+    write_line(stream, &ServiceMessage::UseQuery).await.ok()?;
+    let line = read_line(stream).await.ok()??;
+    match serde_json::from_str(&line) {
+        Ok(AgentMessage::UseAnswer { in_use }) => Some(in_use),
+        _ => None,
+    }
+}
 
 /// A parked agent and its socket.
 struct Parked {
@@ -662,6 +700,57 @@ impl AgentRegistry {
                 None
             }
         }
+    }
+
+    /// Whether any agent's session slot is held, as each agent's own
+    /// `SessionAdmissionRuntime::observe_use` says (ADR 0033): one parked
+    /// slot of every agent process is asked ([`ServiceMessage::UseQuery`]),
+    /// and nothing is started or woken to ask. A relayed session whose
+    /// account has no agent that answered in [`USE_QUERY_TIMEOUT`] counts as
+    /// in use, as does an agent that could not be read while it serves one;
+    /// the attachment `asking` is the question's own and is not counted.
+    /// The asked slot is spent; its agent parks another.
+    pub async fn observe_use(&self, asking: u64) -> bool {
+        let mut asked = tokio::task::JoinSet::new();
+        for mut entry in self.take_one_parked_per_agent() {
+            asked.spawn(async move { (entry.agent.uid, ask_use(&mut entry.stream).await) });
+        }
+        let mut in_use = false;
+        let mut answered = std::collections::HashSet::new();
+        let _ = tokio::time::timeout(USE_QUERY_TIMEOUT, async {
+            while let Some(Ok((uid, answer))) = asked.join_next().await {
+                if let Some(held) = answer {
+                    answered.insert(uid);
+                    in_use |= held;
+                }
+            }
+        })
+        .await;
+        in_use
+            || self.active_sessions.lock().map_or(true, |sessions| {
+                sessions
+                    .iter()
+                    .any(|(id, uid)| *id != asking && !answered.contains(uid))
+            })
+    }
+
+    /// Takes one parked slot of each agent process, to ask it something; the
+    /// agent parks again afterwards.
+    fn take_one_parked_per_agent(&self) -> Vec<Parked> {
+        let Ok(mut parked) = self.parked.lock() else {
+            return Vec::new();
+        };
+        parked.retain(|entry| still_connected(&entry.stream));
+        let mut seen = std::collections::HashSet::new();
+        let mut taken = Vec::new();
+        let mut index = 0;
+        while index < parked.len() {
+            match parked[index].pid {
+                Some(pid) if !seen.insert(pid) => index += 1,
+                _ => taken.push(parked.swap_remove(index)),
+            }
+        }
+        taken
     }
 
     /// How many agents are parked.
@@ -1359,6 +1448,29 @@ where
     .await
 }
 
+/// Serves a share connection the service admitted into a pre-sign-in place
+/// (`held`). The place bounds the first record's check only: once the share is
+/// attached its life is the registry's, so `held` is given back and a Deck and
+/// its second display do not compete for the source's places.
+pub async fn serve_share_admitted<H>(
+    deck: arcen_transport::quic::SessionLaneSocket,
+    paired: &Arc<PairedPeers>,
+    source: std::net::IpAddr,
+    held: H,
+) {
+    let Some(book) = paired.book() else {
+        // No book to check against: the shared refusal path (the floor, the
+        // event, silence on the wire).
+        let _ = paired.shares().refuse_share_connection(deck).await;
+        return;
+    };
+    // The hub's event sink logs how the connection ended.
+    let _ = paired
+        .shares()
+        .serve_share_connection(deck, &book, source, move || drop(held))
+        .await;
+}
+
 /// The network service's own back-off on failed sign-ins.
 ///
 /// The password is checked in the desktop agent, and the login window and
@@ -1371,6 +1483,131 @@ where
 pub static SERVICE_AUTH_THROTTLE: std::sync::LazyLock<
     arcen_session::auth_throttle::HostAuthThrottle,
 > = std::sync::LazyLock::new(arcen_session::auth_throttle::HostAuthThrottle::default);
+
+/// The service's paired peers: the certificate directory and the material
+/// being served, which a reload may replace with another key, so the book is
+/// built for the identity served at each use.
+pub struct PairedPeers {
+    tls: Arc<crate::tls_material::TlsLifecycle>,
+    directory: std::path::PathBuf,
+    /// The shares of displays through the paired broker (ADR 0037): the
+    /// shared driver's hub, which every session and every share connection of
+    /// the service uses.
+    shares: arcen_session::share_driver::ShareHub,
+    snapshots: Arc<arcen_session::share_driver::ShareSnapshotCell>,
+    /// Reads an account's session from the console (a test gives its own).
+    console: std::sync::Mutex<crate::share::ConsoleProbe>,
+    /// Reads the `sharing` key and the paired-broker file off the relay.
+    _refresher: arcen_session::share_driver::SnapshotRefresher,
+}
+
+impl std::fmt::Debug for PairedPeers {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PairedPeers")
+            .field("directory", &self.directory)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PairedPeers {
+    /// The paired peers of the Pier serving `tls`, kept in `directory`.
+    #[must_use]
+    pub fn new(tls: Arc<crate::tls_material::TlsLifecycle>, directory: std::path::PathBuf) -> Self {
+        Self::with_sharing_source(
+            tls,
+            directory,
+            arcen_session::pier_config::SharingPolicy::default(),
+            None,
+        )
+    }
+
+    /// These peers with the administrator's `sharing` key `policy`, read
+    /// again from `source` every [`crate::share::SNAPSHOT_EVERY`] by a thread
+    /// of its own; a read that fails keeps the last good policy.
+    #[must_use]
+    pub fn with_sharing(
+        self,
+        policy: arcen_session::pier_config::SharingPolicy,
+        source: Option<crate::share::PolicySource>,
+    ) -> Self {
+        let Self { tls, directory, .. } = self;
+        Self::with_sharing_source(tls, directory, policy, source)
+    }
+
+    fn with_sharing_source(
+        tls: Arc<crate::tls_material::TlsLifecycle>,
+        directory: std::path::PathBuf,
+        policy: arcen_session::pier_config::SharingPolicy,
+        source: Option<crate::share::PolicySource>,
+    ) -> Self {
+        let snapshots = arcen_session::share_driver::ShareSnapshotCell::new();
+        let refresher = snapshots.spawn_refresher(
+            crate::share::SNAPSHOT_EVERY,
+            crate::share::snapshot_reader(Arc::clone(&tls), directory.clone(), policy, source),
+        );
+        let shares = arcen_session::share_driver::ShareHub::new(Arc::clone(&snapshots));
+        shares.set_event_sink(crate::share::log_event);
+        Self {
+            tls,
+            directory,
+            shares,
+            snapshots,
+            console: std::sync::Mutex::new(crate::share::real_console()),
+            _refresher: refresher,
+        }
+    }
+
+    fn console_probe(&self) -> crate::share::ConsoleProbe {
+        Arc::clone(
+            &self
+                .console
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    /// Replaces how the console is read (tests).
+    #[cfg(test)]
+    pub fn set_console_probe(&self, probe: crate::share::ConsoleProbe) {
+        *self
+            .console
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = probe;
+    }
+
+    /// The service's shares.
+    #[must_use]
+    pub fn shares(&self) -> &arcen_session::share_driver::ShareHub {
+        &self.shares
+    }
+
+    /// Reads the paired broker now instead of at the refresher's next turn
+    /// (a test pairs a broker and wants the offer at once).
+    #[cfg(test)]
+    pub fn refresh_shares_now(&self) {
+        let policy = self.snapshots.load().policy;
+        self.snapshots
+            .store(arcen_session::share_driver::ShareSnapshot {
+                paired: self.book().and_then(|book| book.paired_broker()),
+                policy,
+            });
+    }
+
+    /// The book for the key served now; `None` when its identity cannot be
+    /// read, which answers and issues nothing.
+    #[must_use]
+    pub fn book(
+        &self,
+    ) -> Option<arcen_session::paired_status::PairedPeerBook<arcen_session::paired_status::FileStore>>
+    {
+        let identity = self.tls.material().host_identity().ok()?;
+        Some(arcen_session::paired_status::PairedPeerBook::in_directory(
+            &self.directory,
+            identity.as_str(),
+        ))
+    }
+}
 
 /// One relayed sign-in, as the service's throttle sees it: the account the
 /// Deck named (never its credential) and how the agent answered.
@@ -1394,6 +1631,17 @@ pub struct SignInGate {
     deck_switch: bool,
     seen: Arc<std::sync::atomic::AtomicU8>,
     left: Arc<std::sync::atomic::AtomicU8>,
+    /// The paired peers (ADR 0033), and whether the service may check a
+    /// password for a pairing-only sign-in (`platform.service_checks_sign_in`).
+    paired: Option<(Arc<PairedPeers>, bool)>,
+    /// The sign-in is a pairing-only one: nothing is claimed or started.
+    pairing: bool,
+    /// This gate serves a connection whose purpose is pairing (ADR 0033).
+    pairing_allowed: bool,
+    /// The Deck's session sign-in asked for a status token.
+    token_wanted: bool,
+    /// The broker the Deck named (`via_broker`), as the shared note read it.
+    via: std::sync::Mutex<Option<String>>,
 }
 
 /// The account an agent that runs as a person serves, as the gate compares
@@ -1545,7 +1793,22 @@ impl SignInGate {
             deck_switch: false,
             seen: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             left: Arc::new(std::sync::atomic::AtomicU8::new(0)),
+            paired: None,
+            pairing: false,
+            pairing_allowed: false,
+            token_wanted: false,
+            via: std::sync::Mutex::new(None),
         }
+    }
+
+    /// The gate of a Pier that keeps paired peers (ADR 0033): it answers a
+    /// status question, issues a token to a sign-in that asks for one and
+    /// pairs a peer that only signs in to pair, which needs the service to
+    /// check passwords (`service_checks`).
+    #[must_use]
+    pub fn paired(mut self, peers: Arc<PairedPeers>, service_checks: bool) -> Self {
+        self.paired = Some((peers, service_checks));
+        self
     }
 
     /// The gate of an agent that runs as `served`'s person, which is given
@@ -1610,6 +1873,54 @@ impl SignInGate {
         SignInProgressReader(Arc::clone(&self.seen), Arc::clone(&self.left))
     }
 
+    /// Serves a connection whose opening preface said it is for pairing: a
+    /// pairing-only sign-in is then the gate's, not a refusal.
+    #[must_use]
+    pub const fn for_pairing(mut self) -> Self {
+        self.pairing_allowed = true;
+        self
+    }
+
+    /// Records the broker a signed-in Deck names (`via_broker`, ADR 0036) as
+    /// pending. `true` when `text` is such a message, so the relay does not
+    /// forward it to the agent.
+    #[must_use]
+    pub fn note_via_broker(&self, text: &str) -> bool {
+        if arcen_protocol::lanes::session_text_type(text).as_deref()
+            != Some(arcen_protocol::broker_pairing::VIA_BROKER)
+        {
+            return false;
+        }
+        if let (Some((peers, _)), Some(source)) = (self.paired.as_ref(), self.source)
+            && let Some(book) = peers.book()
+        {
+            let note = arcen_session::paired_status::ViaBrokerNote::new(Arc::new(book), source);
+            let _ = note.offer(text);
+            if let Some(fingerprint) = note.via_fingerprint() {
+                *self
+                    .via
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fingerprint);
+            }
+        }
+        true
+    }
+
+    /// The broker fingerprint the Deck named last, a claim the share
+    /// decision compares with the paired broker's.
+    fn via_fingerprint(&self) -> Option<String> {
+        self.via
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The paired peers and the Deck's address, when both are known.
+    fn share_context(&self) -> Option<(Arc<PairedPeers>, std::net::IpAddr)> {
+        let (peers, _) = self.paired.as_ref()?;
+        Some((Arc::clone(peers), self.source?))
+    }
+
     /// Reads a Deck message before the attachment: whether to forward it,
     /// answer it with a refusal instead, ask the directory whose the name is
     /// first ([`Self::after_lookup`]), or end the relay (a second sign-in on
@@ -1622,13 +1933,16 @@ impl SignInGate {
             username: String,
             #[serde(default, rename = "account_switch_v1")]
             switch_v1: bool,
+            #[serde(default)]
+            purpose: arcen_protocol::paired_status::SignInPurpose,
+            #[serde(default)]
+            status_token_requested: bool,
         }
         // Classified by its type first, as the agent reads it (shared
         // `session_text_type`): a type written with JSON escapes is the same
         // message to the agent. Only an `auth_response` is the gate's.
-        if arcen_protocol::lanes::session_text_type(text)
-            .is_none_or(|kind| kind != arcen_protocol::messages::AUTH_RESPONSE)
-        {
+        let kind = arcen_protocol::lanes::session_text_type(text);
+        if kind.is_none_or(|kind| kind != arcen_protocol::messages::AUTH_RESPONSE) {
             return DeckVerdict::Forward;
         }
         if self.decided {
@@ -1644,6 +1958,20 @@ impl SignInGate {
             return self.refuse(crate::auth::AuthFailure::InvalidCredentials);
         };
         self.deck_switch = account.switch_v1;
+        let plan = arcen_session::paired_status::PairingPlan::of(
+            account.purpose,
+            account.status_token_requested,
+        );
+        self.token_wanted = plan.issues_token;
+        if !plan.claims_slot {
+            // A pairing-only sign-in belongs to a connection that said so in
+            // its opening preface (`serve_peer_purpose`); on a session it is
+            // refused here, before any agent is told.
+            if !self.pairing_allowed {
+                return DeckVerdict::Close;
+            }
+            return self.begin_pairing(&account.username);
+        }
         // A name no account has is refused before it is looked up, routed
         // or remembered by the throttle (#712 R1-02).
         if account.username.len() > arcen_session::auth_throttle::MAX_ACCOUNT_NAME_BYTES {
@@ -1685,20 +2013,45 @@ impl SignInGate {
         }
     }
 
+    /// A pairing-only sign-in (ADR 0033): the same throttle and the same
+    /// service-side password check a session sign-in gets, and no agent, no
+    /// slot. Without the service's check there is no verification to use,
+    /// and the peer is refused.
+    fn begin_pairing(&mut self, username: &str) -> DeckVerdict {
+        use crate::auth::AuthFailure;
+        if !self.paired.as_ref().is_some_and(|(_, checks)| *checks) {
+            return DeckVerdict::Pair(false);
+        }
+        if username.is_empty() {
+            return self.refuse(AuthFailure::InvalidCredentials);
+        }
+        self.pairing = true;
+        match self.begin_attempt(username) {
+            Ok(()) => DeckVerdict::Check,
+            Err(refused) => refused,
+        }
+    }
+
     /// The sign-in may reach this agent: the service's throttle decides.
     fn admit_named(&mut self, username: &str) -> DeckVerdict {
         // The agent checks no password for an empty name.
         if username.is_empty() {
             return DeckVerdict::Forward;
         }
+        match self.begin_attempt(username) {
+            Ok(()) if self.checks_here() => DeckVerdict::Check,
+            Ok(()) => DeckVerdict::Forward,
+            Err(refused) => refused,
+        }
+    }
+
+    /// Starts the throttle's attempt for `username`, or the refusal it
+    /// answers with.
+    fn begin_attempt(&mut self, username: &str) -> Result<(), DeckVerdict> {
         match self.throttle.begin(self.source, username) {
             Ok(attempt) => {
                 self.attempt = Some(attempt);
-                if self.checks_here() {
-                    DeckVerdict::Check
-                } else {
-                    DeckVerdict::Forward
-                }
+                Ok(())
             }
             Err(refusal) => {
                 tracing::warn!(
@@ -1709,7 +2062,9 @@ impl SignInGate {
                      failures"
                 );
                 self.set_progress(SignInProgress::Throttled);
-                refusal_result(crate::auth::AuthFailure::TooManyAttempts.to_string())
+                Err(refusal_result(
+                    crate::auth::AuthFailure::TooManyAttempts.to_string(),
+                ))
             }
         }
     }
@@ -1776,6 +2131,12 @@ impl SignInGate {
         if let Some(attempt) = self.attempt.take() {
             attempt.finish(crate::auth::throttle_outcome(&checked));
         }
+        if self.pairing {
+            return match checked {
+                Ok(_) => DeckVerdict::Pair(true),
+                Err(failure) => self.refuse(failure),
+            };
+        }
         let Some(served) = self.served.as_ref().map(|served| served.account.uid()) else {
             return DeckVerdict::Close;
         };
@@ -1803,6 +2164,29 @@ impl SignInGate {
         if let Some(attempt) = self.attempt.take() {
             attempt.finish(arcen_session::auth_throttle::AttemptOutcome::Accepted);
         }
+    }
+
+    /// The agent's accepted `auth_result` with the status token this Deck
+    /// asked for (ADR 0033), issued now that the sign-in succeeded; `None`
+    /// leaves the result as it is (no token asked for, none issued).
+    fn with_status_token(&self, result: &arcen_protocol::messages::AuthResult) -> Option<String> {
+        if !self.token_wanted || !result.success {
+            return None;
+        }
+        let book = self.paired.as_ref()?.0.book()?;
+        let token = book
+            .issue(arcen_session::paired_status::epoch_secs())
+            .inspect_err(|refusal| {
+                tracing::warn!(
+                    target: arcen_telemetry::names::target::AUTH,
+                    reason = refusal.token(),
+                    "status token not issued"
+                );
+            })
+            .ok()?;
+        let mut result = result.clone();
+        result.status_token = Some(token);
+        serde_json::to_string(&result).ok()
     }
 
     /// Reads an agent's `auth_result` before the attachment, decoded once
@@ -1901,6 +2285,9 @@ enum DeckVerdict {
         /// Its uid, the served account's.
         uid: u32,
     },
+    /// A pairing-only sign-in (ADR 0033): the password was proved (`true`),
+    /// or this Pier cannot pair a peer (`false`). No agent is involved.
+    Pair(bool),
     /// The password was proved for another account, whose Deck can confirm
     /// a change of account: the hand-over decides (`run_switch`).
     Switch {
@@ -1909,6 +2296,325 @@ enum DeckVerdict {
         /// Its short name.
         user: String,
     },
+}
+
+/// How long the service waits to send a paired peer its answer.
+const PAIRED_SEND_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How long the service waits for the first record of a peer purpose.
+pub const PEER_RECORD_WAIT: Duration = Duration::from_secs(5);
+
+/// How long it waits for the answer to the prompt of a pairing.
+pub const PAIRING_ANSWER_WAIT: Duration = Duration::from_secs(30);
+
+/// Serves a connection that stated a peer purpose in its opening preface
+/// (`LanePurpose`: a status question, a pairing-only sign-in or a broker
+/// proving its key), before anything is attached, started or woken for a
+/// session (ADR 0033, ADR 0036). Returns `true` when it did: the connection
+/// is finished. For an ordinary session, `false`, at once: nothing is read,
+/// no timer runs, and the Deck attaches as always.
+///
+/// A purpose is stated before any prompt, so there is no race with the first
+/// record and no wait that a slow peer can miss: the record is waited for as
+/// long as [`PEER_RECORD_WAIT`], whenever it comes.
+pub async fn serve_peer_purpose(
+    deck: &mut arcen_transport::quic::SessionLaneSocket,
+    paired: &(Arc<PairedPeers>, bool),
+    registry: &AgentRegistry,
+    source: std::net::IpAddr,
+    purpose: arcen_protocol::lanes::LanePurpose,
+) -> bool {
+    use arcen_protocol::lanes::LanePurpose;
+    use arcen_protocol::lanes::SessionRecord;
+    use futures_util::{SinkExt as _, StreamExt as _};
+    let expected = match purpose {
+        LanePurpose::Session => return false,
+        LanePurpose::Pair => {
+            pair_in_service(deck, paired, source).await;
+            return true;
+        }
+        LanePurpose::Status => arcen_protocol::paired_status::STATUS_QUERY,
+        LanePurpose::BrokerPair => arcen_protocol::broker_pairing::BROKER_PAIR_BEGIN,
+        // A share connection is served before this (`serve_share_admitted`,
+        // with its pre-sign-in place); one that gets here is closed unanswered.
+        LanePurpose::Share => return true,
+    };
+    let first = tokio::time::timeout(PEER_RECORD_WAIT, deck.next()).await;
+    match first {
+        Ok(Some(Ok(SessionRecord::Text(text)))) => {
+            // The record may carry a bearer token: held in storage that is
+            // wiped when dropped from the moment it is received, whatever it
+            // turns out to be and however this ends (a hold that is
+            // cancelled included).
+            let text = PeerText::new(text);
+            if arcen_protocol::lanes::session_text_type(&text).as_deref() == Some(expected) {
+                if purpose == LanePurpose::Status {
+                    // No attachment of this connection exists: nothing is excluded.
+                    answer_status_query(deck, Some(paired), Some(registry), u64::MAX, &text).await;
+                } else {
+                    answer_broker_pairing(deck, paired, source, &text).await;
+                }
+            } else {
+                // Not the message the purpose names.
+                let _ = tokio::time::timeout(
+                    PAIRED_SEND_TIMEOUT,
+                    deck.send(SessionRecord::Close(None)),
+                )
+                .await;
+            }
+        }
+        // Closed, failed or silent for the whole wait: nothing to answer.
+        Ok(Some(Ok(SessionRecord::Close(_)) | Err(_)) | None) | Err(_) => {}
+        // Not text: not the message the purpose names.
+        Ok(Some(Ok(_))) => {
+            let _ =
+                tokio::time::timeout(PAIRED_SEND_TIMEOUT, deck.send(SessionRecord::Close(None)))
+                    .await;
+        }
+    }
+    true
+}
+
+/// A peer's received text, wiped when dropped.
+struct PeerText(String);
+
+impl PeerText {
+    fn new(text: String) -> Self {
+        Self(text)
+    }
+}
+
+impl std::ops::Deref for PeerText {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for PeerText {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(&mut self.0);
+        #[cfg(test)]
+        PEER_TEXT_WIPES.with(|wipes| wipes.set(wipes.get() + 1));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many received peer texts were wiped on this thread (tests only).
+    static PEER_TEXT_WIPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// A pairing-only sign-in, served here without an agent (ADR 0033): the
+/// service prompts as an agent would (the macOS Pier carries no disclaimer),
+/// takes the sign-in through its own throttle and password check, and issues
+/// the token. It claims no slot and starts, wakes and attaches nothing.
+async fn pair_in_service(
+    deck: &mut arcen_transport::quic::SessionLaneSocket,
+    paired: &(Arc<PairedPeers>, bool),
+    source: std::net::IpAddr,
+) {
+    use arcen_protocol::lanes::SessionRecord;
+    use arcen_protocol::messages::{AUTH_REQUEST, AuthRequest};
+    use futures_util::{SinkExt as _, StreamExt as _};
+    #[derive(serde::Deserialize)]
+    struct Purpose {
+        #[serde(default)]
+        purpose: arcen_protocol::paired_status::SignInPurpose,
+    }
+    let prompt = AuthRequest {
+        msg_type: AUTH_REQUEST.to_owned(),
+        auth_methods: arcen_protocol::auth::offered_sign_in_methods(),
+        challenge: String::new(),
+        salt: String::new(),
+        auth_mode: Some("pam".to_owned()),
+        disclaimer: None,
+        sign_in_disclaimer: None,
+        multi_monitor_v1: None,
+    };
+    let Ok(prompt) = serde_json::to_string(&prompt) else {
+        return;
+    };
+    let sent =
+        tokio::time::timeout(PAIRED_SEND_TIMEOUT, deck.send(SessionRecord::Text(prompt))).await;
+    if !matches!(sent, Ok(Ok(()))) {
+        return;
+    }
+    let Ok(Some(Ok(SessionRecord::Text(text)))) =
+        tokio::time::timeout(PAIRING_ANSWER_WAIT, deck.next()).await
+    else {
+        return;
+    };
+    let text = zeroize::Zeroizing::new(text);
+    // Only a pairing-only sign-in is served on a pairing connection.
+    let is_pair = arcen_protocol::lanes::session_text_type(&text).as_deref()
+        == Some(arcen_protocol::messages::AUTH_RESPONSE)
+        && serde_json::from_str::<Purpose>(&text)
+            .is_ok_and(|read| read.purpose == arcen_protocol::paired_status::SignInPurpose::Pair);
+    if !is_pair {
+        let _ =
+            tokio::time::timeout(PAIRED_SEND_TIMEOUT, deck.send(SessionRecord::Close(None))).await;
+        return;
+    }
+    let mut gate = SignInGate::new(&SERVICE_AUTH_THROTTLE, Some(source))
+        .paired(Arc::clone(&paired.0), paired.1)
+        .for_pairing();
+    let mut verdict = gate.on_deck_text(&text);
+    if verdict == DeckVerdict::Check {
+        let checked = check_sign_in(&text).await;
+        verdict = gate.after_check(checked);
+    }
+    drop(text);
+    match verdict {
+        DeckVerdict::Pair(proved) => answer_pairing(deck, Some(paired), proved).await,
+        DeckVerdict::Refuse(refusal) => {
+            let _ =
+                tokio::time::timeout(PAIRED_SEND_TIMEOUT, deck.send(SessionRecord::Text(refusal)))
+                    .await;
+        }
+        _ => {
+            let _ =
+                tokio::time::timeout(PAIRED_SEND_TIMEOUT, deck.send(SessionRecord::Close(None)))
+                    .await;
+        }
+    }
+}
+
+/// Answers a peer's status question in place of its sign-in (ADR 0033): the
+/// agents are read for "in use" whatever the token, held for the shared
+/// floor, then a valid token gets the reply and every connection is closed
+/// with no message and no reason. Nothing is logged that names the token.
+async fn answer_status_query(
+    deck: &mut arcen_transport::quic::SessionLaneSocket,
+    paired: Option<&(Arc<PairedPeers>, bool)>,
+    registry: Option<&AgentRegistry>,
+    session: u64,
+    text: &str,
+) {
+    use arcen_protocol::lanes::SessionRecord;
+    use arcen_session::paired_status::StatusAnswer;
+    use arcen_session::session_admission::PierUse;
+    use futures_util::SinkExt as _;
+    let started = std::time::Instant::now();
+    let book = paired.and_then(|(peers, _)| peers.book());
+    let in_use = match registry {
+        Some(registry) => registry.observe_use(session).await,
+        None => true,
+    };
+    let answer = book.map_or(StatusAnswer { reply: None }, |book| {
+        book.answer(text, arcen_session::paired_status::epoch_secs(), || {
+            if in_use {
+                PierUse::InUse
+            } else {
+                PierUse::Free
+            }
+        })
+    });
+    tokio::time::sleep(StatusAnswer::remaining_hold(started.elapsed())).await;
+    if let Some(reply) = answer.reply_text() {
+        let _ =
+            tokio::time::timeout(PAIRED_SEND_TIMEOUT, deck.send(SessionRecord::Text(reply))).await;
+    }
+    let _ = tokio::time::timeout(PAIRED_SEND_TIMEOUT, deck.send(SessionRecord::Close(None))).await;
+}
+
+/// Pairs with a broker that proves its key (ADR 0036): the shared decisions
+/// and floor, a challenge and one more record. The connection ends the same
+/// way whatever happens, with no reason.
+async fn answer_broker_pairing(
+    deck: &mut arcen_transport::quic::SessionLaneSocket,
+    paired: &(Arc<PairedPeers>, bool),
+    source: std::net::IpAddr,
+    text: &str,
+) {
+    use arcen_protocol::lanes::SessionRecord;
+    use arcen_session::paired_status::{StatusAnswer, epoch_secs};
+    use futures_util::{SinkExt as _, StreamExt as _};
+    let mut started = std::time::Instant::now();
+    let book = paired.0.book();
+    let challenge = book
+        .as_ref()
+        .and_then(|book| book.begin_broker_pairing(text, source, epoch_secs()));
+    let mut reply = None;
+    if let (Some(book), Some(challenge)) = (book.as_ref(), challenge) {
+        let sent = tokio::time::timeout(
+            PAIRED_SEND_TIMEOUT,
+            deck.send(SessionRecord::Text(challenge.text())),
+        )
+        .await;
+        if matches!(sent, Ok(Ok(()))) {
+            // The service has not prompted: the broker's next record is its proof.
+            if let Ok(Some(Ok(SessionRecord::Text(proof)))) =
+                tokio::time::timeout(PAIRED_SEND_TIMEOUT, deck.next()).await
+            {
+                started = std::time::Instant::now();
+                reply = book.finish_broker_pairing(&challenge, &proof, epoch_secs());
+            }
+        }
+    }
+    tokio::time::sleep(StatusAnswer::remaining_hold(started.elapsed())).await;
+    if let Some(reply) = reply {
+        let _ = tokio::time::timeout(
+            PAIRED_SEND_TIMEOUT,
+            deck.send(SessionRecord::Text(String::clone(&reply))),
+        )
+        .await;
+    }
+    let _ = tokio::time::timeout(PAIRED_SEND_TIMEOUT, deck.send(SessionRecord::Close(None))).await;
+}
+
+/// Answers a pairing-only sign-in whose password the service proved
+/// (`proved`): a status token, and a close. Nothing was claimed, started or
+/// touched. A Pier that cannot pair, or issue, says so and issues nothing.
+async fn answer_pairing(
+    deck: &mut arcen_transport::quic::SessionLaneSocket,
+    paired: Option<&(Arc<PairedPeers>, bool)>,
+    proved: bool,
+) {
+    use arcen_protocol::lanes::SessionRecord;
+    use futures_util::SinkExt as _;
+    let token = if proved {
+        paired.and_then(|(peers, _)| peers.book()).and_then(|book| {
+            book.issue(arcen_session::paired_status::epoch_secs())
+                .inspect_err(|refusal| {
+                    tracing::warn!(
+                        target: arcen_telemetry::names::target::AUTH,
+                        reason = refusal.token(),
+                        "pairing refused"
+                    );
+                })
+                .ok()
+        })
+    } else {
+        None
+    };
+    let paired_ok = token.is_some();
+    let result = arcen_protocol::messages::AuthResult {
+        msg_type: arcen_protocol::messages::AUTH_RESULT.to_owned(),
+        success: paired_ok,
+        message: if paired_ok {
+            "Paired".to_owned()
+        } else {
+            "This Pier cannot pair a peer".to_owned()
+        },
+        resume_grant: None,
+        resume_window_secs: None,
+        resumed: false,
+        error_code: None,
+        session_setup_failed: false,
+        status_token: token,
+    };
+    if let Ok(text) = serde_json::to_string(&result) {
+        let _ =
+            tokio::time::timeout(PAIRED_SEND_TIMEOUT, deck.send(SessionRecord::Text(text))).await;
+    }
+    let _ = tokio::time::timeout(PAIRED_SEND_TIMEOUT, deck.send(SessionRecord::Close(None))).await;
+    tracing::info!(
+        target: arcen_telemetry::names::target::AUTH,
+        paired = paired_ok,
+        "pairing-only sign-in ended"
+    );
 }
 
 /// The failed `auth_result` the service answers with `message`.
@@ -1922,6 +2628,7 @@ fn refusal_result(message: String) -> DeckVerdict {
         resumed: false,
         error_code: None,
         session_setup_failed: false,
+        status_token: None,
     })
     .map_or(DeckVerdict::Close, DeckVerdict::Refuse)
 }
@@ -2302,6 +3009,8 @@ where
     // truth waits for the Deck's `client_hello`, which only follows a
     // successful authentication.
     let mut session_started = false;
+    // Whether an agent's sign-in was accepted on this connection.
+    let mut signed_in = false;
     // Whether the grant carries the refine lane, from the Deck's own
     // `auth_response` (it travels through here to the agent).
     let mut refine_grant = false;
@@ -2332,6 +3041,52 @@ where
     );
 
     let mut deck_lost = false;
+    let (sign_out_tx, sign_out_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let mut sign_out_watch: Option<arcen_session::share_driver::ScopedTask> = None;
+    // The shares of this session's displays (ADR 0037): for a signed-in
+    // account's agent, over a Deck whose address and paired peers are known.
+    // The driver taps the operator's own lanes, after their final enqueue.
+    let shares = match (
+        gate.as_ref().and_then(SignInGate::share_context),
+        handover.as_ref().and_then(|handover| handover.agent_uid),
+    ) {
+        (Some((peers, source)), Some(uid)) => {
+            let opened = peers.shares().open_session(session, &lanes, source);
+            // No share starts before the agent's first native-state report.
+            opened.require_native_state();
+            // The account's own sign-out, seen independently of the agent's
+            // connection: the agent may keep running while it logs out.
+            let probe = peers.console_probe();
+            sign_out_watch = Some(arcen_session::share_driver::ScopedTask::spawn(
+                crate::share::watch_sign_out(
+                    Arc::downgrade(&opened.handle()),
+                    probe,
+                    uid,
+                    sign_out_tx,
+                ),
+            ));
+            Some(opened)
+        }
+        _ => None,
+    };
+    let mut sign_out_rx = sign_out_rx;
+    let share_wake = shares.as_ref().map(|shares| shares.wake());
+    let mut share_poll = tokio::time::interval(crate::share::SHARE_POLL);
+    share_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The operator asked for a key frame since the last poll: a share's need
+    // is met by it (`ShareSession::key_frame_due`).
+    let mut operator_key_frame = false;
+    let mut served_monitors: Vec<u16> = Vec::new();
+    // The agent's last report of its session's screen lock (the service adds
+    // a sign-out to it).
+    let mut native_locked = false;
+    let mut native_epoch = 0_u64;
+    let mut shares_finished = false;
+    let mut share_out = crate::share::ShareOut::default();
+    // The account signed out: terminal for this bound login, whatever the
+    // agent reports afterwards.
+    let mut signed_out_native = false;
+    let mut agent_gone = false;
     let result = loop {
         tokio::select! {
             biased;
@@ -2342,6 +3097,7 @@ where
                 }
             } => match event {
                 LaneRelayEvent::ToSession(record) => {
+                    operator_key_frame |= is_text_type(&record, arcen_protocol::messages::REQUEST_FULL_FRAME);
                     if let Err(error) = agent_tx.send(record_message(record)).await {
                         break Err(format!("to agent: {error}"));
                     }
@@ -2405,6 +3161,26 @@ where
                         }
                         break Err("Deck sent a service-only or ambiguous message".to_string());
                     }
+                    // A signed-in Deck names the broker it came through; the
+                    // service records it and the agent never sees it.
+                    if signed_in
+                        && gate.as_ref().is_some_and(|gate| gate.note_via_broker(text))
+                    {
+                        if let (Some(shares), Some(gate)) = (shares.as_ref(), gate.as_ref()) {
+                            shares.note_via_fingerprint(gate.via_fingerprint());
+                        }
+                        continue;
+                    }
+                    // The Deck's `share_start` and `share_stop` are the
+                    // service's: the agent never sees them. No share starts
+                    // while locked or before the first native-state report
+                    // (the driver refuses it).
+                    if signed_in
+                        && let Some(shares) = shares.as_ref()
+                        && shares.on_deck_text(text)
+                    {
+                        continue;
+                    }
                     session_started |= is_client_hello(text);
                     if relay.is_none()
                         && handover.is_some()
@@ -2463,6 +3239,16 @@ where
                                 let _ = deck.send(SessionRecord::Text(refusal)).await;
                                 break Ok(());
                             }
+                            DeckVerdict::Pair(proved) => {
+                                credentials.release();
+                                answer_pairing(
+                                    &mut deck,
+                                    gate.as_ref().and_then(|gate| gate.paired.as_ref()),
+                                    proved,
+                                )
+                                .await;
+                                break Ok(());
+                            }
                             DeckVerdict::Close | DeckVerdict::Lookup(_) | DeckVerdict::Check => {
                                 credentials.release();
                                 break Ok(());
@@ -2476,6 +3262,7 @@ where
                 {
                     drop(zeroize::Zeroizing::new(original));
                 }
+                operator_key_frame |= is_text_type(&record, arcen_protocol::messages::REQUEST_FULL_FRAME);
                 let closing = matches!(record, SessionRecord::Close(_));
                 if let Err(error) = agent_tx.send(record_message(record)).await {
                     break Err(format!("to agent: {error}"));
@@ -2490,9 +3277,15 @@ where
             }
             message = agent_rx.next() => {
                 let message = match message {
-                    None => break Ok(()),
+                    None => {
+                        agent_gone = true;
+                        break Ok(());
+                    }
                     Some(Ok(message)) => message,
-                    Some(Err(error)) => break Err(format!("from agent: {error}")),
+                    Some(Err(error)) => {
+                        agent_gone = true;
+                        break Err(format!("from agent: {error}"));
+                    }
                 };
                 let Some(mut record) = message_record(message) else {
                     continue;
@@ -2516,6 +3309,23 @@ where
                         "the agent sent a transport grant; refused"
                     );
                     break Err("the agent sent a grant only the transport issues".to_string());
+                }
+                // The agent's native-state report (its session's lock) is the
+                // service's, for its shares: never the Deck's.
+                if let SessionRecord::Text(text) = &record
+                    && arcen_protocol::lanes::session_text_type(text).as_deref()
+                        == Some(arcen_session::native_state::NATIVE_STATE)
+                {
+                    if !signed_out_native
+                        && let Some(report) = arcen_session::native_state::NativeStateReport::read(text)
+                    {
+                        native_locked = report.locked;
+                        native_epoch = native_epoch.max(report.lock_epoch);
+                        if let Some(shares) = shares.as_ref() {
+                            shares.apply_native_state(&report);
+                        }
+                    }
+                    continue;
                 }
                 // The agent's committed health is the service's to keep, for
                 // the minute's `HEALTH_SNAPSHOT`: never the Deck's. A relay
@@ -2570,6 +3380,7 @@ where
                     tracing::warn!(target: "arcen::relay", %refused, "agent claim refused");
                     break Err(refused.to_string());
                 }
+                signed_in |= claim == AgentSignInClaim::Accepted;
                 stats.to_deck += 1;
                 if relay.is_none()
                     && let (Some(handover), SessionRecord::Text(text)) = (handover.as_ref(), &record)
@@ -2670,6 +3481,12 @@ where
                             .login_finished(handover.connection, false);
                     }
                 }
+                if claim == AgentSignInClaim::Accepted
+                    && let (Some(gate), Some(result)) = (gate.as_ref(), auth_result.as_ref())
+                    && let Some(with_token) = gate.with_status_token(result)
+                {
+                    record = SessionRecord::Text(with_token);
+                }
                 if let (Some(gate), Some(result)) = (gate.as_mut(), auth_result.as_ref()) {
                     gate.on_agent_result(result);
                 }
@@ -2687,6 +3504,14 @@ where
                         continue;
                     }
                 };
+                if let (Some(shares), SessionRecord::Text(text)) = (shares.as_ref(), &control)
+                    && is_text_type(&control, SERVER_HELLO)
+                {
+                    if let Some(served) = arcen_protocol::share::served_monitors_of_hello_text(text) {
+                        shares.set_served_monitors(&served);
+                        served_monitors = served;
+                    }
+                }
                 // The lanes are granted only after a successful
                 // `auth_result`, which the ledger admitted above, and before
                 // the `server_hello` that follows it. A hello before any
@@ -2715,6 +3540,22 @@ where
                     }
                 }
                 let grant_after = relay.is_none() && claim == AgentSignInClaim::Accepted;
+                // The agent's own Close ends the session: the shares end and the
+                // Deck is told while its control lane is open, before the Close.
+                if matches!(control, SessionRecord::Close(_)) {
+                    agent_gone = true;
+                    if let Some(shares) = shares.as_ref() {
+                        crate::share::finish_shares(
+                            shares,
+                            &mut share_out,
+                            &mut deck,
+                            &connection,
+                            arcen_protocol::share::ShareEndReason::SessionEnded,
+                        )
+                        .await;
+                        shares_finished = true;
+                    }
+                }
                 let closing = matches!(control, SessionRecord::Close(_));
                 let prompt = relay.is_none()
                     && is_text_type(&control, arcen_protocol::messages::AUTH_REQUEST);
@@ -2731,6 +3572,8 @@ where
                     break Err(format!("to Deck: {error}"));
                 }
                 if closing {
+                    // The agent ended the session in order.
+                    agent_gone = true;
                     break Ok(());
                 }
                 if grant_after {
@@ -2758,6 +3601,88 @@ where
                 stats.side_channel_audio += 1;
                 if let Some(relay) = relay.as_mut() {
                     let _ = relay.route_to_deck(SessionRecord::Binary(frame));
+                }
+            }
+            // What the shares have to say reaches the Deck once its lanes are
+            // granted, best effort: share text is never the operator's failure.
+            () = async {
+                match share_wake.as_ref() {
+                    Some(wake) => wake.notified().await,
+                    None => std::future::pending().await,
+                }
+            }, if relay.is_some() => {
+                if let Some(shares) = shares.as_ref() {
+                    shares.deliver(|text| share_out.send(&mut deck, text));
+                }
+            }
+            // The account's session is signing out (agent still running).
+            Some(()) = async {
+                match sign_out_watch.as_ref() {
+                    Some(_) => sign_out_rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                signed_out_native = true;
+                if let Some(shares) = shares.as_ref() {
+                    shares.apply_native_state(&arcen_session::native_state::NativeStateReport::new(
+                        native_locked,
+                        true,
+                        false,
+                        native_epoch,
+                    ));
+                    // Terminal for this login: a later agent report cannot
+                    // undo it, and nothing starts again on this owner (the
+                    // offer is withdrawn; the Deck binds a new one).
+                    shares.close();
+                }
+            }
+            // Polled for the whole session: a guard is read once per wake-up,
+            // and an idle desktop wakes nothing.
+            _ = share_poll.tick(), if shares.is_some() => {
+                let Some(shares) = shares.as_ref() else {
+                    continue;
+                };
+                // The in-flight share write is driven every poll, then stats
+                // once a second (the driver paces them) and anything a full
+                // control sender refused is offered again.
+                if relay.is_some() {
+                    share_out.drive(&mut deck);
+                    shares.deliver(|text| share_out.send(&mut deck, text));
+                }
+                let operator_asked = std::mem::take(&mut operator_key_frame);
+                // Per display, re-evaluated each poll: a display's need is
+                // whatever its own shares say now, so a display that stopped
+                // or detached asks nothing, whatever another one needs, and a
+                // busy agent is retried with a fresh look, not a stale ticket.
+                if operator_asked {
+                    // The operator's own request is already on its way and
+                    // meets every share's need: their pacing commits with it.
+                    for monitor in &served_monitors {
+                        shares.commit_key_frame(shares.key_frame_ticket(*monitor, true));
+                    }
+                } else {
+                    let due: Vec<_> = served_monitors
+                        .iter()
+                        .map(|monitor| shares.key_frame_ticket(*monitor, false))
+                        .filter(arcen_session::share_driver::ShareKeyFrameTicket::is_due)
+                        .collect();
+                    // Written only when the agent's socket takes it now: a slow
+                    // agent costs the shares a retry, never the operator a
+                    // wait, and a failed write is theirs, not the relay's. The
+                    // pacing of the displays asked commits here, at the write.
+                    if !due.is_empty()
+                        && let Ok(text) = serde_json::to_string(
+                            &arcen_protocol::messages::RequestFullFrameMsg::default(),
+                        )
+                        && crate::share::try_send_nowait(
+                            &mut agent_tx,
+                            tokio_tungstenite::tungstenite::Message::Text(text),
+                        )
+                    {
+                        for ticket in due {
+                            shares.commit_key_frame(ticket);
+                        }
+                    }
                 }
             }
             _ = path_tick.tick(), if path_signal => {
@@ -2822,6 +3747,30 @@ where
     };
     if let Some(side_channel) = side_channel {
         side_channel.abort();
+    }
+    // Every share of the session ends with it, for the reason that ended it,
+    // and the Deck is told while its control lane still takes it; a Deck that
+    // is already gone is not waited for.
+    if let Some(watch) = sign_out_watch.take() {
+        drop(watch);
+    }
+    if let Some(shares) = shares.as_ref() {
+        let reason = if signed_out {
+            arcen_protocol::share::ShareEndReason::SignedOut
+        } else if agent_gone {
+            arcen_protocol::share::ShareEndReason::SessionEnded
+        } else {
+            arcen_protocol::share::ShareEndReason::Disconnected
+        };
+        if shares_finished {
+            shares.close();
+        } else if agent_gone || signed_out {
+            crate::share::finish_shares(shares, &mut share_out, &mut deck, &connection, reason)
+                .await;
+        } else {
+            shares.end(reason);
+            shares.close();
+        }
     }
     if let Some(relay) = relay.as_ref() {
         stats.lanes = relay.stats();
@@ -2978,6 +3927,7 @@ fn switch_candidate(text: &str) -> Option<(u32, String, bool)> {
         AgentMessage::Attached
         | AgentMessage::SignOutRequested { .. }
         | AgentMessage::SignInHeld { .. }
+        | AgentMessage::UseAnswer { .. }
         | AgentMessage::IncumbentCheck { .. }
         | AgentMessage::GrantChallenge { .. }
         | AgentMessage::CommittedHealth { .. } => None,
@@ -3010,6 +3960,7 @@ fn handover_refusal_result(
         resumed: false,
         error_code: None,
         session_setup_failed: false,
+        status_token: None,
     })
     .unwrap_or_default()
 }
@@ -3680,7 +4631,8 @@ pub async fn park(
         ServiceMessage::Refused { reason } => return Err(RelayError::Refused(reason)),
         ServiceMessage::Attach { .. }
         | ServiceMessage::SignOut { .. }
-        | ServiceMessage::HoldSignIn { .. } => {
+        | ServiceMessage::HoldSignIn { .. }
+        | ServiceMessage::UseQuery => {
             return Err(RelayError::Protocol(
                 "offered a Deck before registering".to_owned(),
             ));
@@ -3715,6 +4667,7 @@ pub async fn park(
                 stream,
             }))
         }
+        ServiceMessage::UseQuery => Err(RelayError::UseQuery(UseQueryRequest { stream })),
         ServiceMessage::Refused { reason } => Err(RelayError::Refused(reason)),
         ServiceMessage::PathSignal { .. } => Err(RelayError::Protocol(
             "received path signal before Deck attachment".to_owned(),
@@ -3808,7 +4761,8 @@ pub async fn open_audio_channel(
         ServiceMessage::Refused { reason } => Err(RelayError::Refused(reason)),
         ServiceMessage::Attach { .. }
         | ServiceMessage::SignOut { .. }
-        | ServiceMessage::HoldSignIn { .. } => Err(RelayError::Protocol(
+        | ServiceMessage::HoldSignIn { .. }
+        | ServiceMessage::UseQuery => Err(RelayError::Protocol(
             "offered a Deck on an audio channel".to_owned(),
         )),
     }
@@ -3944,6 +4898,7 @@ mod tests {
             resumed: false,
             error_code: None,
             session_setup_failed: false,
+            status_token: None,
         })
         .unwrap();
         let source: std::net::IpAddr = "203.0.113.7".parse().unwrap();
@@ -4624,6 +5579,7 @@ mod tests {
             resumed: false,
             error_code: None,
             session_setup_failed: setup,
+            status_token: None,
         };
         use crate::auth::AuthFailure;
         assert_eq!(
@@ -4693,6 +5649,8 @@ mod tests {
         _endpoints: (crate::net::Listener, quinn::Endpoint),
         dir: PathBuf,
         silence: Arc<std::sync::atomic::AtomicBool>,
+        /// The task running the relay, for a test that cancels it.
+        relay: tokio::task::JoinHandle<()>,
     }
 
     async fn lane_rig(name: &str) -> LaneRig {
@@ -4742,16 +5700,45 @@ mod tests {
     /// (the transport takes the lower of the two), and `blackhole` routes
     /// the Deck through a UDP forwarder the test can silence, so the Deck
     /// goes quiet without closing.
-    async fn lane_rig_wired(
+    /// A Deck connected to a Pier over loopback QUIC, before anything relays it.
+    #[allow(clippy::type_complexity)]
+    async fn lane_rig_connected(
         name: &str,
-        path_signal: bool,
-        relayed: Option<(u64, HandoverRelay)>,
-        gate: Option<SignInGate>,
         idle: Option<Duration>,
         blackhole: bool,
-    ) -> LaneRig {
+    ) -> (
+        arcen_transport::quic::SessionLaneSocket,
+        arcen_transport::quic::LaneConnection,
+        arcen_transport::quic::SessionLane,
+        (crate::net::Listener, quinn::Endpoint),
+        PathBuf,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        lane_rig_connected_for(
+            name,
+            idle,
+            blackhole,
+            arcen_protocol::lanes::LanePurpose::Session,
+        )
+        .await
+    }
+
+    /// [`lane_rig_connected`] for a Deck whose opening preface states `purpose`.
+    async fn lane_rig_connected_for(
+        name: &str,
+        idle: Option<Duration>,
+        blackhole: bool,
+        purpose: arcen_protocol::lanes::LanePurpose,
+    ) -> (
+        arcen_transport::quic::SessionLaneSocket,
+        arcen_transport::quic::LaneConnection,
+        arcen_transport::quic::SessionLane,
+        (crate::net::Listener, quinn::Endpoint),
+        PathBuf,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
         use arcen_protocol::lanes::LaneEndpoint;
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        arcen_transport::tls::install_default_provider();
         let dir = std::env::current_dir()
             .expect("current dir")
             .join("target")
@@ -4778,16 +5765,15 @@ mod tests {
         let address = listener.local_addr().expect("address");
         let mut roots = rustls::RootCertStore::empty();
         roots.add(certificate.der().clone()).expect("root");
-        let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let mut crypto =
+            rustls::ClientConfig::builder_with_provider(arcen_transport::tls::crypto_provider())
+                .with_safe_default_protocol_versions()
+                .expect("versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth();
         crypto.alpn_protocols = vec![arcen_transport::quic::DIRECT_QUIC_ALPN_PROTOCOL.to_vec()];
         let mut client_config = quinn::ClientConfig::new(Arc::new(
-            quinn::crypto::rustls::QuicClientConfig::try_from(crypto).expect("crypto"),
+            arcen_transport::quic::client_crypto(crypto).expect("crypto"),
         ));
         let mut deck_transport = arcen_transport::quic::lane_transport_config(
             &arcen_transport::BoundedTransportPolicy::default(),
@@ -4811,33 +5797,46 @@ mod tests {
                 remote_addr: address,
                 server_name: "localhost",
             },
-            arcen_transport::quic::LaneRuntimeConfig::new(LaneEndpoint::Deck),
+            arcen_transport::quic::LaneRuntimeConfig::new(LaneEndpoint::Deck).with_purpose(purpose),
         );
         let (accepted, connected) = tokio::join!(listener.accept_raw(), connect);
         let (pier, _peer) = accepted.expect("accept");
         let (deck, deck_control) = connected.expect("connect");
+        (pier, deck, deck_control, (listener, client), dir, silence)
+    }
+
+    async fn lane_rig_wired(
+        name: &str,
+        path_signal: bool,
+        relayed: Option<(u64, HandoverRelay)>,
+        gate: Option<SignInGate>,
+        idle: Option<Duration>,
+        blackhole: bool,
+    ) -> LaneRig {
+        let (pier, deck, deck_control, endpoints, dir, silence) =
+            lane_rig_connected(name, idle, blackhole).await;
         let (agent_end, relay_end) = tokio::io::duplex(64 * 1024);
-        match relayed {
+        let relay_task = match relayed {
             None => {
                 let relay = relay_lanes_gated(pier, relay_end, 1, None, path_signal, false, gate);
-                tokio::spawn(relay);
-            }
-            Some((session, handover)) => {
                 tokio::spawn(async move {
-                    let _ = relay_lanes_handover(
-                        pier,
-                        relay_end,
-                        session,
-                        None,
-                        path_signal,
-                        false,
-                        gate,
-                        Some(handover),
-                    )
-                    .await;
-                });
+                    let _ = relay.await;
+                })
             }
-        }
+            Some((session, handover)) => tokio::spawn(async move {
+                let _ = relay_lanes_handover(
+                    pier,
+                    relay_end,
+                    session,
+                    None,
+                    path_signal,
+                    false,
+                    gate,
+                    Some(handover),
+                )
+                .await;
+            }),
+        };
         let agent = tokio_tungstenite::WebSocketStream::from_raw_socket(
             agent_end,
             tokio_tungstenite::tungstenite::protocol::Role::Server,
@@ -4848,9 +5847,10 @@ mod tests {
             deck,
             deck_control,
             agent,
-            _endpoints: (listener, client),
+            _endpoints: endpoints,
             dir,
             silence,
+            relay: relay_task,
         }
     }
 
@@ -6589,4 +7589,583 @@ mod tests {
         assert_eq!(agent_end_class(&mut clean).await, "completed");
         std::fs::remove_dir_all(&clean.dir).ok();
     }
+
+    /// A Pier's paired peers over a certificate provisioned in a scratch
+    /// directory (`tls_material`'s own test setup).
+    fn paired_peers(name: &str) -> (Arc<PairedPeers>, PathBuf) {
+        let directory = std::env::current_dir()
+            .expect("current dir")
+            .join("target")
+            .join(format!("arcen-relay-paired-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        std::fs::create_dir_all(&directory).expect("directory");
+        crate::host_cert::provision(
+            &directory,
+            arcen_transport::cert_provisioning::ProvisioningRequest::Ensure,
+            &["pier.example.internal".to_owned()],
+            arcen_session::paired_status::epoch_secs(),
+        )
+        .expect("certificate");
+        let paths = crate::host_cert::MaterialPaths::in_directory(&directory);
+        let tls = Arc::new(
+            crate::tls_material::TlsLifecycle::load(&paths.certificate, &paths.key)
+                .expect("material"),
+        );
+        (
+            Arc::new(PairedPeers::new(tls, directory.clone())),
+            directory,
+        )
+    }
+
+    fn leaked_throttle() -> &'static arcen_session::auth_throttle::HostAuthThrottle {
+        Box::leak(Box::new(
+            arcen_session::auth_throttle::HostAuthThrottle::default(),
+        ))
+    }
+
+    /// What a rig's Deck receives next, as text; `None` when the Pier closed
+    /// the connection or said nothing within `wait`.
+    async fn next_text(
+        control: &mut arcen_transport::quic::SessionLane,
+        wait: Duration,
+    ) -> Option<String> {
+        use arcen_protocol::lanes::SessionRecord;
+        match tokio::time::timeout(wait, control.reader.next_record()).await {
+            Ok(Ok(SessionRecord::Text(text))) => Some(text),
+            _ => None,
+        }
+    }
+
+    async fn send_text(control: &arcen_transport::quic::SessionLane, text: String) {
+        use arcen_protocol::lanes::SessionRecord;
+        control
+            .sender
+            .send(arcen_transport::quic::session_record_bytes(
+                &SessionRecord::Text(text),
+            ))
+            .await
+            .expect("send");
+    }
+
+    /// Nothing was attached, started or changed for a session.
+    fn assert_no_session(registry: &AgentRegistry, what: &str) {
+        assert!(registry.audio_channels.lock().unwrap().is_empty(), "{what}");
+        assert!(
+            registry.active_sessions.lock().unwrap().is_empty(),
+            "{what}"
+        );
+    }
+
+    /// A broker's certificate and key, and its `via_broker` text.
+    struct TestBroker {
+        der: Vec<u8>,
+        pkcs8: Vec<u8>,
+    }
+
+    impl TestBroker {
+        fn new() -> Self {
+            let key_pair = rcgen::KeyPair::generate().expect("key");
+            let certificate =
+                rcgen::CertificateParams::new(vec!["broker.example.internal".to_owned()])
+                    .expect("params")
+                    .self_signed(&key_pair)
+                    .expect("cert");
+            Self {
+                der: certificate.der().to_vec(),
+                pkcs8: key_pair.serialize_der(),
+            }
+        }
+
+        fn fingerprint(&self) -> String {
+            arcen_protocol::broker_pairing::to_hex(&arcen_transport::key_proof::certificate_sha256(
+                &self.der,
+            ))
+        }
+    }
+
+    /// A received peer text is wiped on every way the service's handling of
+    /// it ends: an answer, a hold that is cancelled, a wrong type.
+    #[tokio::test]
+    async fn a_received_peer_text_is_wiped_however_the_service_ends() {
+        use arcen_protocol::lanes::LanePurpose;
+        let (peers, directory) = paired_peers("wipe");
+        let token = peers
+            .book()
+            .expect("book")
+            .issue(arcen_session::paired_status::epoch_secs())
+            .expect("issued")
+            .token
+            .to_string();
+        let registry = AgentRegistry::new(None, None);
+        let pair = (Arc::clone(&peers), false);
+        let source: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let wipes = || PEER_TEXT_WIPES.with(std::cell::Cell::get);
+        let query = serde_json::to_string(&arcen_protocol::paired_status::StatusQueryMsg::new(
+            token.clone(),
+        ))
+        .expect("query");
+
+        // Normal completion.
+        let before = wipes();
+        let (mut pier, _deck, control, _endpoints, dir, _silence) =
+            lane_rig_connected_for("wipe-done", None, false, LanePurpose::Status).await;
+        send_text(&control, query.clone()).await;
+        assert!(serve_peer_purpose(&mut pier, &pair, &registry, source, LanePurpose::Status).await);
+        assert_eq!(wipes(), before + 1, "answered");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Cancellation during the hold: the answer waits for the shared
+        // floor, and the future is dropped in the middle of it.
+        let before = wipes();
+        let (mut pier, _deck, control, _endpoints, dir, _silence) =
+            lane_rig_connected_for("wipe-cancel", None, false, LanePurpose::Status).await;
+        send_text(&control, query).await;
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(60),
+            serve_peer_purpose(&mut pier, &pair, &registry, source, LanePurpose::Status),
+        )
+        .await;
+        assert!(cancelled.is_err(), "the hold was still running");
+        assert_eq!(wipes(), before + 1, "cancelled during the hold");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // A wrong type, which may still carry the token.
+        let before = wipes();
+        let (mut pier, _deck, control, _endpoints, dir, _silence) =
+            lane_rig_connected_for("wipe-wrong", None, false, LanePurpose::BrokerPair).await;
+        send_text(
+            &control,
+            serde_json::to_string(&arcen_protocol::paired_status::StatusQueryMsg::new(token))
+                .expect("query"),
+        )
+        .await;
+        assert!(
+            serve_peer_purpose(&mut pier, &pair, &registry, source, LanePurpose::BrokerPair).await
+        );
+        assert_eq!(wipes(), before + 1, "wrong type");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// ADR 0033, ADR 0036: a peer that states its purpose in its opening
+    /// preface is served by the service itself, wherever its first record
+    /// falls (at once, or after a pause no timer waits for) and with a parked
+    /// agent or none: nothing is attached, started or changed for a session,
+    /// and no agent is offered the connection.
+    #[tokio::test]
+    async fn a_stated_peer_purpose_is_served_by_the_service_with_no_agent_attached() {
+        use arcen_protocol::lanes::LanePurpose;
+        let own = crate::auth::resolve_account(
+            &std::env::var("USER").unwrap_or_else(|_| "root".to_owned()),
+        )
+        .map(|account| account.uid);
+        let uid = own.expect("own uid");
+        let (peers, directory) = paired_peers("purpose");
+        let book = peers.book().expect("book");
+        let token = book
+            .issue(arcen_session::paired_status::epoch_secs())
+            .expect("issued")
+            .token
+            .to_string();
+        let identity = peers
+            .tls
+            .material()
+            .host_identity()
+            .expect("identity")
+            .as_str()
+            .to_owned();
+        let source: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+
+        for parked in [false, true] {
+            let name = if parked { "parked" } else { "empty" };
+            let path = scratch_socket(&format!("purpose-{name}"));
+            let listener = AgentRegistry::bind(&path).expect("bind");
+            let registry = AgentRegistry::new(None, None);
+            tokio::spawn(Arc::clone(&registry).run(listener));
+            let agent = parked.then(|| {
+                let agent_path = path.clone();
+                tokio::spawn(async move {
+                    // Parked: an `Attach` would return `Ok`; only a question is `Err`.
+                    park(&agent_path, DesktopSessionKind::User, own).await
+                })
+            });
+            if parked {
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+                while !registry.has_parked_user_agent(uid) {
+                    assert!(tokio::time::Instant::now() < deadline, "the agent parked");
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            }
+            let pair = (Arc::clone(&peers), false);
+
+            // A direct sign-in: no read, no timer, no answer; the Deck
+            // attaches as always.
+            let (mut pier, _deck, _control, _endpoints, dir, _silence) = lane_rig_connected_for(
+                &format!("direct-{name}"),
+                None,
+                false,
+                LanePurpose::Session,
+            )
+            .await;
+            assert_eq!(pier.lanes().peer_purpose(), Some(LanePurpose::Session));
+            let started = tokio::time::Instant::now();
+            let served = tokio::time::timeout(
+                Duration::from_millis(500),
+                serve_peer_purpose(&mut pier, &pair, &registry, source, LanePurpose::Session),
+            )
+            .await
+            .expect("a session purpose never waits");
+            assert!(!served);
+            assert!(
+                started.elapsed() < Duration::from_millis(100),
+                "{name}: added delay"
+            );
+            assert!(
+                registry.has_parked_user_agent(uid) == parked,
+                "{name}: nobody was asked"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+
+            // A status question, at once and after a pause longer than the
+            // old timed peek; an unknown token gets the same close.
+            for (label, delay, asked, replies) in [
+                ("prompt", Duration::ZERO, token.clone(), true),
+                ("delayed", Duration::from_millis(250), token.clone(), true),
+                ("unknown", Duration::from_millis(250), "0".repeat(64), false),
+            ] {
+                if parked && label != "prompt" {
+                    // The first question consumed the parked agent's slot
+                    // (it was asked, never offered the Deck).
+                    break;
+                }
+                let (mut pier, _deck, mut control, _endpoints, dir, _silence) =
+                    lane_rig_connected_for(
+                        &format!("status-{name}-{label}"),
+                        None,
+                        false,
+                        LanePurpose::Status,
+                    )
+                    .await;
+                assert_eq!(pier.lanes().peer_purpose(), Some(LanePurpose::Status));
+                let query = serde_json::to_string(
+                    &arcen_protocol::paired_status::StatusQueryMsg::new(asked),
+                )
+                .expect("query");
+                let served =
+                    serve_peer_purpose(&mut pier, &pair, &registry, source, LanePurpose::Status);
+                let peer = async {
+                    tokio::time::sleep(delay).await;
+                    send_text(&control, query).await;
+                };
+                let (served, ()) = tokio::join!(served, peer);
+                assert!(served, "{name}/{label}");
+                let reply = next_text(&mut control, Duration::from_secs(5)).await;
+                // A parked agent is only asked, and its test stream answers
+                // nothing: its reading is not asserted, only that it was
+                // never offered the Deck.
+                if !parked {
+                    assert_eq!(
+                        reply.as_deref(),
+                        replies.then_some(r#"{"type":"status","state":"ready"}"#),
+                        "{name}/{label}"
+                    );
+                }
+                assert_no_session(&registry, &format!("{name}/{label}"));
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+            if let Some(agent) = agent {
+                let slot = tokio::time::timeout(Duration::from_secs(5), agent)
+                    .await
+                    .expect("the agent's slot was used to ask")
+                    .expect("agent task");
+                assert!(
+                    matches!(slot, Err(RelayError::UseQuery(_))),
+                    "the agent must only be asked, never offered the Deck"
+                );
+            }
+
+            // A pairing: the service prompts and answers, delayed or not; this
+            // service does not check passwords, so it refuses, and nothing
+            // reaches an agent. A session sign-in on a pairing connection is
+            // closed with no answer.
+            for (label, delay, purpose_field, answers) in [
+                ("prompt", Duration::ZERO, "pair", true),
+                ("delayed", Duration::from_millis(250), "pair", true),
+                ("wrong", Duration::ZERO, "session", false),
+            ] {
+                let parked_before = registry.has_parked_user_agent(uid);
+                let (mut pier, _deck, mut control, _endpoints, dir, _silence) =
+                    lane_rig_connected_for(
+                        &format!("pair-{name}-{label}"),
+                        None,
+                        false,
+                        LanePurpose::Pair,
+                    )
+                    .await;
+                assert_eq!(pier.lanes().peer_purpose(), Some(LanePurpose::Pair));
+                let served =
+                    serve_peer_purpose(&mut pier, &pair, &registry, source, LanePurpose::Pair);
+                let sign_in = format!(
+                    r#"{{"type":"auth_response","method":"pam","username":"alice","credential":"x","purpose":"{purpose_field}","screen_width":1,"screen_height":1}}"#
+                );
+                let peer = async {
+                    // Prompt first: the peer waits for it.
+                    let prompt = next_text(&mut control, Duration::from_secs(5)).await;
+                    assert!(prompt.is_some_and(|text| text.contains("auth_request")));
+                    tokio::time::sleep(delay).await;
+                    send_text(&control, sign_in).await;
+                    next_text(&mut control, Duration::from_secs(5)).await
+                };
+                let (served, answer) = tokio::join!(served, peer);
+                assert!(served, "{name}/{label}");
+                assert_eq!(
+                    answer.is_some_and(|text| text.contains("This Pier cannot pair a peer")),
+                    answers,
+                    "{name}/{label}"
+                );
+                assert_eq!(
+                    registry.has_parked_user_agent(uid),
+                    parked_before,
+                    "{name}/{label}"
+                );
+                assert_no_session(&registry, &format!("{name}/{label}"));
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+
+            // A broker proving its key: the begin, at once or late, the
+            // challenge, the proof, the token; and a begin for a broker nobody
+            // named is closed with nothing.
+            for (label, delay) in [
+                ("prompt", Duration::ZERO),
+                ("delayed", Duration::from_millis(250)),
+            ] {
+                let broker = TestBroker::new();
+                let via = serde_json::to_string(
+                    &arcen_protocol::broker_pairing::ViaBrokerMsg::new(broker.fingerprint()),
+                )
+                .expect("via");
+                let book = peers.book().expect("book");
+                let now = arcen_session::paired_status::epoch_secs();
+                book.revoke_all().expect("free");
+                assert_eq!(
+                    book.note_via_broker(&via, source, now),
+                    arcen_session::paired_status::ViaBrokerOutcome::Recorded
+                );
+                let (mut pier, _deck, mut control, _endpoints, dir, _silence) =
+                    lane_rig_connected_for(
+                        &format!("broker-{name}-{label}"),
+                        None,
+                        false,
+                        LanePurpose::BrokerPair,
+                    )
+                    .await;
+                assert_eq!(pier.lanes().peer_purpose(), Some(LanePurpose::BrokerPair));
+                let served = serve_peer_purpose(
+                    &mut pier,
+                    &pair,
+                    &registry,
+                    source,
+                    LanePurpose::BrokerPair,
+                );
+                let identity = identity.clone();
+                let peer = async {
+                    tokio::time::sleep(delay).await;
+                    let begin = serde_json::to_string(
+                        &arcen_protocol::broker_pairing::BrokerPairBeginMsg::new(
+                            broker.fingerprint(),
+                        ),
+                    )
+                    .expect("begin");
+                    send_text(&control, begin).await;
+                    let challenge = next_text(&mut control, Duration::from_secs(5)).await?;
+                    let nonce =
+                        arcen_protocol::broker_pairing::BrokerPairChallengeMsg::read(&challenge)?
+                            .nonce_bytes()?;
+                    let (scheme, signature) = arcen_transport::key_proof::sign_with_pkcs8(
+                        &broker.pkcs8,
+                        &arcen_protocol::broker_pairing::proof_message(&nonce, &identity),
+                    )?;
+                    let proof = serde_json::to_string(
+                        &arcen_protocol::broker_pairing::BrokerPairProofMsg::new(
+                            &broker.der,
+                            scheme,
+                            &signature,
+                        ),
+                    )
+                    .ok()?;
+                    send_text(&control, proof).await;
+                    next_text(&mut control, Duration::from_secs(5)).await
+                };
+                let (served, paired_text) = tokio::join!(served, peer);
+                assert!(served, "{name}/{label}");
+                let paired_msg = paired_text
+                    .and_then(|text| arcen_protocol::broker_pairing::BrokerPairedMsg::read(&text))
+                    .unwrap_or_else(|| panic!("{name}/{label}: the broker was paired"));
+                assert_eq!(paired_msg.status_token.token.len(), 64);
+                assert_eq!(
+                    book.list_brokers(arcen_session::paired_status::epoch_secs())
+                        .unwrap()
+                        .paired
+                        .unwrap()
+                        .fingerprint,
+                    broker.fingerprint()
+                );
+                assert_no_session(&registry, &format!("{name}/{label}"));
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+            let stranger = TestBroker::new();
+            let (mut pier, _deck, mut control, _endpoints, dir, _silence) = lane_rig_connected_for(
+                &format!("broker-stranger-{name}"),
+                None,
+                false,
+                LanePurpose::BrokerPair,
+            )
+            .await;
+            let begin = serde_json::to_string(
+                &arcen_protocol::broker_pairing::BrokerPairBeginMsg::new(stranger.fingerprint()),
+            )
+            .expect("begin");
+            send_text(&control, begin).await;
+            assert!(
+                serve_peer_purpose(&mut pier, &pair, &registry, source, LanePurpose::BrokerPair)
+                    .await
+            );
+            assert_eq!(next_text(&mut control, Duration::from_secs(5)).await, None);
+            assert_no_session(&registry, name);
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = std::fs::remove_file(&path);
+        }
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// ADR 0033: a pairing-only sign-in takes the service's own throttle and
+    /// password check and never the agent's route; a refused credential is the
+    /// failure a session sign-in gets; a Pier that does not check passwords
+    /// itself cannot pair.
+    #[test]
+    fn a_pairing_sign_in_uses_the_service_check_and_never_the_agent() {
+        let (peers, directory) = paired_peers("pair-gate");
+        let pair = |purpose: &str| {
+            format!(
+                r#"{{"type":"auth_response","method":"password","username":"alice","credential":"x","purpose":"{purpose}","screen_width":1,"screen_height":1}}"#
+            )
+        };
+        let source: std::net::IpAddr = "203.0.113.11".parse().unwrap();
+        let mut gate = SignInGate::new(leaked_throttle(), Some(source))
+            .paired(Arc::clone(&peers), true)
+            .for_pairing();
+        assert_eq!(gate.on_deck_text(&pair("pair")), DeckVerdict::Check);
+        let proved = Ok(crate::auth::Authenticated {
+            user: "alice".to_owned(),
+            uid: Some(501),
+        });
+        assert_eq!(gate.after_check(proved), DeckVerdict::Pair(true));
+        // The same refusal a session sign-in gets for the same failure.
+        let mut gate = SignInGate::new(leaked_throttle(), Some(source))
+            .paired(Arc::clone(&peers), true)
+            .for_pairing();
+        assert_eq!(gate.on_deck_text(&pair("pair")), DeckVerdict::Check);
+        let refused = gate.after_check(Err(crate::auth::AuthFailure::InvalidCredentials));
+        assert_eq!(
+            refused,
+            refusal_result(crate::auth::AuthFailure::InvalidCredentials.to_string())
+        );
+        // No service-side check, nothing to verify with.
+        let mut gate = SignInGate::new(leaked_throttle(), Some(source))
+            .paired(Arc::clone(&peers), false)
+            .for_pairing();
+        assert_eq!(gate.on_deck_text(&pair("pair")), DeckVerdict::Pair(false));
+        // On a session connection a pairing-only sign-in is refused before
+        // any agent is told.
+        let mut gate = SignInGate::new(leaked_throttle(), Some(source)).paired(peers, true);
+        assert_eq!(gate.on_deck_text(&pair("pair")), DeckVerdict::Close);
+        // A session sign-in is not a pairing, and asks for a token only when
+        // it says so.
+        let mut gate = SignInGate::new(leaked_throttle(), Some(source));
+        assert_eq!(gate.on_deck_text(&pair("session")), DeckVerdict::Forward);
+        assert!(!gate.token_wanted);
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// ADR 0033: the status token a session sign-in asked for is put on the
+    /// agent's accepted `auth_result` by the service, only then.
+    #[test]
+    fn a_status_token_rides_only_an_accepted_sign_in_that_asked_for_one() {
+        let (peers, directory) = paired_peers("token");
+        let ask = |requested: bool| {
+            format!(
+                r#"{{"type":"auth_response","method":"password","username":"alice","credential":"x","status_token_requested":{requested},"screen_width":1,"screen_height":1}}"#
+            )
+        };
+        let result = |success| arcen_protocol::messages::AuthResult {
+            msg_type: arcen_protocol::messages::AUTH_RESULT.to_owned(),
+            success,
+            message: "Authenticated".to_owned(),
+            resume_grant: None,
+            resume_window_secs: None,
+            resumed: false,
+            error_code: None,
+            session_setup_failed: false,
+            status_token: None,
+        };
+        let source: std::net::IpAddr = "203.0.113.12".parse().unwrap();
+        let mut asked =
+            SignInGate::new(leaked_throttle(), Some(source)).paired(Arc::clone(&peers), false);
+        assert_eq!(asked.on_deck_text(&ask(true)), DeckVerdict::Forward);
+        let text = asked.with_status_token(&result(true)).expect("issued");
+        let carried: arcen_protocol::messages::AuthResult =
+            serde_json::from_str(&text).expect("auth_result");
+        assert!(carried.status_token.is_some_and(|issued| {
+            arcen_protocol::paired_status::is_status_token_shape(&issued.token)
+        }));
+        assert!(asked.with_status_token(&result(false)).is_none());
+        let mut quiet = SignInGate::new(leaked_throttle(), Some(source)).paired(peers, false);
+        assert_eq!(quiet.on_deck_text(&ask(false)), DeckVerdict::Forward);
+        assert!(quiet.with_status_token(&result(true)).is_none());
+        let _ = std::fs::remove_dir_all(&directory);
+    }
+
+    /// ADR 0033: "in use" is each agent's own reading, asked of a parked slot;
+    /// the service keeps no rule beyond which agents exist.
+    #[tokio::test]
+    async fn the_service_asks_the_parked_agents_whether_the_pier_is_in_use() {
+        let own = crate::auth::resolve_account(
+            &std::env::var("USER").unwrap_or_else(|_| "root".to_owned()),
+        )
+        .map(|account| account.uid);
+        let uid = own.expect("own uid");
+        let path = scratch_socket("use-query");
+        let listener = AgentRegistry::bind(&path).expect("bind");
+        let registry = AgentRegistry::new(None, None);
+        tokio::spawn(Arc::clone(&registry).run(listener));
+        // No agent and no session: free, and nothing was started to ask.
+        assert!(!registry.observe_use(1).await);
+        // A session whose agent cannot be asked is in use; its own
+        // attachment, the question's, is not.
+        registry.active_sessions.lock().unwrap().insert(2, uid);
+        assert!(registry.observe_use(1).await);
+        assert!(!registry.observe_use(2).await);
+        for held in [true, false] {
+            let agent_path = path.clone();
+            let agent = tokio::spawn(async move {
+                match park(&agent_path, DesktopSessionKind::User, own).await {
+                    Err(RelayError::UseQuery(request)) => request.answer(held).await.is_ok(),
+                    _ => false,
+                }
+            });
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !registry.has_parked_user_agent(uid) {
+                assert!(tokio::time::Instant::now() < deadline, "the agent parked");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // The answering agent is the reading, whatever the sessions.
+            assert_eq!(registry.observe_use(1).await, held);
+            assert!(agent.await.expect("agent"));
+            // The asked slot was used up; the agent parks another.
+            assert!(!registry.has_parked_user_agent(uid));
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    mod share;
 }

@@ -14,6 +14,9 @@ pub mod audio_lane;
 pub mod audio_output;
 pub mod audio_player;
 pub mod audio_worker;
+pub mod broker;
+#[cfg(test)]
+mod broker_pairing_tests;
 pub mod clipboard_controller;
 pub mod clipboard_session;
 pub mod connector;
@@ -22,12 +25,18 @@ pub mod diagnose;
 pub mod frame_queue;
 pub mod frame_sync;
 pub mod lanes;
+#[cfg(any(test, feature = "test-support"))]
+pub mod loopback_broker;
 pub mod media_worker;
 pub mod monitor_router;
 pub mod multi_monitor;
+pub mod paired_status;
 pub mod raw_hid;
 pub mod session;
 pub mod session_events;
+pub mod share_relay;
+#[cfg(all(test, feature = "test-support"))]
+mod share_tests;
 #[cfg(test)]
 mod test_support;
 pub mod tls;

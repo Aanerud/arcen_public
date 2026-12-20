@@ -1610,6 +1610,19 @@ pub struct AuthResponse {
     /// before. Absent and `false` for every older Deck.
     #[serde(default, skip_serializing_if = "is_false")]
     pub account_switch_v1: bool,
+    /// What this sign-in is for. `pair` checks the credentials and issues a
+    /// status token and nothing else (no session slot, no desktop, no
+    /// displays; ADR 0033). Absent for every older peer: a session.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::paired_status::SignInPurpose::is_session"
+    )]
+    pub purpose: crate::paired_status::SignInPurpose,
+    /// The peer asks for a status token, to ask this Pier later whether it
+    /// is free without signing in (ADR 0033). Honoured only on a sign-in
+    /// that succeeds. Absent and `false` for every older peer.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub status_token_requested: bool,
 }
 
 /// Whether a sign-in answer that did not parse as an [`AuthResponse`] is
@@ -1977,6 +1990,8 @@ impl std::fmt::Debug for AuthResponse {
             .field("display_refresh_v1", &self.display_refresh_v1)
             .field("desk_privacy_request", &self.desk_privacy_request)
             .field("account_switch_v1", &self.account_switch_v1)
+            .field("purpose", &self.purpose)
+            .field("status_token_requested", &self.status_token_requested)
             .finish()
     }
 }
@@ -2049,6 +2064,8 @@ impl AuthResponse {
             display_refresh_v1: None,
             desk_privacy_request: None,
             account_switch_v1: false,
+            purpose: crate::paired_status::SignInPurpose::Session,
+            status_token_requested: false,
         }
     }
 
@@ -2080,6 +2097,8 @@ impl AuthResponse {
             display_refresh_v1: None,
             desk_privacy_request: None,
             account_switch_v1: false,
+            purpose: crate::paired_status::SignInPurpose::Session,
+            status_token_requested: false,
         }
     }
 
@@ -2111,6 +2130,8 @@ impl AuthResponse {
             display_refresh_v1: None,
             desk_privacy_request: None,
             account_switch_v1: false,
+            purpose: crate::paired_status::SignInPurpose::Session,
+            status_token_requested: false,
         }
     }
 
@@ -2143,6 +2164,8 @@ impl AuthResponse {
             display_refresh_v1: None,
             desk_privacy_request: None,
             account_switch_v1: false,
+            purpose: crate::paired_status::SignInPurpose::Session,
+            status_token_requested: false,
         }
     }
 
@@ -2359,6 +2382,22 @@ impl AuthResponse {
         self.account_switch_v1 = supported;
         self
     }
+
+    /// Makes this sign-in a pairing-only one ([`Self::purpose`]).
+    #[must_use]
+    pub const fn pairing_only(mut self) -> Self {
+        self.purpose = crate::paired_status::SignInPurpose::Pair;
+        self.status_token_requested = true;
+        self
+    }
+
+    /// Asks for a status token on a successful sign-in
+    /// ([`Self::status_token_requested`]).
+    #[must_use]
+    pub const fn with_status_token_requested(mut self, requested: bool) -> Self {
+        self.status_token_requested = requested;
+        self
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2385,6 +2424,10 @@ pub struct AuthResult {
     /// an authentication refusal.
     #[serde(default, skip_serializing_if = "is_false")]
     pub session_setup_failed: bool,
+    /// The status token the peer asked for
+    /// ([`AuthResponse::status_token_requested`]), on a successful sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_token: Option<crate::paired_status::IssuedStatusToken>,
 }
 
 impl AuthResult {
@@ -2402,6 +2445,7 @@ impl AuthResult {
             resumed: false,
             error_code: None,
             session_setup_failed: true,
+            status_token: None,
         }
     }
 }
@@ -2421,6 +2465,7 @@ impl std::fmt::Debug for AuthResult {
             .field("resumed", &self.resumed)
             .field("error_code", &self.error_code)
             .field("session_setup_failed", &self.session_setup_failed)
+            .field("status_token", &self.status_token)
             .finish()
     }
 }
@@ -3749,6 +3794,13 @@ pub struct ServerHelloMsg {
     /// desk_privacy::DeskPrivacyStatus` reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desk_privacy: Option<String>,
+    /// Whether this Pier's clock agrees with the NTP server its operator
+    /// named, and by how much (ADR 0035). Absent when the Pier names none,
+    /// and from older Piers: "clock: none". Its frames' wire-clock stamps
+    /// are comparable with a Deck's own clock only when both claim `synced`
+    /// against the same server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock: Option<crate::clock::ClockClaimMsg>,
 }
 
 /// A host's operating system, as its hello tells it.
@@ -5014,6 +5066,13 @@ pub struct HealthStatsMsg {
     /// to name (and every older host).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_notice: Option<String>,
+    /// The Pier's clock state now (ADR 0035), sent with every health window
+    /// so a Deck never trusts the hello's claim for a whole session: a
+    /// server that becomes unreachable, or a clock that steps, shows here
+    /// within a window. Absent: the Pier names no clock source (and every
+    /// older Pier).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock: Option<crate::clock::ClockClaimMsg>,
 }
 
 /// Longest `limited_by` token a [`MonitorRateMsg`] may carry.
@@ -5184,6 +5243,7 @@ impl Default for HealthStatsMsg {
             path: None,
             monitors: Vec::new(),
             host_notice: None,
+            clock: None,
         }
     }
 }
@@ -6858,6 +6918,43 @@ mod tests {
     }
 
     #[test]
+    fn pairing_fields_are_absent_unless_used_and_older_peers_read_them_as_a_session() {
+        use crate::paired_status::{IssuedStatusToken, SignInPurpose};
+        let plain = serde_json::to_value(AuthResponse::pam("bob", "pw")).unwrap();
+        assert!(plain.get("purpose").is_none());
+        assert!(plain.get("status_token_requested").is_none());
+        let pair = serde_json::to_value(AuthResponse::pam("bob", "pw").pairing_only()).unwrap();
+        assert_eq!(pair["purpose"], "pair");
+        assert_eq!(pair["status_token_requested"], true);
+        let back: AuthResponse = serde_json::from_value(pair).unwrap();
+        assert_eq!(back.purpose, SignInPurpose::Pair);
+        assert!(!back.purpose.claims_slot());
+        let legacy: AuthResponse = serde_json::from_value(serde_json::json!({
+            "type": "auth_response", "method": "pam", "username": "bob",
+            "credential": "pw", "screen_width": 1, "screen_height": 1,
+        }))
+        .unwrap();
+        assert!(legacy.purpose.claims_slot());
+        assert!(!legacy.status_token_requested);
+
+        let result: AuthResult = serde_json::from_value(serde_json::json!({
+            "type": "auth_result", "success": true,
+            "status_token": {"token": "ab".repeat(32), "valid_secs": 60},
+        }))
+        .unwrap();
+        assert_eq!(
+            result.status_token,
+            Some(IssuedStatusToken {
+                token: "ab".repeat(32).into(),
+                valid_secs: 60
+            })
+        );
+        assert!(!format!("{result:?}").contains(&"ab".repeat(32)));
+        let none = serde_json::to_value(AuthResult::session_setup_refused("x")).unwrap();
+        assert!(none.get("status_token").is_none());
+    }
+
+    #[test]
     fn only_a_deck_that_asks_is_offered_a_change_of_account() {
         let older = AuthResponse::password("bob", "pw");
         let json = serde_json::to_value(&older).unwrap();
@@ -7677,6 +7774,7 @@ mod tests {
         assert_eq!(serde_json::from_value::<AuthResult>(json).unwrap(), setup);
         let refusal = AuthResult {
             session_setup_failed: false,
+            status_token: None,
             ..setup
         };
         assert!(serde_json::to_value(&refusal)
@@ -7696,6 +7794,7 @@ mod tests {
             resumed: true,
             error_code: None,
             session_setup_failed: false,
+            status_token: None,
         };
         assert_eq!(
             serde_json::from_value::<AuthResult>(serde_json::to_value(&result).unwrap()).unwrap(),

@@ -95,9 +95,9 @@ pub(crate) fn client_identity() -> Issued {
     }
 }
 
-/// Returns the shared rustls crypto provider (ring) used by every fixture.
+/// Returns the shared rustls crypto provider used by every fixture.
 pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    arcen_transport::tls::crypto_provider()
 }
 
 /// Builds a server-side rustls config trusting only `trusted_client_cert`.
@@ -149,8 +149,8 @@ pub(crate) fn build_quinn_server_config(
     rustls_config: rustls::ServerConfig,
     policy: &BoundedTransportPolicy,
 ) -> quinn::ServerConfig {
-    let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(rustls_config)
-        .expect("quic server crypto config");
+    let quic_crypto =
+        arcen_transport::quic::server_crypto(rustls_config).expect("quic server crypto config");
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
     config.transport_config(recommended_transport_config_arc(policy));
     config
@@ -162,8 +162,8 @@ pub(crate) fn build_quinn_client_config(
     rustls_config: rustls::ClientConfig,
     policy: &BoundedTransportPolicy,
 ) -> quinn::ClientConfig {
-    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(rustls_config)
-        .expect("quic client crypto config");
+    let quic_crypto =
+        arcen_transport::quic::client_crypto(rustls_config).expect("quic client crypto config");
     let mut config = quinn::ClientConfig::new(Arc::new(quic_crypto));
     config.transport_config(recommended_transport_config_arc(policy));
     config
@@ -179,8 +179,8 @@ pub(crate) fn build_quinn_server_config_for_monitor_carrier(
     rustls_config: rustls::ServerConfig,
     policy: &BoundedTransportPolicy,
 ) -> quinn::ServerConfig {
-    let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(rustls_config)
-        .expect("quic server crypto config");
+    let quic_crypto =
+        arcen_transport::quic::server_crypto(rustls_config).expect("quic server crypto config");
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
     config.transport_config(monitor_carrier_transport_config_arc(policy));
     config
@@ -194,8 +194,8 @@ pub(crate) fn build_quinn_client_config_for_monitor_carrier(
     rustls_config: rustls::ClientConfig,
     policy: &BoundedTransportPolicy,
 ) -> quinn::ClientConfig {
-    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(rustls_config)
-        .expect("quic client crypto config");
+    let quic_crypto =
+        arcen_transport::quic::client_crypto(rustls_config).expect("quic client crypto config");
     let mut config = quinn::ClientConfig::new(Arc::new(quic_crypto));
     config.transport_config(monitor_carrier_transport_config_arc(policy));
     config

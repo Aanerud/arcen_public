@@ -58,3 +58,29 @@ description = "Windows installer ACL test fixture: a bare PEM header, no key"
 condition = "AND"
 paths = ['''^packaging/windows/installer/src/main\.rs$''']
 regexes = ['''^-----BEGIN PRIVATE KEY-----", true\)''']
+
+# A second exemption from `private-key`: two throwaway EC test keys in the
+# certificate issuance tests. They are the PKCS#8 layout the previous crypto
+# provider wrote, kept so the test proves a key file written before the move to
+# aws-lc still renews over the same pin. They protect nothing. The exemption is
+# this rule, in this one file, for a match that contains one of these two key
+# bodies; any other key added to the file, or these anywhere else, is still
+# found.
+[[rules.allowlists]]
+description = "Certificate issuance test fixture: two throwaway EC keys in the old provider's layout"
+condition = "AND"
+paths = ['''shared/transport/src/cert_issuance/tests\.rs$''']
+regexes = ['''(MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgL0T1|MIG2AgEAMBAGByqGSM49AgEGBSuBBAAiBIGeMIGbAgEBBDA44DLB)''']
+
+# One exemption from the built-in `generic-api-key` rule: the name of the key
+# exchange group in text ("Key exchange: X25519MLKEM768 (post-quantum)" in
+# Stream Statistics and its tests, `key_exchange="..."` in the log field and in
+# ADR 0032). The rule reads the word "key" next to an alphanumeric token as a
+# secret. Only a match that is the label followed by the group name is dropped.
+[[rules]]
+id = "generic-api-key"
+
+[[rules.allowlists]]
+description = "The key exchange group name shown to people and logged, not a secret"
+regexTarget = "line"
+regexes = ['''(?i)key[_ ]exchange["']?\s*[:=]\s*["']?X25519MLKEM768''']

@@ -3,7 +3,7 @@
 
 [package]
 name = "arcen-pier-linux"
-version = "0.24.2"
+version = "0.25.0"
 edition = "2021"
 description = "Arcen Pier (Linux) — native Rust QUIC control plane, PAM auth, session/display management, and capenc supervision."
 publish.workspace = true
@@ -80,7 +80,7 @@ arcen-input.workspace = true
 arcen-media = { workspace = true, features = ["audio-opus"] }
 arcen-protocol = { path = "../../shared/protocol", default-features = false }
 arcen-identity.workspace = true
-arcen-session = { workspace = true, features = ["resume-registry"] }
+arcen-session = { workspace = true, features = ["resume-registry", "paired-status", "share-driver"] }
 arcen-telemetry.workspace = true
 arcen-observability = { workspace = true, features = ["support-bundle"] }
 arcen-outputs.workspace = true
@@ -109,7 +109,7 @@ zeroize = "1"
 # framing codec of the QUIC session lanes, without its handshake or TLS.
 tokio = { version = "1", features = ["io-std", "macros", "net", "rt-multi-thread", "sync", "time", "io-util", "process", "signal"] }
 tokio-tungstenite = { version = "0.24", default-features = false }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -146,5 +146,7 @@ xkbcommon-dl = { version = "0.4.2", optional = true }
 xkeysym = { version = "0.2.1", optional = true }
 
 [dev-dependencies]
-rcgen = "=0.14.8"
+# The loopback broker double (ADR 0037) that the share tests attach with.
+arcen-deck-core = { workspace = true, features = ["runtime", "test-support"] }
+rcgen = { workspace = true }
 tokio = { version = "1", features = ["test-util"] }

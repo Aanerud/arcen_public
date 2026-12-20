@@ -224,7 +224,7 @@ pub async fn connect_session_lanes(
         .endpoint
         .connect_with(params.client_config, params.remote_addr, params.server_name)
         .map_err(|error| SessionLaneSetupError::Connect(QuicTransportError::Connect(error)))?;
-    let connection = connecting
+    let connection = super::complete_handshake(connecting, "Pier")
         .await
         .map_err(|error| SessionLaneSetupError::Connect(QuicTransportError::Connection(error)))?;
     let lanes = LaneConnection::start(connection, config);

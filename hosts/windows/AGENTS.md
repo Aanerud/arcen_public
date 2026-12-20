@@ -620,3 +620,12 @@ Never attach before `windows_usbip::check_before_attach`, never pass an
 input report before `prove_nodes`, never use a persistent attach, and stop
 the driver's reconnects (`attach -x`) on every way out. Lab proof:
 `arcen-pier usb-forward-lab` (feature `usb-forward-lab`).
+
+## Pairing and status (ADR 0033, #1051)
+
+The Pier adds only storage and wiring for pairing (the paired-peers file in
+`session.rs`, `FileStore`) and the `paired-peers` admin command; the decisions
+and the token book are shared (`arcen_session::paired_status`). Pairing on
+first sign-in (#1051) is one Pier, one broker; changing brokers needs
+`paired-peers revoke-all`. A status query never claims a session, displaces a
+user or disturbs one. Say "broker" or "paired peer" everywhere.

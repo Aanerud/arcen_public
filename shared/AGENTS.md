@@ -219,6 +219,21 @@ The full map, with the platform adapters, is in
 | The native-event excerpt a support bundle reads | `event_excerpt::EventExcerptLimits` | `arcen-observability` |
 | A Pier's TLS material and its reload events (no per-Pier wrapper) | `HostTlsMaterial`, `ReloadOutcome::emit_then_result` | `arcen-transport` |
 
+## Brokers, pairing, the crypto provider and the clock: what lives here (reuse before adding)
+
+| Need | Use | Crate |
+| --- | --- | --- |
+| A TLS 1.3 configuration or QUIC endpoint (post-quantum key exchange, 256-bit suites). Never name `ring` or `aws-lc-rs` in a Deck or Pier | `tls::{crypto_provider, client_config_builder, server_config_builder, install_default_provider}` (ADR 0032) | `arcen-transport` |
+| Broker messages: sign-in, machine list, refusal, and the test that a hello is a broker's | `broker::{BrokerSignInMsg, BrokerMachinesMsg, BrokerMachine, BrokerMachineStatus, BrokerRefusedMsg, BrokerValidationError, server_hello_is_broker, broker_server_hello}` in `shared/protocol/src/broker.rs` (ADR 0034) | `arcen-protocol` |
+| The Deck's broker runtime and screens: sign-in, list, refresh, open with SNI = the machine and its own pin, sign-out; the password is wiped on drop | `broker::{BrokerController, BrokerRoute, BrokerNews, BrokerPhase, BrokerSessions}`, `screens` (feature `runtime`) | `arcen-deck-core` |
+| Paired status: the token book, issue and revoke, the file store, the `paired-peers` admin command, the answer | `paired_status::{PairedPeerBook, FileStore, PairingPlan, PairedPeerSummary, StatusAnswer, run_admin}` in `shared/session/src/paired_status.rs` (ADR 0033) | `arcen-session` |
+| Whether a Pier is free or in use for a status answer, without claiming anything | `session_admission` `observe_use` (returns `PierUse`), passed to `PairedPeerBook::answer` | `arcen-session` |
+| A Deck's pairing and status query | `runtime::paired_status::{pair, query_status}` (feature `runtime`) | `arcen-deck-core` |
+| Pairing on first sign-in (#1051, open): `via_broker`, the proof, pending entries and the one-broker rule go in `shared/protocol` (+ `WIRE.md`), `paired_status` and the deck-core broker runtime. Extend these; a Pier adds only storage and wiring | the ADR for #1051 when it exists | `arcen-protocol`; `arcen-session`; `arcen-deck-core` |
+| The optional NTP clock: SNTP query, never sets the OS clock, the watcher and the comparability rule | `clock::{query_server, ClockWatcher, ClockStatus, ClockClaim, compare, Comparability, start_process_watcher, process_status}` in `arcen-telemetry::clock` (ADR 0035, reusing ADR 0026) | `arcen-telemetry` |
+| What a Pier says about its clock: in the hello and restated every health window | `ServerHelloMsg.clock`, `HealthStatsMsg.clock` (`ClockClaimMsg`) | `arcen-protocol` |
+| The Deck's encoder-output-to-decode estimate and its "clock not shared" reason | `frame_clock::{start_clock_check, FrameClockFacts, current_pier_claim, comparability, share_key, frame_age_ms, frame_age_row}`; the Stream Statistics screen | `arcen-deck-core` |
+
 ## Native tablet: one path
 
 `arcen_input::tablet_pointer` is the one pen-position path for every Pier
