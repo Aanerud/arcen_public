@@ -319,6 +319,7 @@ pub(super) fn connect_options(
         // account out.
         account_switch: arcen_deck_core::account_switch::AccountSwitchMode::Interactive,
         usb_forward: settings.usb_forward.clone(),
+        broker_route: draft.via.as_deref().cloned(),
     };
     let plan = super::displays::apply_display_plan(&mut options, settings, mode, approved);
     // Only the root window's presenter executes the canvas: a secondary
@@ -536,6 +537,38 @@ impl Connection {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         std::mem::take(&mut state.usb_news)
+    }
+
+    /// The Pier's `share_*` records since the last call (ADR 0037).
+    pub(super) fn take_share_news(&self) -> Vec<serde_json::Value> {
+        let mut state = self
+            .media
+            .shared()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        state.share_news.take()
+    }
+
+    /// The displays this session is served, as the picker lists them: the
+    /// roster of a multi-window session, else the one display its hello
+    /// describes.
+    pub(super) fn share_displays(&self) -> Vec<arcen_protocol::share::ShareDisplay> {
+        if let Some(MultiWindow {
+            state: MultiWindowSessionState::Active { validated, .. },
+            ..
+        }) = &self.multi
+        {
+            return arcen_deck_core::share::displays_from_plans(validated.media_roster.plans());
+        }
+        self.media
+            .shared()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .server_hello
+            .as_ref()
+            .and_then(arcen_deck_core::share::display_from_hello)
+            .into_iter()
+            .collect()
     }
 
     /// The host's answer to the last `display_update`, once.
@@ -1050,6 +1083,18 @@ impl Connection {
                 })
             },
         );
+        let deck_clock = arcen_telemetry::clock::process_status();
+        let (pier_clock, pier_claim_age) = arcen_deck_core::frame_clock::current_pier_claim(
+            state
+                .server_hello
+                .as_ref()
+                .and_then(|hello| hello.clock.as_ref())
+                .map(|claim| (claim, state.server_hello_at)),
+            state
+                .host_health
+                .as_ref()
+                .map(|stats| (stats, state.host_health_at)),
+        );
         let decoder_refusal = state
             .decoder_refusal
             .as_ref()
@@ -1091,6 +1136,17 @@ impl Connection {
                             .map(|hello| hello.encoder_backend.as_str())
                     }),
                 exact: &refine,
+                frame_clock: Some(arcen_deck_core::frame_clock::FrameClockFacts {
+                    local: deck_clock.as_ref(),
+                    pier: pier_clock,
+                    pier_claim_age,
+                    capture_age_ms: arcen_deck_core::frame_clock::frame_age_ms(
+                        &self.telemetry,
+                        deck_clock.as_ref(),
+                        pier_clock,
+                        pier_claim_age,
+                    ),
+                }),
             },
             [
                 decoder_refusal,

@@ -186,6 +186,9 @@ impl FrameQueue {
         };
         match outcome {
             VideoQueuePush::Enqueued { .. } => {
+                if is_keyframe {
+                    self.idr.note_key_frame();
+                }
                 self.notify.notify_one();
                 true
             }
@@ -243,6 +246,7 @@ impl FrameQueue {
         if !outcome.accepted {
             return false;
         }
+        self.idr.note_key_frame();
         if outcome.idr_request && !self.idr.request() {
             self.note_keyframe_request_handoff(false, requested_at);
         } else if outcome.idr_request {

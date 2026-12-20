@@ -141,6 +141,8 @@ use super::tls;
 
 #[path = "lane_workers.rs"]
 mod lane_workers;
+#[path = "share.rs"]
+mod share;
 
 fn microphone_generation_from_entropy(bytes: [u8; 4]) -> Option<u32> {
     let generation = u32::from_ne_bytes(bytes);
@@ -306,6 +308,87 @@ const CONTROL_CHANNEL_CAPACITY: usize = 8;
 /// anything faster, latest wins).
 const RESIZE_MIN_INTERVAL: Duration = Duration::from_secs(1);
 const CRITICAL_CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A Pier's paired peers (ADR 0033).
+use arcen_protocol::lanes::LanePurpose;
+
+type PairedBook =
+    arcen_session::paired_status::PairedPeerBook<arcen_session::paired_status::FileStore>;
+use share::ViaBrokerNote;
+
+/// Answers a peer's status question in place of its sign-in (ADR 0033): the
+/// shared answer, held for the shared floor, then the reply (only for a valid
+/// token) and a close. Whatever the token, the connection ends the same way.
+async fn answer_status_query<S>(
+    socket: &mut S,
+    book: Option<&PairedBook>,
+    admission: &SessionAdmissionRuntime,
+    text: &str,
+) where
+    S: futures_util::Sink<Message> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    use arcen_session::paired_status::StatusAnswer;
+    let started = std::time::Instant::now();
+    let answer = book.map_or(StatusAnswer { reply: None }, |book| {
+        book.answer(text, arcen_session::paired_status::epoch_secs(), || {
+            admission.observe_use()
+        })
+    });
+    tokio::time::sleep(StatusAnswer::remaining_hold(started.elapsed())).await;
+    if let Some(reply) = answer.reply_text() {
+        send_critical_control(socket, Message::Text(reply), "status").await;
+    }
+    send_critical_control(socket, Message::Close(None), "status_close").await;
+}
+
+/// Pairs with a broker that proves its key in place of a sign-in (ADR 0036):
+/// the shared decisions, the shared floor, a challenge and one more record.
+/// Whatever happens, the connection ends the same way, with no reason.
+async fn answer_broker_pairing<S>(
+    socket: &mut S,
+    book: Option<&PairedBook>,
+    remote_host: &str,
+    text: &str,
+) where
+    S: futures_util::Sink<Message>
+        + futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
+        + Unpin,
+    S::Error: std::fmt::Display,
+{
+    use arcen_session::paired_status::{epoch_secs, StatusAnswer};
+    let mut started = std::time::Instant::now();
+    let challenge = book
+        .zip(arcen_session::auth_throttle::peer_address(remote_host))
+        .and_then(|(book, source)| book.begin_broker_pairing(text, source, epoch_secs()));
+    let mut reply = None;
+    if let (Some(book), Some(challenge)) = (book, challenge) {
+        if send_critical_control(
+            socket,
+            Message::Text(challenge.text()),
+            "broker_pair_challenge",
+        )
+        .await
+        {
+            if let Ok(Some(Ok(Message::Text(proof)))) =
+                tokio::time::timeout(AUTH_RESPONSE_TIMEOUT, socket.next()).await
+            {
+                started = std::time::Instant::now();
+                reply = book.finish_broker_pairing(&challenge, &proof, epoch_secs());
+            }
+        }
+    }
+    tokio::time::sleep(StatusAnswer::remaining_hold(started.elapsed())).await;
+    if let Some(reply) = reply {
+        send_critical_control(
+            socket,
+            Message::Text(String::clone(&reply)),
+            "broker_paired",
+        )
+        .await;
+    }
+    send_critical_control(socket, Message::Close(None), "broker_pair_close").await;
+}
 
 /// Failed sign-ins, per source address and per account, shared by every
 /// connection this Pier serves (the policy is `arcen_session::auth_throttle`,
@@ -1441,6 +1524,36 @@ where
     S: futures_util::Sink<Message> + Unpin,
     S::Error: std::fmt::Display,
 {
+    send_auth_result_full(
+        sink,
+        success,
+        message,
+        resume_grant,
+        resume_window_secs,
+        resumed,
+        error_code,
+        None,
+        timeout,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_auth_result_full<S>(
+    sink: &mut S,
+    success: bool,
+    message: &str,
+    resume_grant: Option<&arcen_identity::DirectResumeGrantToken>,
+    resume_window_secs: Option<u32>,
+    resumed: bool,
+    error_code: Option<ResumeErrorCode>,
+    status_token: Option<arcen_protocol::paired_status::IssuedStatusToken>,
+    timeout: Duration,
+) -> bool
+where
+    S: futures_util::Sink<Message> + Unpin,
+    S::Error: std::fmt::Display,
+{
     let result = AuthResult {
         msg_type: AUTH_RESULT.to_string(),
         success,
@@ -1450,6 +1563,7 @@ where
         resumed,
         error_code,
         session_setup_failed: false,
+        status_token,
     };
     match serde_json::to_string(&result) {
         Ok(json) => {
@@ -2782,6 +2896,8 @@ async fn receive_auth_response<S>(
     emitter: &LifecycleEmitter,
     remote_host: &str,
     connection: Option<&quinn::Connection>,
+    paired: (Option<&PairedBook>, &SessionAdmissionRuntime),
+    purpose: LanePurpose,
 ) -> Result<
     (
         AuthResponse,
@@ -2836,6 +2952,12 @@ where
         // its sign-in), not a protocol error.
         Some(Ok(Message::Close(_))) => {
             emit_session_preauth_end(emitter, remote_host, "await_auth_response", connection);
+            return Err(());
+        }
+        // A connection with a peer purpose gets no application reply to a
+        // record that is not text: closed with no word (ADR 0033, ADR 0036).
+        Some(Ok(_)) if purpose != LanePurpose::Session => {
+            debug!(target: AUTH, purpose = purpose.token(), "non-text first record on a peer purpose");
             return Err(());
         }
         Some(Ok(_)) => {
@@ -2895,10 +3017,40 @@ where
         }
     };
 
+    // A connection that stated a peer purpose in its opening preface gets
+    // that purpose's message and nothing else (ADR 0033, ADR 0036): a status
+    // question or a broker's proof takes the place of the sign-in answer and
+    // never reaches PAM or the resume registry.
+    let kind = arcen_protocol::lanes::session_text_type(&text);
+    match (purpose, kind.as_deref()) {
+        (LanePurpose::Status, Some(arcen_protocol::paired_status::STATUS_QUERY)) => {
+            answer_status_query(socket, paired.0, paired.1, &text).await;
+            return Err(());
+        }
+        (LanePurpose::BrokerPair, Some(arcen_protocol::broker_pairing::BROKER_PAIR_BEGIN)) => {
+            answer_broker_pairing(socket, paired.0, remote_host, &text).await;
+            return Err(());
+        }
+        (LanePurpose::Status | LanePurpose::BrokerPair, _) => {
+            // Not what the connection said it is for: closed with no word.
+            return Err(());
+        }
+        // A pairing connection takes a sign-in and nothing else; anything
+        // else is closed with no word, and no later record is read.
+        (LanePurpose::Pair, kind) if kind != Some(arcen_protocol::messages::AUTH_RESPONSE) => {
+            return Err(());
+        }
+        (LanePurpose::Session | LanePurpose::Pair, _) => {}
+        // Served before any sign-in; never here.
+        (LanePurpose::Share, _) => return Err(()),
+    }
     // The shared reader takes only an `auth_response`: a record of another
     // type never reaches PAM or the resume registry (#713 R3-11).
     let mut response = match arcen_protocol::messages::read_auth_response(&text) {
         Ok(response) => response,
+        // An answer that cannot be read on a pairing connection is closed
+        // with no word; the ordinary refusal is the session's.
+        Err(_) if purpose != LanePurpose::Session => return Err(()),
         Err(refusal) => {
             log_invalid_auth_response(&refusal);
             send_auth_result(socket, false, "Authentication failed").await;
@@ -2911,6 +3063,17 @@ where
             return Err(());
         }
     };
+    // A pairing-only sign-in is for a connection that said so, and only it.
+    if (response.purpose == arcen_protocol::paired_status::SignInPurpose::Pair)
+        != (purpose == LanePurpose::Pair)
+    {
+        // Session credentials on a pairing connection are closed with no
+        // word; a pairing request on a session connection is refused.
+        if purpose == LanePurpose::Session {
+            send_auth_result(socket, false, "Authentication failed").await;
+        }
+        return Err(());
+    }
     let (session_log_id, replaced) =
         match resolve_session_log_id(response.session_log_id.as_deref()) {
             Ok(resolved) => resolved,
@@ -2954,6 +3117,7 @@ async fn authenticate_pam_response<S>(
     mut response: AuthResponse,
     sent_multi_monitor_offer: Option<&AuthMultiMonitorOfferMsg>,
     session_log_id: CorrelationId,
+    paired: Option<&PairedBook>,
 ) -> Result<AuthenticatedConnection, ()>
 where
     S: futures_util::Sink<Message> + Unpin,
@@ -2990,19 +3154,29 @@ where
         );
         return Err(());
     }
-    let display_plan = match auth::session_display_plan(&response) {
-        Ok(plan) => plan,
-        Err(error) => {
-            warn!(target: AUTH, %error, "rejected unsupported client display request");
-            send_auth_result(sink, false, &error).await;
-            emit_session_auth_fail(
-                emitter,
-                session_log_id,
-                Some(remote_host),
-                "validate_display_request",
-                "invalid_request",
-            );
-            return Err(());
+    // A pairing-only sign-in starts no session and has no display request.
+    let pairing_only = !arcen_session::paired_status::PairingPlan::of(
+        response.purpose,
+        response.status_token_requested,
+    )
+    .claims_slot;
+    let display_plan = if pairing_only {
+        None
+    } else {
+        match auth::session_display_plan(&response) {
+            Ok(plan) => Some(plan),
+            Err(error) => {
+                warn!(target: AUTH, %error, "rejected unsupported client display request");
+                send_auth_result(sink, false, &error).await;
+                emit_session_auth_fail(
+                    emitter,
+                    session_log_id,
+                    Some(remote_host),
+                    "validate_display_request",
+                    "invalid_request",
+                );
+                return Err(());
+            }
         }
     };
     let username = response.username.clone();
@@ -3139,7 +3313,44 @@ where
             );
             Err(())
         }
+        Ok(Ok(launcher)) if display_plan.is_none() => {
+            // Pairing only (ADR 0033): the password is proved, and that is
+            // all. No slot, desktop or display is touched; the launcher is
+            // dropped unopened.
+            drop(launcher);
+            let issued = paired.map(|book| book.issue(arcen_session::paired_status::epoch_secs()));
+            let token = match issued {
+                Some(Ok(token)) => Some(token),
+                Some(Err(refusal)) => {
+                    warn!(target: AUTH, reason = refusal.token(), "pairing refused");
+                    None
+                }
+                None => None,
+            };
+            let paired_ok = token.is_some();
+            send_auth_result_full(
+                sink,
+                paired_ok,
+                if paired_ok {
+                    "Paired"
+                } else {
+                    "This Pier cannot pair a peer"
+                },
+                None,
+                None,
+                false,
+                None,
+                token,
+                CRITICAL_CONTROL_TIMEOUT,
+            )
+            .await;
+            info!(target: AUTH, paired = paired_ok, "pairing-only sign-in ended");
+            Err(())
+        }
         Ok(Ok(mut launcher)) => {
+            let Some(display_plan) = display_plan else {
+                return Err(());
+            };
             // The video request, only now that the password is proved and
             // before the Deck is answered (`arcen_session::session_setup`): a
             // request this host cannot serve is refused with its reason and
@@ -4544,6 +4755,16 @@ pub async fn serve(
             .qos_targets()
             .unwrap_or_else(|_| cfg.logging.qos_targets),
     ));
+    // Display share (ADR 0037): the Pier's one hub, whose snapshot of `sharing`
+    // and of the paired broker is read again off the relay.
+    share::start(cfg.config_path.clone(), cfg.sharing, {
+        let certificate = cfg.tls_cert.clone();
+        let tls_material = Arc::clone(&tls_material);
+        move || {
+            let identity = tls_material.host_identity().ok()?;
+            crate::paired_peers::book_for(certificate.as_deref()?, identity.as_str()).map(Arc::new)
+        }
+    });
     let state = ServerState {
         cfg,
         tls_material: Arc::clone(&tls_material),
@@ -5011,9 +5232,12 @@ async fn handle_quic_connection(
         .tls_material
         .host_identity()
         .map_err(|_| "TLS host identity unavailable")?;
-    let connection = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, incoming)
-        .await
-        .map_err(|_| "QUIC TLS handshake timed out")??;
+    let connection = tokio::time::timeout(
+        TLS_HANDSHAKE_TIMEOUT,
+        arcen_transport::quic::complete_handshake(incoming, "Deck"),
+    )
+    .await
+    .map_err(|_| "QUIC TLS handshake timed out")??;
     let current_host_identity = state
         .tls_material
         .host_identity()
@@ -5075,6 +5299,28 @@ async fn handle_quic_connection(
             return Err(format!("QUIC control lane: {error}").into());
         }
     };
+    // A paired broker fetching a shared display (ADR 0037) is served before
+    // anything is attached for a session, as a status question is: the shared
+    // attach check reads its first record, and a refusal is silent.
+    if lanes.peer_purpose().unwrap_or_default() == LanePurpose::Share {
+        let book = state
+            .cfg
+            .tls_cert
+            .as_deref()
+            .and_then(|certificate| {
+                crate::paired_peers::book_for(certificate, current_host_identity.as_str())
+            })
+            .map(Arc::new);
+        share::serve_share_connection(
+            &share::hub(),
+            arcen_transport::quic::SessionLaneSocket::new(lanes, control),
+            book.as_deref(),
+            peer.ip(),
+            move || drop(preauth_permit),
+        )
+        .await;
+        return Ok(());
+    }
     let feedback = arcen_transport::quic::FeedbackSnapshot::from_connection(lanes.connection());
     debug!(
         target: NET,
@@ -5110,6 +5356,59 @@ async fn handle_quic_connection(
     .await;
     debug!(target: NET, %peer, "QUIC connection closed");
     Ok(())
+}
+
+/// Ends every share and hands their final texts to the control lane, then
+/// sends the terminal Close and waits for the lane to take it: a connected Deck
+/// reads each `share_ended` before the Close (ADR 0037).
+async fn close_after_shares(
+    shares: &share::ShareFeed,
+    control: &ControlSender,
+    reason: arcen_protocol::share::ShareEndReason,
+    close: Message,
+    kind: &'static str,
+) {
+    shares.finish_flushing(reason).await;
+    if control.send_required(close, kind).await {
+        let _ = control.barrier().await;
+    }
+}
+
+/// Asks logind whether the bound desktop is locked (ADR 0037: a lock ends
+/// every share): a joined console, or a desktop Arcen created through logind,
+/// whichever session the lease binds.
+#[cfg(target_os = "linux")]
+fn share_lock_probe(lease: Option<&SessionLease>) -> Option<share::LockProbe> {
+    let session_id = share::lock_session_id(&lease?.metadata)?.to_owned();
+    Some(Arc::new(move || {
+        let session_id = session_id.clone();
+        Box::pin(async move { crate::session::console::session_locked(&session_id).await })
+    }))
+}
+
+/// logind's own events for the bound desktop's lock (`LockedHint` changes), so a
+/// lock that is over before the next poll is still seen.
+#[cfg(target_os = "linux")]
+fn share_lock_events(lease: Option<&SessionLease>) -> Option<share::LockFollow> {
+    let session_id = share::lock_session_id(&lease?.metadata)?.to_owned();
+    Some(Arc::new(move |events| {
+        let session_id = session_id.clone();
+        Box::pin(async move {
+            if let Err(error) = share::follow_locked_hint(&session_id, events).await {
+                debug!(target: SESSION, %error, "logind lock events unavailable; polling only");
+            }
+        })
+    }))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn share_lock_events(_lease: Option<&SessionLease>) -> Option<share::LockFollow> {
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn share_lock_probe(_lease: Option<&SessionLease>) -> Option<share::LockProbe> {
+    None
 }
 
 /// Releases the exact non-cloneable capacity-one local session admission lease
@@ -5161,6 +5460,18 @@ async fn run_ws(
             }
         }
     };
+    let paired_book = cfg
+        .tls_cert
+        .as_deref()
+        .and_then(|certificate| {
+            crate::paired_peers::book_for(certificate, current_host_identity.as_str())
+        })
+        .map(Arc::new);
+    // Records the broker a Deck names after its sign-in (ADR 0036).
+    let via_broker = paired_book
+        .clone()
+        .zip(arcen_session::auth_throttle::peer_address(&remote_host))
+        .map(|(book, source)| Arc::new(ViaBrokerNote::new(book, source)));
     let (authenticated, session_log_id) = if cfg.auth_mode == AuthMode::None {
         let session_log_id = match fallback_session_log_id() {
             Ok(value) => value,
@@ -5189,6 +5500,7 @@ async fn run_ws(
                 false
             });
         let connection = Some(ws.path_signal_connection());
+        let peer_purpose = ws.lanes().peer_purpose().unwrap_or_default();
         let (mut response, session_log_id, sent_multi_monitor_offer) = match receive_auth_response(
             &mut ws,
             &cfg,
@@ -5197,6 +5509,8 @@ async fn run_ws(
             &emitter,
             &remote_host,
             connection.as_ref(),
+            (paired_book.as_deref(), &admission_runtime),
+            peer_purpose,
         )
         .await
         {
@@ -5347,6 +5661,7 @@ async fn run_ws(
             response,
             sent_multi_monitor_offer.as_ref(),
             session_log_id.clone(),
+            paired_book.as_deref(),
         )
         .await
         {
@@ -6308,7 +6623,20 @@ async fn run_ws(
     if let Some(response) = auth_response.as_mut() {
         clear_resume_secrets(response);
         let grant = resume_setup.as_ref().map(|(grant, _, _, _)| grant);
-        if !send_auth_result_with_resume(
+        // The status token this peer asked for, only now that the session
+        // has started (ADR 0033); a refusal to issue leaves it out.
+        let status_token = if response.status_token_requested {
+            paired_book.as_deref().and_then(|book| {
+                book.issue(arcen_session::paired_status::epoch_secs())
+                    .map_err(|refusal| {
+                        warn!(target: AUTH, reason = refusal.token(), "status token not issued");
+                    })
+                    .ok()
+            })
+        } else {
+            None
+        };
+        if !send_auth_result_full(
             &mut ws,
             true,
             "Authenticated",
@@ -6316,6 +6644,8 @@ async fn run_ws(
             grant.map(|_| cfg.reconnect_window_secs),
             false,
             None,
+            status_token,
+            CRITICAL_CONTROL_TIMEOUT,
         )
         .await
         {
@@ -6380,6 +6710,7 @@ async fn run_ws(
             Arc::clone(&qos_targets),
             incumbent_registration.as_ref(),
             registration,
+            via_broker.clone(),
         )
         .await;
     } else {
@@ -6408,6 +6739,7 @@ async fn run_ws(
             Arc::clone(&service_health),
             Arc::clone(&qos_targets),
             retirement,
+            via_broker.clone(),
         )
         .await;
         end.retiring = Some(retiring);
@@ -6878,6 +7210,7 @@ async fn run_resumable_session(
     qos_targets: Arc<RwLock<QosTargets>>,
     incumbent: Option<&arcen_transport::quic::IncumbentRegistration>,
     registration: Registration,
+    via_broker: Option<Arc<ViaBrokerNote>>,
 ) {
     let policy = ReconnectPolicy::new(cfg.reconnect_window_secs)
         .expect("CLI reconnect policy was validated");
@@ -6922,6 +7255,7 @@ async fn run_resumable_session(
             Arc::clone(&service_health),
             Arc::clone(&qos_targets),
             retirement,
+            via_broker.clone(),
         )
         .await;
         end.retiring = Some(retiring);
@@ -7679,6 +8013,7 @@ async fn run_attachment(
     service_health: Arc<arcen_observability::ServiceHealth>,
     qos_targets: Arc<RwLock<QosTargets>>,
     retirement: capenc::ChildFence,
+    via_broker: Option<Arc<ViaBrokerNote>>,
 ) -> AttachmentEnd {
     // Rebound so a live X11 resize can lend the display to its replacement
     // epoch (beside the loop) and take it back.
@@ -10605,6 +10940,64 @@ async fn run_attachment(
     // Exact still image's lane budget (ADR 0016 R6): the refine writer
     // counts and waits on it, the rate task below sets it from the link.
     let refine_meter = Arc::new(arcen_transport::RefineLaneMeter::default());
+    // Display share (ADR 0037): the session monitors being served, and the
+    // encoder each share's need for a key frame is asked of. A single stream
+    // without `multi_monitor_v1` is session monitor 1.
+    let share_idrs: Vec<(u16, IdrRequester)> = if monitor_lanes.is_empty() {
+        vec![(
+            arcen_protocol::share::SINGLE_STREAM_SESSION_MONITOR_ID,
+            idr.clone(),
+        )]
+    } else {
+        monitor_lanes
+            .iter()
+            .map(|lane| (lane.monitor.get(), lane.idr.clone()))
+            .collect()
+    };
+    // What the hello says is served: one function for every Pier.
+    let share_monitors = arcen_protocol::share::served_monitors_of_hello(&hello);
+    // The driver taps the operator's lanes after their final enqueue.
+    let share_session = share::hub().open_session(
+        share::next_session_key(),
+        &lanes,
+        arcen_session::auth_throttle::peer_address(remote_host)
+            .unwrap_or(std::net::IpAddr::from([0, 0, 0, 0])),
+    );
+    // The bound desktop's lock is read by the feed's own task, never awaited
+    // here: the operator's lane writers start at once, and no share starts
+    // until the first answer.
+    let lock_probe = share_lock_probe(session_lease);
+    let share_feed = share::ShareFeed::start(share::FeedInit {
+        owner: share_session,
+        via: via_broker.clone(),
+        monitors: share_monitors,
+        send: {
+            let share_ctrl = ctrl_tx.clone();
+            Arc::new(move |text: &str| {
+                // Best effort: share text never costs the operator anything;
+                // a refused text stays queued in the driver for the next try.
+                share_ctrl.send_best_effort(Message::Text(text.to_owned()), "share")
+            })
+        },
+        request_key_frame: Arc::new(move |monitor| {
+            use crate::media::capenc::ShareAsk;
+            share_idrs
+                .iter()
+                .find(|(id, _)| *id == monitor)
+                .is_some_and(|(_, idr)| {
+                    // A request already in flight answers the share too.
+                    matches!(
+                        idr.ask_for_share(
+                            Instant::now(),
+                            arcen_media::share_fanout::KEY_FRAME_INTERVAL,
+                        ),
+                        ShareAsk::Sent | ShareAsk::InFlight
+                    )
+                })
+        }),
+        lock_probe,
+        lock_events: share_lock_events(session_lease),
+    });
     let mut sender = lane_workers::spawn_lane_writers(lane_workers::LaneWriters {
         lanes: lanes.clone(),
         control_sink: sink,
@@ -10741,6 +11134,9 @@ async fn run_attachment(
     // exactly as before for it. See `handle_control_json`'s
     // `REQUEST_FULL_FRAME` arm for the fanout.
     let disp_idrs = all_monitor_idrs;
+    // A handle: the owner of the shares stays in this scope alone, so a
+    // cancelled attachment closes them whatever the dispatcher still holds.
+    let disp_share = share_feed.handle();
     let disp_ctrl = ctrl_tx.clone();
     let disp_plan = media_plan;
     let disp_session_health = Arc::clone(&session_health);
@@ -11336,22 +11732,28 @@ async fn run_attachment(
                                     }
                                 }
                             }
-                            // Input arrives on the input lane only; the
-                            // lane check above already dropped it here.
-                            handle_control_json(
-                                &text,
-                                &disp_idrs,
-                                &disp_ctrl,
-                                &disp_plan,
-                                &disp_session_log_id,
-                                disp_timezone.as_ref(),
-                                None,
-                                &mut full_frame_requests,
-                                &mut input_sequence,
-                                disp_plan.cursor_mode,
-                                &disp_session_health,
-                                disp_started_at,
-                            );
+                            // A Deck that came through a broker names it (ADR 0036),
+                            // and what the Share button does follows (ADR 0037).
+                            if via_broker.as_deref().is_some_and(|note| note.offer(&text)) {
+                                disp_share.via_changed();
+                            } else if !disp_share.on_deck_text(&text) {
+                                // Input arrives on the input lane only; the
+                                // lane check above already dropped it here.
+                                handle_control_json(
+                                    &text,
+                                    &disp_idrs,
+                                    &disp_ctrl,
+                                    &disp_plan,
+                                    &disp_session_log_id,
+                                    disp_timezone.as_ref(),
+                                    None,
+                                    &mut full_frame_requests,
+                                    &mut input_sequence,
+                                    disp_plan.cursor_mode,
+                                    &disp_session_health,
+                                    disp_started_at,
+                                );
+                            }
                         }
                     }
                     Ok(Message::Binary(bytes)) => {
@@ -12221,15 +12623,14 @@ async fn run_attachment(
                             cause = cause.token(),
                             "desk privacy is required (privacy.desk) and the joined console's desk is no longer private; the attachment ends and the console is handed back locked"
                         );
-                        if ctrl_tx
-                            .send_required(
-                                close_with_reason(&cause.deck_reason()),
-                                "desk_privacy_lost_close",
-                            )
-                            .await
-                        {
-                            let _ = ctrl_tx.barrier().await;
-                        }
+                        close_after_shares(
+                            &share_feed,
+                            &ctrl_tx,
+                            share::end_reason_of(SessionEndReason::DeskPrivacyLost),
+                            close_with_reason(&cause.deck_reason()),
+                            "desk_privacy_lost_close",
+                        )
+                        .await;
                         break SessionEndReason::DeskPrivacyLost;
                     }
                     DeskChange::SessionEnded => {
@@ -12237,18 +12638,17 @@ async fn run_attachment(
                             target: SESSION,
                             "logind ended the joined session (proved by its launcher); the attachment ends as signed out"
                         );
-                        if ctrl_tx
-                            .send_required(
-                                close_with_reason(
-                                    arcen_session::console_session::ConsoleRefusal::SessionChanged
-                                        .deck_reason(),
-                                ),
-                                "session_ended_close",
-                            )
-                            .await
-                        {
-                            let _ = ctrl_tx.barrier().await;
-                        }
+                        close_after_shares(
+                            &share_feed,
+                            &ctrl_tx,
+                            share::end_reason_of(SessionEndReason::SignedOut),
+                            close_with_reason(
+                                arcen_session::console_session::ConsoleRefusal::SessionChanged
+                                    .deck_reason(),
+                            ),
+                            "session_ended_close",
+                        )
+                        .await;
                         break SessionEndReason::SignedOut;
                     }
                 };
@@ -13265,6 +13665,8 @@ async fn run_attachment(
     drop(monitor_recovery);
     drop(epoch_replacement);
     let end_reason = during_service_stop(end_reason, *shutdown.borrow());
+    // Every share ends with the attachment (ADR 0037).
+    share_feed.finish(share::end_reason_of(end_reason));
     let transport_loss_observed_at = if resumable_transport_loss(end_reason) {
         loss_clock
             .as_ref()
@@ -21728,6 +22130,7 @@ mod tests {
             response,
             None,
             CorrelationId::from_uuid_v4_bytes([7; 16]),
+            None,
         )
         .await;
         assert!(outcome.is_err());
@@ -22267,20 +22670,21 @@ mod tests {
     /// (#799 R1-09). Only an admitted one is spawned, holding its place.
     #[tokio::test]
     async fn refused_connection_attempts_never_spawn_a_task() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        arcen_transport::tls::install_default_provider();
         let certified =
             rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("certificate");
         let cert = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
         let key = rustls::pki_types::PrivateKeyDer::Pkcs8(
             rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()),
         );
-        let server_tls = rustls::ServerConfig::builder()
+        let server_tls = arcen_transport::tls::server_config_builder()
+            .expect("tls13 builder")
             .with_no_client_auth()
             .with_single_cert(vec![cert.clone()], key)
             .expect("server tls");
         let server = quinn::Endpoint::server(
             quinn::ServerConfig::with_crypto(Arc::new(
-                quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).expect("quic server"),
+                arcen_transport::quic::server_crypto(server_tls).expect("quic server"),
             )),
             "127.0.0.1:0".parse::<SocketAddr>().expect("addr"),
         )
@@ -22289,8 +22693,9 @@ mod tests {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert).expect("root");
         let client_config = quinn::ClientConfig::new(Arc::new(
-            quinn::crypto::rustls::QuicClientConfig::try_from(
-                rustls::ClientConfig::builder()
+            arcen_transport::quic::client_crypto(
+                arcen_transport::tls::client_config_builder()
+                    .expect("tls13 builder")
                     .with_root_certificates(roots)
                     .with_no_client_auth(),
             )
@@ -23531,6 +23936,170 @@ mod tests {
         }
     }
 
+    /// A socket that records what the Pier sent and keeps what the Deck has
+    /// not been read yet.
+    struct RecordingSocket {
+        incoming:
+            std::collections::VecDeque<Result<Message, tokio_tungstenite::tungstenite::Error>>,
+        sent: Vec<Message>,
+    }
+
+    impl futures_util::Sink<Message> for RecordingSocket {
+        type Error = Infallible;
+
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), Self::Error> {
+            self.sent.push(item);
+            Ok(())
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl futures_util::Stream for RecordingSocket {
+        type Item = Result<Message, tokio_tungstenite::tungstenite::Error>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Ready(self.incoming.pop_front())
+        }
+    }
+
+    /// Runs the Pier's first read against `incoming` for a connection that
+    /// stated `purpose`; what it sent, whether it ended, and what it left
+    /// unread.
+    async fn first_read(
+        purpose: LanePurpose,
+        incoming: Vec<Message>,
+    ) -> (Vec<Message>, bool, usize) {
+        let (emitter, _recorded) = LifecycleEmitter::recording();
+        let mut socket = RecordingSocket {
+            incoming: incoming.into_iter().map(Ok).collect(),
+            sent: Vec::new(),
+        };
+        let result = receive_auth_response(
+            &mut socket,
+            &Config::default(),
+            false,
+            false,
+            &emitter,
+            "198.51.100.7",
+            None,
+            (None, &SessionAdmissionRuntime::new()),
+            purpose,
+        )
+        .await;
+        (socket.sent, result.is_err(), socket.incoming.len())
+    }
+
+    /// ADR 0033, ADR 0036: on a connection that stated a peer purpose, the
+    /// first record that is not that purpose's own gets no reply (the prompt
+    /// aside) and nothing after it is read; the session's ordinary refusals
+    /// are unchanged.
+    #[tokio::test]
+    async fn a_peer_purpose_closes_on_the_wrong_record_without_a_word() {
+        let follow_up = || {
+            Message::Text(
+                serde_json::to_string(&arcen_protocol::paired_status::StatusQueryMsg::new(
+                    "ab".repeat(32),
+                ))
+                .unwrap(),
+            )
+        };
+        let session_sign_in = || {
+            Message::Text(
+                serde_json::to_string(&arcen_protocol::messages::AuthResponse::pam("alice", "x"))
+                    .unwrap(),
+            )
+        };
+        let begin = || {
+            Message::Text(
+                serde_json::to_string(&arcen_protocol::broker_pairing::BrokerPairBeginMsg::new(
+                    "ab".repeat(32),
+                ))
+                .unwrap(),
+            )
+        };
+        let wrong: Vec<(LanePurpose, Vec<Message>)> = vec![
+            (
+                LanePurpose::Status,
+                vec![Message::Binary(vec![1]), follow_up()],
+            ),
+            (LanePurpose::Status, vec![begin(), follow_up()]),
+            (LanePurpose::Status, vec![session_sign_in(), follow_up()]),
+            (
+                LanePurpose::BrokerPair,
+                vec![Message::Binary(vec![1]), follow_up()],
+            ),
+            (LanePurpose::BrokerPair, vec![follow_up(), begin()]),
+            (
+                LanePurpose::Pair,
+                vec![Message::Binary(vec![1]), follow_up()],
+            ),
+            (LanePurpose::Pair, vec![follow_up(), follow_up()]),
+            (
+                LanePurpose::Pair,
+                vec![Message::Text("{not json".to_owned()), follow_up()],
+            ),
+            // Session credentials on a pairing connection.
+            (LanePurpose::Pair, vec![session_sign_in(), follow_up()]),
+        ];
+        for (purpose, incoming) in wrong {
+            let queued = incoming.len();
+            let (sent, ended, unread) = first_read(purpose, incoming).await;
+            assert!(ended, "{}", purpose.token());
+            assert_eq!(sent.len(), 1, "{}: only the prompt", purpose.token());
+            assert!(
+                matches!(&sent[0], Message::Text(prompt) if prompt.contains("auth_request")),
+                "{}",
+                purpose.token()
+            );
+            assert_eq!(
+                unread,
+                queued - 1,
+                "{}: nothing after it is read",
+                purpose.token()
+            );
+        }
+
+        // A correctly typed status question with an unknown token keeps its
+        // silent close; the session's ordinary refusals are unchanged.
+        let (sent, ended, _) = first_read(LanePurpose::Status, vec![follow_up()]).await;
+        assert!(ended);
+        assert!(matches!(sent.last(), Some(Message::Close(None))));
+        assert!(!sent
+            .iter()
+            .any(|message| matches!(message, Message::Text(text) if text.contains("status\""))));
+        let (sent, ended, _) =
+            first_read(LanePurpose::Session, vec![Message::Binary(vec![1])]).await;
+        assert!(ended);
+        assert!(sent
+            .iter()
+            .any(|message| matches!(message, Message::Text(text) if text.contains("auth_result"))));
+        let (sent, ended, _) = first_read(LanePurpose::Session, vec![follow_up()]).await;
+        assert!(ended);
+        assert!(sent
+            .iter()
+            .any(|message| matches!(message, Message::Text(text) if text.contains("auth_result"))));
+    }
+
     fn lane_ended(exit: arcen_transport::quic::LaneExit) -> tokio_tungstenite::tungstenite::Error {
         crate::session::resume::lane_exit_error(&exit)
     }
@@ -23609,6 +24178,8 @@ mod tests {
                 &emitter,
                 "198.51.100.7",
                 None,
+                (None, &SessionAdmissionRuntime::new()),
+                LanePurpose::Session,
             )
             .await;
             assert!(result.is_err());
@@ -23619,6 +24190,75 @@ mod tests {
                 recorded[0].fields().as_map().get("reason_class"),
                 Some(&FieldValue::String(reason_class.to_owned()))
             );
+        }
+    }
+
+    /// ADR 0033: a valid token is told ready, then in use; an unknown one
+    /// gets the same close and nothing else. The sink sees only the answer.
+    #[tokio::test]
+    async fn a_status_question_is_answered_only_for_a_paired_peer() {
+        use arcen_session::paired_status::{FileStore, PairedPeerBook};
+        // Removed when dropped, so a failing test leaves nothing behind.
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let scratch = Scratch(
+            std::env::temp_dir().join(format!("arcen-paired-status-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(&scratch.0).unwrap();
+        let directory = scratch.0.clone();
+        let book: PairedBook = PairedPeerBook::new(
+            FileStore::new(directory.join("paired-peers.json")),
+            "spki-sha256:test",
+        );
+        let token = book
+            .issue(arcen_session::paired_status::epoch_secs())
+            .unwrap()
+            .token;
+        let runtime = SessionAdmissionRuntime::new();
+        let query = |token: &str| {
+            serde_json::to_string(&arcen_protocol::paired_status::StatusQueryMsg::new(token))
+                .unwrap()
+        };
+        async fn run(
+            book: Option<&PairedBook>,
+            text: String,
+            runtime: &SessionAdmissionRuntime,
+        ) -> Arc<StdMutex<Vec<Message>>> {
+            let sent = Arc::new(StdMutex::new(Vec::new()));
+            let mut sink = RecordingSink(Arc::clone(&sent));
+            answer_status_query(&mut sink, book, runtime, &text).await;
+            sent
+        }
+        let sent = run(Some(&book), query(&token), &runtime).await;
+        let sent = sent.lock().unwrap();
+        assert!(matches!(
+            sent.as_slice(),
+            [Message::Text(reply), Message::Close(None)]
+                if reply == r#"{"type":"status","state":"ready"}"#
+        ));
+        drop(sent);
+        let lease = runtime.admit_new().unwrap();
+        runtime.record_holder(&lease, "uid:1000", Some(1)).unwrap();
+        let sent = run(Some(&book), query(&token), &runtime).await;
+        assert!(matches!(
+            sent.lock().unwrap().as_slice(),
+            [Message::Text(reply), Message::Close(None)]
+                if reply == r#"{"type":"status","state":"in_use"}"#
+        ));
+        for (book, text) in [
+            (Some(&book), query(&"0".repeat(64))),
+            (Some(&book), "{}".to_owned()),
+            (None, query(&token)),
+        ] {
+            let sent = run(book, text, &runtime).await;
+            assert!(matches!(
+                sent.lock().unwrap().as_slice(),
+                [Message::Close(None)]
+            ));
         }
     }
 

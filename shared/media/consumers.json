@@ -338,7 +338,8 @@
         "crate",
         "display_color",
         "refine",
-        "video"
+        "video",
+        "share_fanout"
       ],
       "forwarded_features": {
         "runtime": [
@@ -627,6 +628,13 @@
       "contracts": ["capenc_stream", "cursor", "region"]
     },
     {
+      "package": "arcen-session",
+      "dependency_kind": "normal",
+      "contracts": ["share_fanout"],
+      "optional": true,
+      "enabled_by": ["share-driver"]
+    },
+    {
       "package": "arcen-outputs",
       "dependency_kind": "normal",
       "contracts": ["crate", "display_color", "multi_monitor", "video::plan"]
@@ -674,7 +682,8 @@
         "video::qpmap",
         "video::variant",
         "video::wire_frame",
-        "region_negotiation"
+        "region_negotiation",
+        "share_fanout"
       ],
       "features": ["audio-opus"],
       "production_uses": [
@@ -1078,7 +1087,8 @@
         "video::pq_white",
         "video::preset",
         "video::wire_frame",
-        "region_negotiation"
+        "region_negotiation",
+        "share_fanout"
       ],
       "features": ["audio-opus"],
       "forwarded_features": {

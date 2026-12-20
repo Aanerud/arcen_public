@@ -222,7 +222,7 @@ what one would. Each step is a trust boundary:
 ## Direct-QUIC certificate boundary
 
 Direct QUIC is the only live transport and listens on UDP 18444. The
-dependency-light default of `arcen-transport` owns the common rustls/ring
+dependency-light default of `arcen-transport` owns the common rustls/aws-lc-rs
 posture and certificate/SPKI validation decisions. Product adapters own
 protected PEM I/O and explicit reload; packaging helpers own optional SMB
 issuance. The Pier process never invokes a helper, OpenSSL, a certificate

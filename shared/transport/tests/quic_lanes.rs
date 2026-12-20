@@ -178,16 +178,14 @@ async fn pair(preface_timeout: Duration) -> Pair {
     let policy = BoundedTransportPolicy::default();
     let server = server_identity();
     let client = client_identity();
-    let server_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(
-        build_server_rustls_config(&server, &client.cert_der),
-    )
-    .unwrap();
+    let server_crypto =
+        arcen_transport::quic::server_crypto(build_server_rustls_config(&server, &client.cert_der))
+            .unwrap();
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(server_crypto));
     server_config.transport_config(lane_transport_config_arc(&policy, LaneEndpoint::Pier));
-    let client_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(
-        build_client_rustls_config(&client, &server.cert_der),
-    )
-    .unwrap();
+    let client_crypto =
+        arcen_transport::quic::client_crypto(build_client_rustls_config(&client, &server.cert_der))
+            .unwrap();
     let mut client_config = quinn::ClientConfig::new(Arc::new(client_crypto));
     client_config.transport_config(lane_transport_config_arc(&policy, LaneEndpoint::Deck));
 

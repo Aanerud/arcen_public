@@ -41,7 +41,7 @@ use crate::trusted_pins::{StoredPin, TrustedPinStore};
 
 /// Every scene of the manual (`deck-shots/manifest.json`, release 0.20.7),
 /// in its order, then the scenes added since (not in the manifest yet).
-pub const SCENE_IDS: [&str; 26] = [
+pub const SCENE_IDS: [&str; 27] = [
     "home",
     "home-empty",
     "add-menu",
@@ -68,6 +68,7 @@ pub const SCENE_IDS: [&str; 26] = [
     "session-devices",
     "session-devices-install",
     "session-reconnecting-devices",
+    "home-broker",
 ];
 
 /// The first machine: Grade 1.
@@ -152,6 +153,7 @@ struct HomeModel {
     test: Option<ConnectionTest>,
     /// What Export or Import last did (no manifest scene shows one).
     notice: Option<HomeNotice>,
+    brokers: crate::broker::BrokerSessions,
 }
 
 impl HomeModel {
@@ -170,6 +172,7 @@ impl HomeModel {
             remember_username: true,
             test: None,
             notice: None,
+            brokers: crate::broker::BrokerSessions::new(),
         }
     }
 
@@ -191,6 +194,7 @@ impl HomeModel {
             remember_username: &mut self.remember_username,
             connection_test: self.test.as_ref(),
             notice: &mut self.notice,
+            brokers: &self.brokers,
         }
     }
 }
@@ -253,6 +257,29 @@ impl Scene {
             "sign-in-refused" => {
                 scene.select_first();
                 scene.pier_answer = CONSOLE_REFUSAL.deck_reason();
+            }
+            "home-broker" => {
+                use arcen_protocol::broker::{BrokerMachine, BrokerMachineStatus};
+                let saved = &mut scene.home.saved[0];
+                saved.kind = ConnectionKind::Broker;
+                "Office".clone_into(&mut saved.name);
+                let id = saved.id.clone();
+                let machine = |letter: &str, status| BrokerMachine {
+                    id: letter.to_owned(),
+                    name: format!("Desk {letter}"),
+                    server_name: format!("desk-{}.example.internal", letter.to_lowercase()),
+                    status,
+                };
+                scene.home.brokers.begin_sign_in(&id, USER, "not-shown");
+                scene.home.brokers.apply(
+                    &id,
+                    crate::broker::BrokerNews::Machines(vec![
+                        machine("A", BrokerMachineStatus::Ready),
+                        machine("B", BrokerMachineStatus::InUse),
+                        machine("C", BrokerMachineStatus::Unreachable),
+                    ]),
+                );
+                scene.select_first();
             }
             "home-empty" => scene.home = HomeModel::new(Vec::new()),
             "connection-new" => {
@@ -427,6 +454,7 @@ impl Scene {
                 self.home.test = Some(test);
             }
             HomeEffect::None
+            | HomeEffect::BrokerSignOut(_)
             | HomeEffect::ConnectionTest(_)
             | HomeEffect::ExportProfile(_)
             | HomeEffect::ImportProfile => {}

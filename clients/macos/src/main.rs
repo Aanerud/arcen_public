@@ -1374,6 +1374,7 @@ fn connect_options_from_parts_with_monitors(
         // The command-line smokes present nothing: no canvas executor.
         canvas: arcen_deck_core::canvas::CanvasRequest::Unavailable,
         account_switch: account_switch_from_args(args)?,
+        broker_route: None,
     })
 }
 

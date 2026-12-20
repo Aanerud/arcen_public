@@ -21,7 +21,7 @@ status of each product.
 
 ## Transport
 
-Every product speaks direct QUIC (Quinn and rustls, TLS 1.3) on UDP 18444,
+Every product speaks direct QUIC (Quinn and rustls with aws-lc-rs, TLS 1.3 with the post-quantum X25519MLKEM768 key exchange, [ADR 0032](../adr/0032-post-quantum-key-exchange.md)) on UDP 18444,
 with the shared TLS trust lifecycle. One authenticated connection carries
 isolated lanes — control, video, audio out, microphone, input and cursor, and
 bulk — each on its own stream with its own worker, declared by a bounded lane
@@ -47,6 +47,19 @@ Conflating identity and host/session authorization would make authorization
 ambiguous and couple product availability to operating-system implementation
 details.
 
+## Brokers, pairing and the product boundary
+
+Arcen is complete for one Deck and one Pier. A **broker** is a peer outside
+Arcen that lists machines and forwards sessions: the Deck connects to it like
+to a machine (ADR 0034), it forwards the QUIC connection unopened, so TLS stays
+end to end between Deck and Pier, and it never re-encodes a stream. A Pier
+answers a status query (ready or in use) only to a **paired peer** (ADR 0033),
+never claims or disturbs a session for it, and pairs with one broker only;
+pairing on the first sign-in through a broker, with proof of its key, is #1051.
+A direct session never changes because brokers exist. Fleet or management
+tools outside Arcen are not part of this repository; the rules for agents are
+in the root `AGENTS.md`, "Brokers, pairing and the product boundary".
+
 ## Windows virtual-output boundary
 
 Windows Pier consumes targets owned by the installed display stack. They may be
@@ -71,18 +84,18 @@ Twelve shared crates, none of which calls the operating system:
 
 | Crate | Responsibility |
 | --- | --- |
-| `arcen-protocol` | Explicit version negotiation, bounded JSON control messages, binary frame headers, endpoint capability exchange, and `multi_monitor_v1` negotiation metadata |
+| `arcen-protocol` | Explicit version negotiation, bounded JSON control messages, binary frame headers, endpoint capability exchange, and `multi_monitor_v1` negotiation metadata; the broker messages (`broker`: sign-in, machine list, refusal) and the clock claim (`clock`) |
 | `arcen-keel` | Pure 16×16 content-damage tracking and deterministic scenario corpus; consumed by Windows software selective conversion |
-| `arcen-transport` | Shared rustls posture, certificate lifecycle, pins, reload and transport contracts; the opt-in Quinn/rustls direct QUIC carrier, and an advanced stream/datagram adapter no product uses |
+| `arcen-transport` | Shared rustls posture, certificate lifecycle, pins, reload and transport contracts; the opt-in Quinn/rustls direct QUIC carrier, and an advanced stream/datagram adapter no product uses; the one crypto provider and TLS builders (`tls::crypto_provider`, `client_config_builder`, `server_config_builder`: post-quantum key exchange, 256-bit suites, [ADR 0032](../adr/0032-post-quantum-key-exchange.md)) |
 | `arcen-usb-bridge` | Safe, OS-free exact-profile policy, descriptor parsing, attachment lifecycle, URB ledger, a synthetic test tablet, and the device-exporter engine (`UsbExporter` over a platform `CapturedUsbDevice` backend, ADR 0019) for Hard USB, which is off by default |
 | `arcen-identity` | Provider-neutral OIDC/session-grant contracts plus bounded standalone disclaimer validation and acceptance evidence |
-| `arcen-session` | Pure session policy: restore leases, direct reconnect, Deskside, admission, Pier configuration schema, connection diagnostics, polkit locality and the Wayland provider's qualification and session policy; behind the `resume-registry` feature, the Piers' direct-resume authority — see [`shared/session/ARCHITECTURE.md`](../../shared/session/ARCHITECTURE.md) |
+| `arcen-session` | Pure session policy: restore leases, direct reconnect, Deskside, admission, Pier configuration schema, connection diagnostics, paired-peer status (`paired_status`: token book, `paired-peers` admin, `observe_use` answer, [ADR 0033](../adr/0033-paired-peer-status.md)), polkit locality and the Wayland provider's qualification and session policy; behind the `resume-registry` feature, the Piers' direct-resume authority — see [`shared/session/ARCHITECTURE.md`](../../shared/session/ARCHITECTURE.md) |
 | `arcen-outputs` | Monitor lifecycle, multi-display arrangement and admission, EDID construction ([ADR 0010](../adr/0010-shared-output-provider-lifecycle.md)); the fallback size order (`mode_fit`), the in-session restore classifier (`display_lease`) and refresh rounding (`display_truth`), with the OS reads and mode sets left to each Pier ([display lifecycle](display-lifecycle.md)) |
 | `arcen-media` | Pure clipboard policy/sequence/echo/repeated-copy, the checked clipboard item and bounded outbound writer every Pier and Deck uses (`clipboard::relay`), bounded PNG/DIBV5 conversion, codec/chroma truth, fixed audio policy, the Pier microphone receiver (`audio::microphone_ingress`), checked video planes/conversion, media-plan resolution and the Piers' quality-to-colour adapter (`video::policy::resolve_quality_colour`), the colour-matrix probe report's shared row and time (`video::probe_report`), optional source-built software H.264, validated monitor topology, multi-monitor topology and admission contracts, the Deck platform profile (`deck_platform`: Apple silicon vs Intel decisions over architecture and macOS-version facts), and the colourist's Colour check and test-pattern measurement |
 | `arcen-input` | Pure absolute/relative pointer, cursor-authority, global sequence ordering, typed pen/tablet (`PenEvent`/`PenTool`) capability/event contracts, keyboard policy, committed text and Paste as Keystrokes, host cursor images, the tablet-mode result from both endpoints' claims (`negotiation::tablet_mode_result`), and the one shared region-input encode/decode (`RegionInputWireMessage`), host pipeline (`RegionInputPipeline`), and client emitter (`RegionInputEmitter`) — see [`pen-tablet-input.md`](pen-tablet-input.md) |
-| `arcen-telemetry` | Pure correlation IDs, stable lifecycle categories, redaction-safe fields, and the Piers' network-path event fields from one snapshot (`network`); one name for each sign-in failure on every Pier (`session_failure`) and the departure before sign-in (`SESSION_PREAUTH_END`) ([`shared/telemetry/ARCHITECTURE.md`](../../shared/telemetry/ARCHITECTURE.md)); the records a Pier logs about a measured encoder admission (`encoder_admission`) |
+| `arcen-telemetry` | Pure correlation IDs, stable lifecycle categories, redaction-safe fields, and the Piers' network-path event fields from one snapshot (`network`); one name for each sign-in failure on every Pier (`session_failure`) and the departure before sign-in (`SESSION_PREAUTH_END`) ([`shared/telemetry/ARCHITECTURE.md`](../../shared/telemetry/ARCHITECTURE.md)); the records a Pier logs about a measured encoder admission (`encoder_admission`); the optional SNTP clock check and comparability rule (`clock`, [ADR 0035](../adr/0035-optional-ntp-server-and-a-shared-frame-clock.md)) |
 | [`arcen-observability`](observability.md) | OS-free tracing and I/O abstractions for canonical routing, live profile reload, and bounded sink workers; the Pier support-bundle recipe (`support_bundle::pier`); the native-event excerpt budget a support bundle reads (`event_excerpt`); the one emitter of a Pier's encoder-admission records (`encoder_admission`) |
-| `arcen-deck-core` | The portable Deck: the platform seams (`DeckServices`, `VideoDecoderBackend`, `VideoPresenterSink`), settings and, behind features, the session runtime and shared screens, including the Stream Statistics rows (`screens::statistics::stream_stats_rows`) |
+| `arcen-deck-core` | The portable Deck: the platform seams (`DeckServices`, `VideoDecoderBackend`, `VideoPresenterSink`), settings and, behind features, the session runtime and shared screens, including the Stream Statistics rows (`screens::statistics::stream_stats_rows`), the broker runtime and screens (`broker`, [ADR 0034](../adr/0034-deck-broker-connections.md)), the Deck's `pair`/`query_status` helpers and the encoder-output-to-decode row (`frame_clock`) |
 
 Who uses each shared crate, through which separate product path, and what each
 path must pass when that crate changes is the generated

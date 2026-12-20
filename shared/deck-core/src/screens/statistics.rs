@@ -147,10 +147,14 @@ pub struct StreamStatsFacts<'a> {
     pub encoder_token: Option<&'a str>,
     /// The Exact still image line ([`exact_status_line`]).
     pub exact: &'a str,
+    /// What the encoder-output-to-decode row is built from (ADR 0035); `None`
+    /// leaves the row out.
+    pub frame_clock: Option<crate::frame_clock::FrameClockFacts<'a>>,
 }
 
 /// Stream Statistics' rows: the three shared base rows
-/// (`arcen_media::stats_overlay`) from `facts`, then each Deck's own
+/// (`arcen_media::stats_overlay`) from `facts`, the key exchange (every
+/// connection uses X25519MLKEM768, ADR 0032), then each Deck's own
 /// supplemental rows in the order it gives them, skipping the ones it has
 /// nothing for. Rendering and frame accounting stay with the Deck.
 #[must_use]
@@ -170,6 +174,15 @@ pub fn stream_stats_rows(
         },
     )
     .to_vec();
+    rows.push(format!(
+        "Key exchange: {}",
+        arcen_transport::tls::KEY_EXCHANGE_LABEL
+    ));
+    rows.extend(
+        facts
+            .frame_clock
+            .and_then(crate::frame_clock::frame_age_row),
+    );
     rows.extend(supplemental.into_iter().flatten());
     rows
 }
@@ -926,7 +939,8 @@ mod tests {
     }
 
     /// The base rows come from the shared overlay with the token mapped to
-    /// its label; the Deck's rows follow in its order, empty ones skipped.
+    /// its label, then the key exchange; the Deck's rows follow in its order,
+    /// empty ones skipped.
     #[test]
     fn stream_stats_rows_are_the_base_rows_then_the_decks_own() {
         let facts = StreamStatsFacts {
@@ -940,6 +954,7 @@ mod tests {
             pipeline_token: Some("grading"),
             encoder_token: None,
             exact: "Exact: off (Deck setting)",
+            frame_clock: None,
         };
         let rows = stream_stats_rows(
             facts,
@@ -964,7 +979,46 @@ mod tests {
         assert!(rows[0].contains("path not reported"), "{rows:?}");
         assert!(rows[1].contains("30.0 fps"), "{rows:?}");
         assert!(rows[1].contains("Grading"), "{rows:?}");
-        assert_eq!(rows[3..], ["Decoder: refused", "Layout: kept"]);
+        assert_eq!(
+            rows[3..],
+            [
+                "Key exchange: X25519MLKEM768 (post-quantum)",
+                "Decoder: refused",
+                "Layout: kept"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_frame_age_row_follows_the_key_exchange_and_precedes_the_decks_own() {
+        let status = arcen_telemetry::clock::ClockStatus {
+            server: "time.example.internal".to_owned(),
+            synced: true,
+            offset_ms: Some(0.0),
+        };
+        let facts = StreamStatsFacts {
+            frame_clock: Some(crate::frame_clock::FrameClockFacts {
+                local: Some(&status),
+                ..crate::frame_clock::FrameClockFacts::default()
+            }),
+            ..StreamStatsFacts::default()
+        };
+        let rows = stream_stats_rows(facts, [Some("Layout: kept".to_owned())]);
+        assert_eq!(
+            rows[3..],
+            [
+                "Key exchange: X25519MLKEM768 (post-quantum)",
+                "Encoder output to decode: clock not shared (the Pier names no time server)",
+                "Layout: kept"
+            ]
+        );
+        // A Deck that names no server shows no row.
+        let unused = StreamStatsFacts {
+            frame_clock: Some(crate::frame_clock::FrameClockFacts::default()),
+            ..StreamStatsFacts::default()
+        };
+        // Three base rows and the key exchange.
+        assert_eq!(stream_stats_rows(unused, []).len(), 4);
     }
     use arcen_protocol::messages::{ServerHelloMsg, StreamRateMsg};
 

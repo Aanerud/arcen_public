@@ -196,6 +196,15 @@ pub(super) struct Launcher {
     sign_in: SignInState,
     /// The host's offer to sign another account out, then its progress.
     account_switch: arcen_deck_core::account_switch::AccountSwitchPrompt,
+    /// Sharing one display through the paired broker (ADR 0037), and the
+    /// picker's own state.
+    share: arcen_deck_core::share::ShareModel,
+    share_ui: arcen_deck_core::screens::share::ShareUi,
+    /// Certificate questions brokers raised, held until Home can ask them.
+    broker_prompts: Vec<arcen_deck_core::runtime::broker::BrokerPrompt>,
+    /// Where sharing's indicator and notice are, in window pixels.
+    share_regions: [Option<arcen_input::deck_pen::ImageRect>;
+        arcen_deck_core::input::overlay_pointer::LOCAL_REGIONS],
     /// Help ▸ About and Help ▸ Keyboard Shortcuts: modal over a session.
     help: HelpWindows,
     native_tablet: NativeTabletComponent,
@@ -231,6 +240,8 @@ pub(super) struct Launcher {
     /// The Home screen's connection test, running or finished
     /// (shared `screens::connection_test`).
     connection_test: Option<ConnectionTest>,
+    /// The brokers this Deck is signed in to (ADR 0034).
+    broker: arcen_deck_core::runtime::broker::BrokerController,
     /// The session's Paste as Keystrokes (shared `paste_keys`): an explicit
     /// action, never automatic.
     paste_keys: PasteKeys,
@@ -384,6 +395,7 @@ impl Launcher {
         // As on the Mac: the saved "Log level" applies to the logging the
         // process started with (ARCEN_LOG_LEVEL or the default).
         arcen_deck_core::logging::set_level(settings.log_level.profile());
+        arcen_deck_core::frame_clock::start_clock_check(&settings);
         let (saved, last_selected) = match load_saved_connections(&repository) {
             Ok(Some(store)) => (store.connections, store.last_selected_connection_id),
             Ok(None) => (Vec::new(), None),
@@ -426,6 +438,10 @@ impl Launcher {
             remember_username: true,
             sign_in: SignInState::default(),
             account_switch: Default::default(),
+            share: arcen_deck_core::share::ShareModel::new(None),
+            share_ui: Default::default(),
+            broker_prompts: Vec::new(),
+            share_regions: [None; arcen_deck_core::input::overlay_pointer::LOCAL_REGIONS],
             help: HelpWindows::default(),
             native_tablet: NativeTabletComponent::default(),
             usb_session: None,
@@ -442,6 +458,7 @@ impl Launcher {
             accepted_pins: TrustedPinStore::default(),
             remembered_pins,
             connection_test: None,
+            broker: arcen_deck_core::runtime::broker::BrokerController::new(),
             colour_check: super::colour_check::ColourCheck::default(),
             paste_keys: {
                 let mut paste = PasteKeys::default();
@@ -777,6 +794,7 @@ impl Launcher {
             MenuCommand::StopTyping => self.stop_paste_by_user(),
             // Applied on the next pass, which has the window's context.
             MenuCommand::SetDevice { id, on } => self.device_choices.push((id, on)),
+            MenuCommand::ShareDisplay => self.share_ui.open_picker(&self.share),
             // The rest follow with input and the shared controller.
             _ => {}
         }
@@ -792,6 +810,8 @@ impl Launcher {
         self.drive_connection(ui.ctx());
         self.drive_paste_keys(ui.ctx());
         self.drive_devices(ui.ctx());
+        self.pump_brokers(ui.ctx());
+        self.drive_share(ui.ctx());
         self.answer_account_switch(ui.ctx());
         let mut show_connection_bar = false;
         let mut dismiss_modal = false;
@@ -1096,14 +1116,17 @@ impl Launcher {
     /// Whether a window of the Deck's own holds the keyboard and pointer of
     /// every session window: Help, the Colour check, a paste's confirmation.
     fn local_modal_open(&self) -> bool {
-        self.help.modal() || self.colour_check.open || self.paste_keys.awaiting_confirmation()
+        self.help.modal()
+            || self.colour_check.open
+            || self.paste_keys.awaiting_confirmation()
+            || self.share_ui.modal_open(&self.share)
     }
 
     /// Esc or Enter in any session window closes the local window in front:
     /// Help first, then a paste's confirmation (declined), then the Colour
     /// check.
     fn dismiss_front_modal(&mut self) {
-        if self.help.close_front().is_some() {
+        if self.help.close_front().is_some() || self.share_ui.dismiss_modal() {
             return;
         }
         if self.paste_keys.awaiting_confirmation() {
@@ -1126,6 +1149,7 @@ impl Launcher {
         // hold the keyboard and pointer of every session window while open.
         let regions = OverlayPointerRegions {
             modal: self.local_modal_open(),
+            local: self.share_regions,
             ..self.bar_regions
         };
         if let Some(connection) = self.connection.as_mut() {
@@ -1421,6 +1445,7 @@ impl Launcher {
         if let Some(test) = &mut self.connection_test {
             test.poll();
         }
+        self.poll_brokers(ui.ctx());
         if self.profile_sharing.is_open() {
             let outcome = self.profile_sharing.show(
                 ui.ctx(),
@@ -1468,6 +1493,7 @@ impl Launcher {
             remember_username: &mut self.remember_username,
             connection_test: self.connection_test.as_ref(),
             notice: &mut self.home_notice,
+            brokers: self.broker.sessions(),
         };
         let Some(action) = render_home(ui, &mut state) else {
             return;
@@ -1495,6 +1521,7 @@ impl Launcher {
         }
         match outcome.effect {
             HomeEffect::None => {}
+            HomeEffect::BrokerSignOut(id) => self.broker.sign_out(&id),
             HomeEffect::ConnectionTest(panel) => {
                 if let Some(target) =
                     ConnectionTest::apply(&mut self.connection_test, panel, |text| {
@@ -1547,6 +1574,108 @@ impl Launcher {
         }
     }
 
+    /// Signs in to a broker (ADR 0034): no session starts. The machine list
+    /// shows on the broker's card, and a machine opens as an ordinary
+    /// connection from there.
+    fn start_broker_sign_in(
+        &mut self,
+        mut draft: ConnectionDraft,
+        preloaded_auth: Option<AuthSubmission>,
+        ctx: &egui::Context,
+    ) {
+        let auth = if draft.password.is_empty() {
+            preloaded_auth
+        } else {
+            Some(AuthSubmission {
+                username: draft.username.clone(),
+                password: std::mem::take(&mut draft.password),
+            })
+        };
+        let Some(auth) = auth else {
+            "Enter your password to connect.".clone_into(&mut self.status);
+            self.screen = Screen::Home;
+            return;
+        };
+        let endpoint = draft.endpoint();
+        let pin = self
+            .remembered_pins
+            .resolved()
+            .get(&endpoint)
+            .copied()
+            .or_else(|| self.accepted_pins.resolved().get(&endpoint).copied());
+        let tls = tls_trust_for(self.settings.security_mode, endpoint, pin);
+        let telemetry = Arc::new(ClientTelemetry::default());
+        let (options, _plan) = connect_options(
+            &draft,
+            &self.settings,
+            self.settings.displays_mode,
+            None,
+            false,
+            &self.services,
+            tls,
+            &telemetry,
+        );
+        if self
+            .broker
+            .sign_in(&draft, &options, &auth.username, &auth.password)
+        {
+            "Signing in\u{2026}".clone_into(&mut self.status);
+        } else {
+            "This connection cannot be signed in to.".clone_into(&mut self.status);
+        }
+        self.screen = Screen::Home;
+        ctx.request_repaint();
+    }
+
+    /// Takes what the brokers reported, and asks the user the certificate
+    /// question a broker raised, as for any other connection.
+    fn poll_brokers(&mut self, ctx: &egui::Context) {
+        for prompt in std::mem::take(&mut self.broker_prompts) {
+            let arcen_deck_core::runtime::broker::BrokerPrompt {
+                draft,
+                submission,
+                info,
+                changed,
+            } = prompt;
+            self.recovery_auth = Some(submission);
+            if !changed {
+                self.status = format!("Verify server certificate for {}", info.endpoint);
+                self.screen = Screen::Certificate(draft, Box::new(info));
+                continue;
+            }
+            match identity_change_outcome(&draft, &self.remembered_pins, &info) {
+                IdentityChangeOutcome::Recover(change) => {
+                    self.certificate_change_step = CertificateChangedStep::default();
+                    self.screen =
+                        Screen::CertificateChanged(Box::new(ChangedIdentity { draft, change }));
+                }
+                IdentityChangeOutcome::Refuse { detail } => {
+                    self.recovery_auth = None;
+                    self.direct = self.sign_in.return_home(
+                        SignInFailure::HostIdentityChanged,
+                        draft,
+                        Some(detail),
+                    );
+                }
+            }
+        }
+        if self.broker.is_active() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+
+    /// One pass over the brokers on every pass, a session's included: a
+    /// watcher's request or a lost broker reaches sharing while a desktop is
+    /// on screen. A certificate question waits for Home.
+    fn pump_brokers(&mut self, ctx: &egui::Context) {
+        let pump = arcen_deck_core::runtime::share_relay::pump(&mut self.share, &mut self.broker);
+        self.send_share(pump.sends);
+        self.broker_prompts.extend(pump.prompts);
+        if self.broker.is_active() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+    }
+
     /// Starts a connection attempt for `draft`. A password typed on Home is
     /// kept for the host's auth request.
     fn start_connection(
@@ -1555,6 +1684,10 @@ impl Launcher {
         preloaded_auth: Option<AuthSubmission>,
         ctx: &egui::Context,
     ) {
+        if draft.kind == ConnectionKind::Broker {
+            self.start_broker_sign_in(draft, preloaded_auth, ctx);
+            return;
+        }
         self.disconnect_quietly();
         self.login_window_handover = None;
         self.deferred_auth = if draft.password.is_empty() {
@@ -1623,6 +1756,10 @@ impl Launcher {
             .map(|saved| saved.settings.overrides)
             .unwrap_or_default();
         self.session_keyboard_mode = None;
+        self.share = arcen_deck_core::share::ShareModel::new(
+            arcen_deck_core::share::ShareVia::from_draft(&draft),
+        );
+        self.share_ui.close();
         // A new session starts from Settings › USB forwarding's ticks.
         self.devices = Some(
             arcen_deck_core::screens::devices_menu::DevicesDriver::start(
@@ -2012,6 +2149,7 @@ impl Launcher {
         } else {
             SignInStage::Attempt
         };
+        self.end_shares();
         let lost = self.connection.take();
         let resuming = matches!(self.screen, Screen::Reconnecting(_, true));
         if self.follow_login_window(end) {
@@ -2395,6 +2533,69 @@ impl Launcher {
         if let Some(devices) = self.devices.as_mut() {
             devices.on_reconnecting();
         }
+    }
+
+    /// Sends what sharing produced: to the session's control lane, or over
+    /// the broker's existing connection.
+    fn send_share(&mut self, sends: Vec<arcen_deck_core::share::ShareSend>) {
+        if sends.is_empty() {
+            return;
+        }
+        let connection = self.connection.as_ref();
+        arcen_deck_core::runtime::share_relay::deliver(
+            &mut self.share,
+            sends,
+            &mut |record| connection.is_some_and(|connection| connection.send_json(record)),
+            &self.broker,
+        );
+    }
+
+    /// Stops every shared display (sign-out, lock, disconnect) and forgets
+    /// the session's sharing.
+    fn end_shares(&mut self) {
+        let sends = self.share.end_all(None);
+        self.send_share(sends);
+        self.share.forget_session();
+        self.share_ui.close();
+    }
+
+    /// One pass of sharing: what the Pier and the brokers said, the
+    /// displays the session is served, and the picker, the indicator that
+    /// cannot be dismissed, the watcher prompt and the notices over the
+    /// session.
+    fn drive_share(&mut self, ctx: &egui::Context) {
+        let mut sends = Vec::new();
+        if let Some(connection) = self.connection.as_ref() {
+            for record in connection.take_share_news() {
+                sends.extend(self.share.on_session_message(&record));
+            }
+            self.share.set_displays(connection.share_displays());
+        } else {
+            self.share.set_displays(Vec::new());
+        }
+        sends.extend(arcen_deck_core::screens::share::render_share(
+            ctx,
+            &mut self.share,
+            &mut self.share_ui,
+            std::time::Instant::now(),
+        ));
+        // Where the indicator and the notice are, for the session windows'
+        // input: a click on them is the Deck's, never the host's.
+        let ppp = f64::from(ctx.pixels_per_point());
+        self.share_regions = self.share_ui.local_rects().map(|rect| {
+            rect.map(|rect| arcen_input::deck_pen::ImageRect {
+                left: f64::from(rect.left()) * ppp,
+                top: f64::from(rect.top()) * ppp,
+                width: f64::from(rect.width()) * ppp,
+                height: f64::from(rect.height()) * ppp,
+            })
+        });
+        self.send_share(sends);
+    }
+
+    /// The Share menu line now.
+    pub(super) fn share_button(&self) -> arcen_deck_core::share::ShareButton {
+        self.share.button()
     }
 
     /// The session is over, or never started: its devices go back to this
@@ -2844,6 +3045,7 @@ impl Launcher {
     fn multi_window_failure(&mut self, reason: &str, ctx: &egui::Context) {
         self.status = format!("Multi-monitor session ended: {reason}");
         self.clipboard.detach();
+        self.end_shares();
         if let Some(connection) = self.connection.take() {
             connection.close();
         }
@@ -2980,12 +3182,14 @@ impl Launcher {
             format!("{} \u{2014} {status}", self.session_title)
         };
         let devices = self.devices_menu();
+        let share = self.share_button();
         let pass = render_connection_bar(
             ctx,
             DeckPlatform::Pc,
             &title,
             self.bar_pinned,
             devices.as_ref(),
+            &share,
             |command| command != MenuCommand::ToggleHealth,
         );
         if let Some(command) = pass.command {
@@ -3008,6 +3212,7 @@ impl Launcher {
             owned: pass.area.map(pixels),
             whole_window: pass.menu_open,
             modal: false,
+            local: [None; arcen_deck_core::input::overlay_pointer::LOCAL_REGIONS],
         };
     }
 
@@ -3065,9 +3270,12 @@ impl Launcher {
             let displays_note = self.displays_origin.session_note();
             let now = std::time::Instant::now();
             let output = self.window_output.current(self.window_display, now);
-            let lines = self
-                .stream_stats_text
-                .get_or_refresh(now, || connection.stream_stats_lines(displays_note, output));
+            let share_rows = self.share.stats_rows();
+            let lines = self.stream_stats_text.get_or_refresh(now, || {
+                let mut lines = connection.stream_stats_lines(displays_note, output);
+                lines.extend(share_rows.iter().cloned());
+                lines
+            });
             paint_stream_stats(ui, rect, lines);
         }
         self.record_support_snapshot(connection);
@@ -3272,6 +3480,7 @@ impl Launcher {
         self.quit_hold = None;
         self.usb_session = None;
         self.end_devices();
+        self.end_shares();
         // A display recovery's retry took its credentials already.
         self.recovery_auth = None;
         self.clipboard.detach();

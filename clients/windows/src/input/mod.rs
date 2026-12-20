@@ -1373,6 +1373,7 @@ mod modal_tests {
         owned: None,
         whole_window: false,
         modal: true,
+        local: [None; arcen_deck_core::input::overlay_pointer::LOCAL_REGIONS],
     };
 
     #[test]

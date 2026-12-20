@@ -21,7 +21,7 @@
 //! | magic | 4 | [`LANE_PREFACE_MAGIC`] |
 //! | version | 2 | must equal [`LANE_PROTOCOL_VERSION`] |
 //! | role | 1 | [`LaneRole::wire`] |
-//! | flags | 1 | reserved, must be zero |
+//! | flags | 1 | the connection's [`LanePurpose`] on the control lane; zero on every other lane |
 //! | `attachment_generation` | 8 | zero for [`LaneRole::Control`], nonzero otherwise |
 //! | `lane_generation` | 4 | nonzero |
 //! | binding | 16 | all-zero for control, the Pier-issued binding otherwise |
@@ -577,22 +577,89 @@ pub struct LaneAttachment {
     pub binding: LaneAttachmentBinding,
 }
 
+/// What a connection is for, stated by its opener in the control lane's
+/// preface (the `flags` byte), before any prompt or message. A Pier serves
+/// the four peer purposes itself, before it attaches or starts anything for
+/// a session (ADR 0033, ADR 0036); an ordinary Deck states [`Self::Session`]
+/// (zero, the byte every earlier Deck wrote) and its flow is unchanged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LanePurpose {
+    /// A session sign-in: the ordinary flow.
+    #[default]
+    Session,
+    /// A paired peer's ready / in-use question (`status_query`).
+    Status,
+    /// A pairing-only sign-in (`purpose: pair`).
+    Pair,
+    /// A broker proving its key (`broker_pair_begin`).
+    BrokerPair,
+    /// A paired broker fetching one shared display (`share_attach`, ADR 0037).
+    Share,
+}
+
+impl LanePurpose {
+    /// The `flags` byte.
+    #[must_use]
+    pub const fn wire(self) -> u8 {
+        match self {
+            Self::Session => 0,
+            Self::Status => 1,
+            Self::Pair => 2,
+            Self::BrokerPair => 3,
+            Self::Share => 4,
+        }
+    }
+
+    /// The purpose a `flags` byte names; `None` for a byte no purpose uses.
+    #[must_use]
+    pub const fn from_wire(byte: u8) -> Option<Self> {
+        match byte {
+            0 => Some(Self::Session),
+            1 => Some(Self::Status),
+            2 => Some(Self::Pair),
+            3 => Some(Self::BrokerPair),
+            4 => Some(Self::Share),
+            _ => None,
+        }
+    }
+
+    /// Stable log token.
+    #[must_use]
+    pub const fn token(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Status => "status",
+            Self::Pair => "pair",
+            Self::BrokerPair => "broker_pair",
+            Self::Share => "share",
+        }
+    }
+}
+
 /// Validated lane preface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LanePreface {
     role: LaneRole,
     attachment: Option<LaneAttachment>,
     lane_generation: NonZeroU32,
+    purpose: LanePurpose,
 }
 
 impl LanePreface {
     /// Preface for the control lane, which is opened before authorization.
     #[must_use]
     pub const fn control(lane_generation: NonZeroU32) -> Self {
+        Self::control_for(lane_generation, LanePurpose::Session)
+    }
+
+    /// Preface for the control lane of a connection with `purpose`.
+    #[must_use]
+    pub const fn control_for(lane_generation: NonZeroU32, purpose: LanePurpose) -> Self {
         Self {
             role: LaneRole::Control,
             attachment: None,
             lane_generation,
+            purpose,
         }
     }
 
@@ -613,7 +680,15 @@ impl LanePreface {
             role,
             attachment: Some(attachment),
             lane_generation,
+            purpose: LanePurpose::Session,
         })
+    }
+
+    /// What the connection is for; [`LanePurpose::Session`] on every lane but
+    /// the control lane.
+    #[must_use]
+    pub const fn purpose(&self) -> LanePurpose {
+        self.purpose
     }
 
     /// Declared role.
@@ -641,7 +716,7 @@ impl LanePreface {
         out[0..4].copy_from_slice(&LANE_PREFACE_MAGIC);
         out[4..6].copy_from_slice(&LANE_PROTOCOL_VERSION.to_be_bytes());
         out[6] = self.role.wire();
-        out[7] = 0;
+        out[7] = self.purpose.wire();
         let (generation, binding) = match self.attachment {
             Some(attachment) => (attachment.generation.get(), *attachment.binding.as_bytes()),
             None => (0, [0; LANE_ATTACHMENT_BINDING_BYTES]),
@@ -694,9 +769,12 @@ impl LanePreface {
             return Err(LanePrefaceError::TrailingBytes);
         }
         let role = LaneRole::from_wire(bytes[6]).ok_or(LanePrefaceError::UnknownRole(bytes[6]))?;
-        if bytes[7] != 0 {
-            return Err(LanePrefaceError::ReservedFlags(bytes[7]));
-        }
+        let purpose = match LanePurpose::from_wire(bytes[7]) {
+            Some(purpose) if purpose == LanePurpose::Session || !role.requires_attachment() => {
+                purpose
+            }
+            _ => return Err(LanePrefaceError::ReservedFlags(bytes[7])),
+        };
         let generation = u64::from_be_bytes(read_array(&bytes[8..16]));
         let lane_generation = NonZeroU32::new(u32::from_be_bytes(read_array(&bytes[16..20])))
             .ok_or(LanePrefaceError::ZeroLaneGeneration)?;
@@ -713,12 +791,13 @@ impl LanePreface {
                     binding,
                 }),
                 lane_generation,
+                purpose,
             })
         } else {
             if generation != 0 || binding.iter().any(|byte| *byte != 0) {
                 return Err(LanePrefaceError::ControlCarriesAttachment);
             }
-            Ok(Self::control(lane_generation))
+            Ok(Self::control_for(lane_generation, purpose))
         }
     }
 }
@@ -1212,6 +1291,21 @@ impl SessionRecord {
         out.push(self.kind().wire());
         out.extend_from_slice(payload);
         out
+    }
+
+    /// The binary payload of one complete encoded record (length prefix
+    /// included, as a lane writer queues it), borrowed: `None` for any other
+    /// kind or a record that is not whole. Nothing is copied, so an observer
+    /// on a hot path can look before it allocates.
+    #[must_use]
+    pub fn binary_payload(framed: &[u8]) -> Option<&[u8]> {
+        let (prefix, body) = framed.split_at_checked(SESSION_RECORD_LENGTH_BYTES)?;
+        let declared = u32::from_be_bytes(prefix.try_into().ok()?);
+        if usize::try_from(declared).ok()? != body.len() {
+            return None;
+        }
+        let (&kind, payload) = body.split_first()?;
+        (kind == SessionRecordKind::Binary.wire()).then_some(payload)
     }
 
     /// Decodes one record body: everything after the length prefix.
@@ -1752,6 +1846,60 @@ mod tests {
             let preface = LanePreface::bound(role, attachment(), nz32(3)).unwrap();
             assert_eq!(LanePreface::decode(&preface.encode()), Ok(preface));
         }
+    }
+
+    #[test]
+    fn the_control_preface_states_the_purpose_and_no_other_lane_may() {
+        for purpose in [
+            LanePurpose::Session,
+            LanePurpose::Status,
+            LanePurpose::Pair,
+            LanePurpose::BrokerPair,
+            LanePurpose::Share,
+        ] {
+            let preface = LanePreface::control_for(nz32(1), purpose);
+            let bytes = preface.encode();
+            assert_eq!(bytes[7], purpose.wire());
+            assert_eq!(LanePreface::decode(&bytes).unwrap().purpose(), purpose);
+        }
+        // Zero is what every earlier Deck wrote.
+        assert_eq!(LanePreface::control(nz32(1)).encode()[7], 0);
+        let mut unknown = LanePreface::control(nz32(1)).encode();
+        unknown[7] = 5;
+        assert_eq!(
+            LanePreface::decode(&unknown),
+            Err(LanePrefaceError::ReservedFlags(5))
+        );
+        let mut media = LanePreface::bound(LaneRole::Video, attachment(), nz32(2))
+            .unwrap()
+            .encode();
+        media[7] = LanePurpose::Status.wire();
+        assert_eq!(
+            LanePreface::decode(&media),
+            Err(LanePrefaceError::ReservedFlags(1))
+        );
+    }
+
+    #[test]
+    fn a_binary_payload_is_borrowed_from_the_encoded_record() {
+        let encoded = SessionRecord::Binary(vec![1, 2, 3]).encode();
+        assert_eq!(
+            SessionRecord::binary_payload(&encoded),
+            Some(&[1u8, 2, 3][..])
+        );
+        for other in [
+            SessionRecord::Text("x".to_owned()),
+            SessionRecord::Ping(vec![1]),
+            SessionRecord::Pong(vec![1]),
+            SessionRecord::Close(None),
+        ] {
+            assert_eq!(SessionRecord::binary_payload(&other.encode()), None);
+        }
+        assert_eq!(
+            SessionRecord::binary_payload(&encoded[..encoded.len() - 1]),
+            None
+        );
+        assert_eq!(SessionRecord::binary_payload(&[]), None);
     }
 
     #[test]

@@ -13,7 +13,7 @@ repository.workspace = true
 
 [features]
 default = []
-# The shared certificate issuer (`cert_issuance::issue`): rcgen over ring,
+# The shared certificate issuer (`cert_issuance::issue`): rcgen over aws-lc,
 # which rustls already builds. Off by default so a Deck or a program that
 # only validates certificates links no issuer.
 issuer = ["dep:rcgen", "dep:time"]
@@ -33,6 +33,11 @@ quic = [
 # session code is written against. Only the message type; no WebSocket
 # network connection. Off by default, so neither a Deck nor a program that
 # only wanted QUIC links tungstenite through this crate.
+# Helpers only tests use: a reader of the server name in a QUIC first flight
+# (`initial_sni`), for a forwarder that routes without opening, and a 0.24-style
+# classical-only client (`tls::classical_only_client_config`), so no Deck or
+# Pier source names a crypto backend. Off by default; no product enables it.
+test-support = []
 session-message = ["quic", "dep:tokio-tungstenite"]
 
 [dependencies]
@@ -48,7 +53,7 @@ quinn = { workspace = true, optional = true }
 # congestion::Controller trait takes quinn_proto::RttEstimator, which quinn
 # does not re-export (see quic/loss_guard.rs).
 quinn-proto = { version = "=0.11.19", default-features = false, optional = true }
-rcgen = { version = "=0.14.8", optional = true }
+rcgen = { workspace = true, optional = true }
 rustls.workspace = true
 sha2.workspace = true
 subtle.workspace = true
@@ -63,7 +68,7 @@ x509-parser.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-rcgen = "=0.14.8"
+rcgen = { workspace = true }
 time = { version = "0.3.47", default-features = false, features = ["std"] }
 serde_json.workspace = true
 # Adds `tokio::time::pause`/`#[tokio::test(start_paused = true)]` for test

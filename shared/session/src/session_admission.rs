@@ -395,6 +395,18 @@ impl ClaimRefusal {
     }
 }
 
+/// Whether a session holds the Pier, as a paired peer may be told
+/// ([`SessionAdmissionRuntime::observe_use`], ADR 0033).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PierUse {
+    /// A stranger's claim would get the slot, or would only wait for a
+    /// session that is ending or that offers its slot.
+    Free,
+    /// A stranger's claim would be refused as busy, or its private desk is
+    /// held: the Pier is in use. Never says by whom.
+    InUse,
+}
+
 /// What a newcomer does next ([`SessionAdmissionRuntime::claim`]).
 #[derive(Debug)]
 pub enum ClaimStep {
@@ -502,7 +514,7 @@ enum Yield {
 }
 
 /// What the holder of the slot reported about itself.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct HolderFacts {
     /// The account its Deck authenticated as.
     account: Option<String>,
@@ -513,7 +525,7 @@ struct HolderFacts {
     departed: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct SessionAdmissionGate {
     active_token: Option<u64>,
     next_token: u64,
@@ -732,6 +744,32 @@ impl SessionAdmissionRuntime {
             .lock()
             .map_err(|_| SessionAdmissionError::LockPoisoned)?
             .admit_new()
+    }
+
+    /// Whether the Pier is in use, read by running [`Self::claim`]'s own
+    /// decision for a claimant no holder can match, on a copy of the gate:
+    /// nothing is claimed, asked or changed (no slot, no yield request).
+    /// The one reading of "busy" a paired peer is told (ADR 0033). A gate
+    /// that cannot be read is in use: a status never invites a sign-in it
+    /// cannot vouch for.
+    #[must_use]
+    pub fn observe_use(&self) -> PierUse {
+        let Ok(gate) = self.gate.lock() else {
+            return PierUse::InUse;
+        };
+        let mut copy = gate.clone();
+        drop(gate);
+        // Holders record a canonical account, never one with a NUL.
+        let mut stranger = SlotClaim::new("\0status-query");
+        match copy.claim(&mut stranger, Duration::ZERO) {
+            ClaimStep::Admitted(_)
+            | ClaimStep::Wait
+            | ClaimStep::Refused(ClaimRefusal::StillEnding) => PierUse::Free,
+            ClaimStep::Prove { .. }
+            | ClaimStep::Refused(
+                ClaimRefusal::Busy | ClaimRefusal::LockRefused | ClaimRefusal::Gate(_),
+            ) => PierUse::InUse,
+        }
     }
 
     /// Retains the lease for a bounded direct reconnect window.
@@ -1472,6 +1510,36 @@ mod tests {
                 .deck_reason()
                 .contains("Another user's remote desktop is waiting")
         );
+    }
+
+    #[test]
+    fn a_paired_peer_reads_the_claim_decision_without_changing_the_gate() {
+        let runtime = SessionAdmissionRuntime::new();
+        assert_eq!(runtime.observe_use(), PierUse::Free);
+        // Reading is not claiming: the slot is still there to take.
+        let lease = runtime.admit_new().expect("still free after the reading");
+        runtime
+            .record_holder(&lease, "uid:501", Some(7))
+            .expect("recorded");
+        // An attached Deck: the stranger's claim is `Busy`, so in use, and
+        // asking again changes nothing (no proof was asked, no slot yielded).
+        for _ in 0..3 {
+            assert_eq!(runtime.observe_use(), PierUse::InUse);
+        }
+        // A desk waiting for its lock that offered the slot is not in use,
+        // and the reading is not a request for it.
+        runtime.offer_yield(&lease, true).expect("offered");
+        assert_eq!(runtime.observe_use(), PierUse::Free);
+        assert!(!runtime.yield_requested(&lease));
+        runtime.offer_yield(&lease, false).expect("withdrawn");
+        runtime.set_lock_refused(&lease, true).expect("held");
+        assert_eq!(runtime.observe_use(), PierUse::InUse);
+        runtime.set_lock_refused(&lease, false).expect("released");
+        // A Deck that has left: the session is ending, nobody uses it.
+        runtime.mark_departed(&lease).expect("left");
+        assert_eq!(runtime.observe_use(), PierUse::Free);
+        runtime.complete(&lease).expect("done");
+        assert_eq!(runtime.observe_use(), PierUse::Free);
     }
 
     #[test]

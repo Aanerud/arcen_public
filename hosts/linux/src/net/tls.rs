@@ -94,7 +94,7 @@ where
 }
 
 pub fn init_crypto() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    arcen_transport::tls::install_default_provider();
 }
 
 struct SystemSecureFileSystem;

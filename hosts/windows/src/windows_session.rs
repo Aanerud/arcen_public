@@ -1486,6 +1486,10 @@ pub(crate) fn observe_bound(
     identity: &WindowsSessionIdentity,
     expected_sid: &str,
 ) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(answer) = test_probe::answer(identity.session_id) {
+        return answer;
+    }
     platform::observe_bound_session(identity, expected_sid)
 }
 
@@ -1493,7 +1497,39 @@ pub(crate) fn observe_resumable_bound(
     identity: &WindowsSessionIdentity,
     expected_sid: &str,
 ) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(answer) = test_probe::answer(identity.session_id) {
+        return answer;
+    }
     platform::observe_resumable_bound_session(identity, expected_sid)
+}
+
+/// A test's own answer to the native-session observation for a session id it
+/// owns (a relay test's fake session is not found by Windows): `Ok` keeps the
+/// session, `Err` is a controlled transition. Ids no test set are observed as
+/// usual.
+#[cfg(test)]
+pub(crate) mod test_probe {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, PoisonError};
+
+    static ANSWERS: Mutex<Option<HashMap<u32, Result<(), String>>>> = Mutex::new(None);
+
+    pub(crate) fn set(session_id: u32, answer: Result<(), String>) {
+        ANSWERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(HashMap::new)
+            .insert(session_id, answer);
+    }
+
+    pub(super) fn answer(session_id: u32) -> Option<Result<(), String>> {
+        ANSWERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|answers| answers.get(&session_id).cloned())
+    }
 }
 
 pub use platform::SelectedSession;

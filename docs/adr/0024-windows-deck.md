@@ -343,8 +343,8 @@ A quiet line in Settings › Logs and in the support bundle (`deck/about.json`
 until 12 October 2027 and that Windows 10 gets security updates only with
 Extended Security Updates. There is no prompt.
 
-**Security.** Arcen's TLS stays inside the application: rustls with ring
-over QUIC (TLS 1.3), the same handshake and cryptography on every Windows
+**Security.** Arcen's TLS stays inside the application: rustls with aws-lc-rs
+over QUIC (TLS 1.3 with the X25519MLKEM768 key exchange, ADR 0032), the same handshake and cryptography on every Windows
 version; no Schannel or CNG TLS. The Windows root store is read only for
 the High ("System CA") certificate mode; on a Windows 10 PC whose root
 updates stop, Medium (trust on first use) or a private CA bundle does not

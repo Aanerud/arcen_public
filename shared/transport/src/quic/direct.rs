@@ -201,7 +201,9 @@ pub async fn connect_direct(
         .endpoint
         .connect_with(params.client_config, params.remote_addr, params.server_name)
         .map_err(QuicTransportError::Connect)?;
-    let connection = connecting.await.map_err(QuicTransportError::Connection)?;
+    let connection = super::complete_handshake(connecting, "Pier")
+        .await
+        .map_err(QuicTransportError::Connection)?;
     let (mut send, recv) = connection
         .open_bi()
         .await

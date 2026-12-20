@@ -678,6 +678,30 @@ impl Drop for ActiveAgentLog {
     }
 }
 
+/// Serves a connection that stated `LanePurpose::Share` (ADR 0037): the shared
+/// driver reads its first record only, checks it (token, address, live share,
+/// single attachment), refuses silently after the ADR 0033 floor, and
+/// otherwise sends the display's records until the share ends. The
+/// pre-sign-in place is held for the negotiation and given back when the
+/// attach is accepted, so a live share holds none.
+pub async fn serve_share(
+    socket: arcen_transport::quic::SessionLaneSocket,
+    peer: String,
+    preauth_guard: Arc<crate::auth::PreauthGuard>,
+    host_identity: arcen_identity::HostIdentity,
+) {
+    let book = paired_peer_book(&host_identity);
+    // A peer without an address cannot match the paired one: the same
+    // silent refusal.
+    let source = arcen_session::auth_throttle::peer_address(&peer)
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+    let mut place = Some(preauth_guard);
+    // The shared hub logs the outcome (`ShareEvent::ConnectionEnded`).
+    let _ = crate::share::hub(&host_identity)
+        .serve_share_connection(socket, &book, source, || drop(place.take()))
+        .await;
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     ws: crate::resume::DirectSessionSocket,
@@ -1522,6 +1546,11 @@ async fn run_broker(
 ) -> Result<(), String> {
     cfg.debug_diagnostics = profile.includes(arcen_telemetry::OperationalProfile::Debug);
     log_state(peer, ServerState::Authenticating);
+    // A share connection is served before this (`serve_share`, from the
+    // accept loop); one that reaches here is closed with no word.
+    if ws.lanes().peer_purpose() == Some(arcen_protocol::lanes::LanePurpose::Share) {
+        return Ok(());
+    }
     let resume_supported = cfg.reconnect_window_secs > 0;
     let mut multi_monitor_gate =
         crate::multi_monitor_gate::MultiMonitorGate::from_config(&cfg.multi_monitor, cfg.encoder);
@@ -1605,10 +1634,12 @@ async fn run_broker(
     } else {
         AUTH_RESPONSE_TIMEOUT
     };
-    let mut response: AuthResponse = match recv_auth_response(
+    let purpose = ws.lanes().peer_purpose().unwrap_or_default();
+    let first_answer = match recv_auth_response(
         &mut ws,
         auth_response_timeout,
         arcen_transport::quic::message_error_lane_end,
+        purpose,
     )
     .await
     {
@@ -1617,6 +1648,33 @@ async fn run_broker(
             let close = ws.path_signal_connection().close_reason();
             record_auth_read_failure(emitter, peer, &failure, close.as_ref());
             return Err(failure.to_string());
+        }
+    };
+    let mut response: AuthResponse = match first_answer {
+        // A pairing-only sign-in is for a connection that said so, and only it.
+        FirstAnswer::SignIn(response) => match sign_in_for_purpose(&response, purpose) {
+            SignInForPurpose::Accept => *response,
+            SignInForPurpose::Refuse => {
+                let _ = send_auth_result(&mut ws, false, "Authentication failed").await;
+                return Err("sign-in purpose does not match the connection's".to_owned());
+            }
+            SignInForPurpose::CloseSilently => {
+                return Err("sign-in purpose does not match the connection's".to_owned());
+            }
+        },
+        FirstAnswer::StatusQuery(text) => {
+            // Nothing is logged: a closed connection, valid token or not.
+            let book = paired_peer_book(&host_identity);
+            answer_status_query(&mut ws, &text, &book, || {
+                agent_lease.admission.observe_use()
+            })
+            .await;
+            return Ok(());
+        }
+        FirstAnswer::BrokerPairing(text) => {
+            let book = paired_peer_book(&host_identity);
+            answer_broker_pairing(&mut ws, &text, &book, peer).await;
+            return Ok(());
         }
     };
     let (session_log_id, replaced) = resolve_session_log_id(response.session_log_id.as_deref())?;
@@ -1752,7 +1810,28 @@ async fn run_correlated_broker(
 ) -> Result<(), String> {
     let active_transport = ws.transport_capability();
     tracing::info!(target: SESSION, %peer, "session log correlation bound");
-    if let Err(error) = validate_auth_response(&response) {
+    let paired_book = paired_peer_book(&host_identity);
+    // The service records the broker a signed-in Deck names (ADR 0036); the
+    // agent never sees `via_broker`.
+    let via_broker = arcen_session::auth_throttle::peer_address(peer).map(|source| {
+        crate::share::BrokerSession::new(
+            Arc::new(paired_peer_book(&host_identity)),
+            source,
+            crate::share::hub(&host_identity),
+        )
+    });
+    let pairing = arcen_session::paired_status::PairingPlan::of(
+        response.purpose,
+        response.status_token_requested,
+    );
+    let claims_slot = pairing.claims_slot;
+    // A pairing-only sign-in has no screens to validate.
+    let display_plan = if claims_slot {
+        validate_auth_response(&response)
+    } else {
+        Ok(())
+    };
+    if let Err(error) = display_plan {
         // The refusal happens before authentication or any display mutation;
         // tell the Deck why instead of dropping the socket.
         send_auth_result(&mut ws, false, &error).await?;
@@ -1833,6 +1912,28 @@ async fn run_correlated_broker(
             return Ok(());
         }
     };
+    if !claims_slot {
+        // Pairing only: no slot, desktop, display or session is touched.
+        drop(credential);
+        drop(account);
+        let Some(status_token) = issue_status_token(&paired_book, pairing, peer) else {
+            send_auth_result(&mut ws, false, "This Pier cannot pair another peer.").await?;
+            return Ok(());
+        };
+        send_auth_result_with_resume(
+            &mut ws,
+            true,
+            "OK",
+            None,
+            None,
+            false,
+            None,
+            Some(status_token),
+        )
+        .await?;
+        let _ = ws.close().await;
+        return Ok(());
+    }
     // The video request, only now that the password is proved and before the
     // Deck is answered or a session is touched (`arcen_session::session_setup`):
     // a request this host cannot serve is refused with its reason and is not a
@@ -2632,6 +2733,7 @@ async fn run_correlated_broker(
             identity_binding,
             identity.session_id,
         );
+        let status_token = issue_status_token(&paired_book, pairing, peer);
         let (resume_grant, resume_registration, mut resume_commands) =
             if let Some((holder_nonce, topology)) = resume_opt_in {
                 let (disclaimer_digest, disclaimer_version) = resume_disclaimer_binding.clone();
@@ -2668,6 +2770,7 @@ async fn run_correlated_broker(
             resume_grant.as_ref().map(|_| cfg.reconnect_window_secs),
             false,
             None,
+            status_token,
         )
         .await?;
         tracing::info!(
@@ -2708,6 +2811,7 @@ async fn run_correlated_broker(
                 &mut departure,
                 &mut hold,
                 process_id,
+                via_broker.as_ref(),
             )
             .await;
             if let Some(hold) = hold {
@@ -2730,6 +2834,7 @@ async fn run_correlated_broker(
                 agent_lease.service_health(),
                 &mut departure,
                 process_id,
+                via_broker.as_ref(),
             )
             .await;
             if incumbent
@@ -10873,6 +10978,13 @@ fn build_server_hello_with_aggregate(
         // login window that sign-in replaces.
         precise_scroll_v1: true,
         login_window: false,
+        clock: arcen_telemetry::clock::process_status().map(|status| {
+            arcen_protocol::clock::ClockClaimMsg::ntp(
+                status.server,
+                status.synced,
+                status.offset_ms,
+            )
+        }),
     }
     .with_build_identity(windows_build_identity())
 }
@@ -17697,12 +17809,113 @@ where
     }
 }
 
+/// The paired peers' book (ADR 0033): re-read on every use, bound to this
+/// Pier's key so a rotated key holds no tokens.
+fn paired_peer_book(
+    host_identity: &arcen_identity::HostIdentity,
+) -> arcen_session::paired_status::PairedPeerBook<arcen_session::paired_status::FileStore> {
+    arcen_session::paired_status::PairedPeerBook::in_directory(
+        &crate::paths::arcen_data_root(),
+        host_identity.as_str(),
+    )
+}
+
+/// The token a sign-in that asked for one is given; a refusal omits it and
+/// logs only its stable token.
+fn issue_status_token(
+    book: &arcen_session::paired_status::PairedPeerBook<arcen_session::paired_status::FileStore>,
+    plan: arcen_session::paired_status::PairingPlan,
+    peer: &str,
+) -> Option<arcen_protocol::paired_status::IssuedStatusToken> {
+    if !plan.issues_token {
+        return None;
+    }
+    match book.issue(arcen_session::paired_status::epoch_secs()) {
+        Ok(issued) => Some(issued),
+        Err(refusal) => {
+            tracing::warn!(
+                target: SESSION,
+                %peer,
+                reason = refusal.token(),
+                "status token not issued"
+            );
+            None
+        }
+    }
+}
+
+/// Answers a paired peer's status question, then closes: the reply (if the
+/// token is good) or nothing, after the same hold either way.
+async fn answer_status_query<S>(
+    ws: &mut S,
+    text: &str,
+    book: &arcen_session::paired_status::PairedPeerBook<arcen_session::paired_status::FileStore>,
+    in_use: impl FnOnce() -> arcen_session::session_admission::PierUse,
+) where
+    S: Sink<Message> + Unpin,
+{
+    let started = std::time::Instant::now();
+    let answer = book.answer(text, arcen_session::paired_status::epoch_secs(), in_use);
+    tokio::time::sleep(arcen_session::paired_status::StatusAnswer::remaining_hold(
+        started.elapsed(),
+    ))
+    .await;
+    let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, async {
+        if let Some(reply) = answer.reply_text() {
+            let _ = ws.send(Message::Text(reply.into())).await;
+        }
+        let _ = ws.close().await;
+    })
+    .await;
+}
+
+/// Pairs with a broker that proves its key in place of a sign-in (ADR 0036):
+/// the shared decisions and floor; the connection ends the same way whatever
+/// happens, with no reason.
+async fn answer_broker_pairing<S, E>(
+    ws: &mut S,
+    text: &str,
+    book: &arcen_session::paired_status::PairedPeerBook<arcen_session::paired_status::FileStore>,
+    peer: &str,
+) where
+    S: Sink<Message> + Stream<Item = Result<Message, E>> + Unpin,
+{
+    use arcen_session::paired_status::{epoch_secs, StatusAnswer};
+    let mut started = std::time::Instant::now();
+    let challenge = arcen_session::auth_throttle::peer_address(peer)
+        .and_then(|source| book.begin_broker_pairing(text, source, epoch_secs()));
+    let mut reply = None;
+    if let Some(challenge) = challenge {
+        let sent = tokio::time::timeout(
+            WS_WRITE_TIMEOUT,
+            ws.send(Message::Text(challenge.text().into())),
+        )
+        .await;
+        if matches!(sent, Ok(Ok(()))) {
+            if let Ok(Some(Ok(Message::Text(proof)))) =
+                tokio::time::timeout(AUTH_RESPONSE_TIMEOUT, ws.next()).await
+            {
+                started = std::time::Instant::now();
+                reply = book.finish_broker_pairing(&challenge, &proof, epoch_secs());
+            }
+        }
+    }
+    tokio::time::sleep(StatusAnswer::remaining_hold(started.elapsed())).await;
+    let _ = tokio::time::timeout(WS_WRITE_TIMEOUT, async {
+        if let Some(reply) = reply {
+            let _ = ws.send(Message::Text(String::clone(&reply))).await;
+        }
+        let _ = ws.close().await;
+    })
+    .await;
+}
+
 async fn send_auth_result<S>(ws: &mut S, success: bool, message: &str) -> Result<(), String>
 where
     S: Sink<Message> + Unpin,
     S::Error: std::fmt::Display,
 {
-    send_auth_result_with_resume(ws, success, message, None, None, false, None).await
+    send_auth_result_with_resume(ws, success, message, None, None, false, None, None).await
 }
 
 async fn send_resume_rejection<S>(
@@ -17714,7 +17927,17 @@ where
     S: Sink<Message> + Unpin,
     S::Error: std::fmt::Display,
 {
-    send_auth_result_with_resume(ws, false, message, None, None, false, Some(error_code)).await
+    send_auth_result_with_resume(
+        ws,
+        false,
+        message,
+        None,
+        None,
+        false,
+        Some(error_code),
+        None,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -17726,6 +17949,7 @@ async fn send_auth_result_with_resume<S>(
     resume_window_secs: Option<u32>,
     resumed: bool,
     error_code: Option<ResumeErrorCode>,
+    status_token: Option<arcen_protocol::paired_status::IssuedStatusToken>,
 ) -> Result<(), String>
 where
     S: Sink<Message> + Unpin,
@@ -17739,6 +17963,7 @@ where
         resume_window_secs,
         resumed,
         error_code,
+        status_token,
         WS_WRITE_TIMEOUT,
     )
     .await
@@ -17753,6 +17978,7 @@ async fn send_auth_result_with_resume_timeout<S>(
     resume_window_secs: Option<u32>,
     resumed: bool,
     error_code: Option<ResumeErrorCode>,
+    status_token: Option<arcen_protocol::paired_status::IssuedStatusToken>,
     timeout: Duration,
 ) -> Result<(), String>
 where
@@ -17770,6 +17996,7 @@ where
             resumed,
             error_code,
             session_setup_failed: false,
+            status_token,
         },
         "auth_result",
         timeout,
@@ -17795,6 +18022,7 @@ where
             resumed: false,
             error_code: None,
             session_setup_failed: true,
+            status_token: None,
         },
         "auth_result",
         WS_WRITE_TIMEOUT,
@@ -17824,6 +18052,7 @@ where
         Some(successor_grant),
         Some(window_secs),
         resumed,
+        None,
         None,
         timeout,
     )
@@ -17980,6 +18209,7 @@ async fn relay_client_and_agent<C, CE, A>(
     service_health: &arcen_observability::ServiceHealth,
     departure: &mut Departure,
     agent_process_id: u32,
+    via_broker: Option<&crate::share::BrokerSession>,
 ) -> Result<(), String>
 where
     C: Sink<Message> + Stream<Item = Result<Message, CE>> + Unpin,
@@ -18000,6 +18230,7 @@ where
         refine_grant,
         service_health,
         agent_process_id,
+        via_broker,
     )
     .await;
     *departure = match &outcome {
@@ -18153,6 +18384,7 @@ async fn relay_resumable_client_and_agent<A>(
     departure: &mut Departure,
     hold_report: &mut Option<ResumeHoldReport>,
     agent_process_id: u32,
+    via_broker: Option<&crate::share::BrokerSession>,
 ) -> Result<(), String>
 where
     A: AsyncRead + AsyncWrite + Unpin,
@@ -18191,6 +18423,7 @@ where
             refine_grant,
             service_health,
             agent_process_id,
+            via_broker,
         )
         .await
         {
@@ -18695,6 +18928,7 @@ async fn relay_one_attachment<C, CE, A>(
     refine_grant: bool,
     service_health: &arcen_observability::ServiceHealth,
     agent_process_id: u32,
+    via_broker: Option<&crate::share::BrokerSession>,
 ) -> RelayOutcome
 where
     C: Sink<Message> + Stream<Item = Result<Message, CE>> + Unpin,
@@ -18704,6 +18938,17 @@ where
 {
     let mut usbip =
         crate::usb_forward::broker::UsbipService::new(windows_session.session_id, agent_process_id);
+    // The shares of this attachment (ADR 0037): the shared driver taps this
+    // connection's own lanes; they end with the attachment, for the reason it
+    // ended. A transport without lanes has no shares.
+    let mut shares = via_broker.zip(lanes.as_ref()).map(|(broker, lanes)| {
+        crate::share::ShareObserver::new(broker.hub().open_session(
+            crate::share::next_session_key(),
+            lanes,
+            broker.source(),
+        ))
+    });
+    let mut deferred_close = None;
     let outcome = relay_attachment_with_usbip(
         client,
         agent,
@@ -18717,10 +18962,137 @@ where
         refine_grant,
         service_health,
         &mut usbip,
+        shares.as_mut(),
+        &mut deferred_close,
+        via_broker,
     )
     .await;
-    usbip.release_all("the attachment ended").await;
+    end_attachment(
+        client,
+        shares,
+        &outcome,
+        deferred_close,
+        usbip.release_all("the attachment ended"),
+    )
+    .await;
     outcome
+}
+
+/// The terminal steps of an attachment, in order: its shares end and their
+/// connections are cancelled at once (a held USB operation does not keep a
+/// share alive); the Deck is told why while its control lane is still open;
+/// only then the terminal Close the agent asked for is sent. The devices are
+/// released alongside, never in front of any of it.
+async fn end_attachment<C>(
+    client: &mut C,
+    shares: Option<crate::share::ShareObserver>,
+    outcome: &RelayOutcome,
+    deferred_close: Option<Message>,
+    release_devices: impl std::future::Future<Output = ()>,
+) where
+    C: Sink<Message> + Unpin,
+    C::Error: std::fmt::Display,
+{
+    let owed = shares
+        .map(|shares| shares.finish(share_end_reason(outcome)))
+        .unwrap_or_default();
+    let tell_the_deck = async {
+        // A Deck that is already gone is not waited for.
+        if deck_may_be_listening(outcome) && !owed.is_empty() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                for text in owed {
+                    if send_ws_with_timeout(
+                        client,
+                        Message::Text(text.into()),
+                        Duration::from_secs(1),
+                    )
+                    .await
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .await;
+        }
+        if let Some(close) = deferred_close {
+            let _ = send_ws_with_timeout(client, close, WS_WRITE_TIMEOUT).await;
+        }
+    };
+    tokio::join!(tell_the_deck, release_devices);
+}
+
+/// Sends `message` only if `sink` can take it now: never waits. Used for
+/// share-only texts, so a slow Deck or agent costs the operator nothing and a
+/// failed share text is not an operator failure. `false`: not taken (the sink
+/// is busy or failing), so the text stays owed; `true`: accepted by the sink.
+fn try_send_now<S>(sink: &mut S, message: Message, flush_owed: &mut bool) -> bool
+where
+    S: Sink<Message> + Unpin,
+{
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+    match Pin::new(&mut *sink).poll_ready(&mut cx) {
+        Poll::Ready(Ok(())) => {}
+        Poll::Pending | Poll::Ready(Err(_)) => return false,
+    }
+    if Pin::new(&mut *sink).start_send(message).is_err() {
+        return false;
+    }
+    // Accepted, not yet delivered: the relay drives the flush on every tick
+    // until the sink has finished it (`drive_flush`).
+    match Pin::new(&mut *sink).poll_flush(&mut cx) {
+        Poll::Ready(Err(_)) => false,
+        Poll::Ready(Ok(())) => true,
+        Poll::Pending => {
+            *flush_owed = true;
+            true
+        }
+    }
+}
+
+/// Drives a flush `try_send_now` left pending, without waiting, so a final
+/// share text reaches the lane with no other traffic. Clears `flush_owed` once
+/// the sink has finished it (or failed, which the operator's own path reports).
+fn drive_flush<S>(sink: &mut S, flush_owed: &mut bool)
+where
+    S: Sink<Message> + Unpin,
+{
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    if *flush_owed {
+        let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+        if Pin::new(&mut *sink).poll_flush(&mut cx).is_ready() {
+            *flush_owed = false;
+        }
+    }
+}
+
+/// Whether the Deck's control lane may still be writable when the attachment
+/// ends: not when the Deck itself closed or its transport was lost.
+fn deck_may_be_listening(outcome: &RelayOutcome) -> bool {
+    !matches!(
+        outcome,
+        RelayOutcome::ExplicitClose | RelayOutcome::UnexpectedLoss(_)
+    )
+}
+
+/// Why an attachment's shares end with it.
+fn share_end_reason(outcome: &RelayOutcome) -> arcen_protocol::share::ShareEndReason {
+    use arcen_protocol::share::ShareEndReason;
+    match outcome {
+        RelayOutcome::ExplicitClose | RelayOutcome::UnexpectedLoss(_) => {
+            ShareEndReason::Disconnected
+        }
+        RelayOutcome::NativeSessionEnded(error) => {
+            crate::share::end_reason_for_native_session(error)
+        }
+        RelayOutcome::BrokerShutdown
+        | RelayOutcome::HandedOver
+        | RelayOutcome::AgentFailure(_)
+        | RelayOutcome::ResumeAuthorityFailure(_) => ShareEndReason::SessionEnded,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -18743,6 +19115,10 @@ async fn relay_attachment_with_usbip<C, CE, A>(
     refine_grant: bool,
     service_health: &arcen_observability::ServiceHealth,
     usbip: &mut crate::usb_forward::broker::UsbipService,
+    mut shares: Option<&mut crate::share::ShareObserver>,
+    // A terminal Close for the Deck, held until the shares' notices are sent.
+    deferred_close: &mut Option<Message>,
+    via_broker: Option<&crate::share::BrokerSession>,
 ) -> RelayOutcome
 where
     C: Sink<Message> + Stream<Item = Result<Message, CE>> + Unpin,
@@ -18756,6 +19132,13 @@ where
     usbip_watch.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut path_signal_tick = tokio::time::interval(Duration::from_secs(1));
     path_signal_tick.tick().await;
+    let mut client_flush_owed = false;
+    let mut agent_flush_owed = false;
+    let mut share_tick = tokio::time::interval(Duration::from_millis(250));
+    share_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    share_tick.tick().await;
+    // Fires when the shares have something to tell the Deck (an end, a refusal).
+    let share_wake = shares.as_deref().map(|shares| shares.session().wake());
     let mut path_signal_state = arcen_telemetry::PathSignalState::default();
     let path_signal_started = tokio::time::Instant::now();
     // The agent owns no connection, so the broker measures the path its
@@ -18801,6 +19184,13 @@ where
             } => match event {
                 arcen_transport::quic::LaneRelayEvent::ToSession(record) => {
                     let message = crate::resume::record_to_message(record);
+                    // The lane relay asked for a key frame: a share's wish is
+                    // met by it.
+                    if let (Some(shares), Message::Text(text)) = (shares.as_deref(), &message) {
+                        if crate::share::is_key_frame_request(text.as_ref()) {
+                            shares.note_operator_key_frame_request();
+                        }
+                    }
                     if send_ws_with_timeout(agent, message, write_timeout).await.is_err() {
                         return RelayOutcome::AgentFailure("session agent IPC send failed".to_string());
                     }
@@ -18867,6 +19257,37 @@ where
                     return RelayOutcome::ResumeAuthorityFailure(error);
                 }
             },
+            _ = async {
+                tokio::select! {
+                    _ = share_tick.tick() => {}
+                    () = async {
+                        match &share_wake {
+                            Some(wake) => wake.notified().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {}
+                }
+            }, if agent_streaming && shares.is_some() => {
+                // Share texts are best effort and never awaited here: a slow
+                // Deck, agent or broker costs the operator nothing.
+                if let Some(shares) = shares.as_deref_mut() {
+                    shares.note_via(via_broker.and_then(|broker| broker.via_fingerprint()));
+                    // Texts leave in order; a refused one stays queued for the
+                    // next wake or tick.
+                    drive_flush(client, &mut client_flush_owed);
+                    drive_flush(agent, &mut agent_flush_owed);
+                    let _ = shares.deliver(|text| {
+                        try_send_now(
+                            client,
+                            Message::Text(text.to_owned().into()),
+                            &mut client_flush_owed,
+                        )
+                    });
+                    shares.key_frame_requests(|text| {
+                        try_send_now(agent, Message::Text(text.into()), &mut agent_flush_owed)
+                    });
+                }
+            },
             _ = path_signal_tick.tick(), if path_signal_connection.is_some() => {
                 if let Some(connection) = path_signal_connection.as_ref() {
                     if connection.close_reason().is_none() {
@@ -18907,6 +19328,28 @@ where
                         return RelayOutcome::AgentFailure(
                             "client attempted to send reserved broker-agent control".to_string()
                         );
+                    }
+                    // A signed-in Deck names the broker it came through; the
+                    // service records it and the agent never sees it (ADR 0036).
+                    if via_broker.is_some_and(|note| note.offer(text.as_ref())) {
+                        if let Some(shares) = shares.as_deref_mut() {
+                            shares.note_via(via_broker.and_then(|broker| broker.via_fingerprint()));
+                        }
+                        continue;
+                    }
+                    // A share message is the service's (ADR 0037): in-memory
+                    // work for the shared driver, answered through its outbox;
+                    // the agent never sees it.
+                    if shares
+                        .as_deref()
+                        .is_some_and(|shares| shares.on_deck_text(text.as_ref()))
+                    {
+                        continue;
+                    }
+                    if let Some(shares) = shares.as_deref() {
+                        if crate::share::is_key_frame_request(text.as_ref()) {
+                            shares.note_operator_key_frame_request();
+                        }
                     }
                     if send_ws_with_timeout(agent, Message::Text(text), write_timeout).await.is_err() {
                         return RelayOutcome::AgentFailure("session agent IPC send failed".to_string());
@@ -18984,9 +19427,10 @@ where
                     if let Some(status) = AgentAttachmentStatus::decode(text.as_ref()).ok().flatten() {
                         if status.state == AgentAttachmentState::HoldsDesk {
                             // Its attachment ended on an error; the Deck is
-                            // closed as when the agent closes, and the
-                            // hand-back finds the agent holding the desk.
-                            let _ = send_ws_with_timeout(client, Message::Close(None), write_timeout).await;
+                            // closed as when the agent closes (after the
+                            // shares' notices), and the hand-back finds the
+                            // agent holding the desk.
+                            *deferred_close = Some(Message::Close(None));
                             return RelayOutcome::AgentFailure(AGENT_HOLDS_DESK.to_string());
                         }
                         return RelayOutcome::AgentFailure(
@@ -19009,6 +19453,9 @@ where
                         Some(filled) => filled.into(),
                         None => text,
                     };
+                    if let Some(shares) = shares.as_deref_mut() {
+                        shares.observe_agent_text(text.as_ref());
+                    }
                     let Some(message) = route_to_deck(lane_relay.as_mut().map(|relay| &mut relay.0), Message::Text(text)) else {
                         continue;
                     };
@@ -19019,6 +19466,12 @@ where
                 Some(Ok(Message::Binary(bytes))) => {
                     // Video, audio and bulk frames go to their own lanes and
                     // never wait here; only control frames reach the client.
+                    // The shares are offered the operator's records by the
+                    // shared lane tap after their final enqueue (ADR 0037);
+                    // only a canvas record's own monitor is noted here.
+                    if let Some(shares) = shares.as_deref_mut() {
+                        shares.observe_agent_binary(&bytes);
+                    }
                     let Some(message) = route_to_deck(lane_relay.as_mut().map(|relay| &mut relay.0), Message::Binary(bytes)) else {
                         continue;
                     };
@@ -19032,7 +19485,8 @@ where
                     }
                 }
                 Some(Ok(Message::Close(frame))) => {
-                    let _ = send_ws_with_timeout(client, Message::Close(frame), write_timeout).await;
+                    // The Deck's Close follows the shares' notices.
+                    *deferred_close = Some(Message::Close(frame));
                     return RelayOutcome::AgentFailure("session agent closed".to_string());
                 }
                 Some(Ok(_)) => {}
@@ -19243,6 +19697,40 @@ impl std::fmt::Display for AuthReadFailure {
     }
 }
 
+/// What to do with a sign-in read on a connection that stated `purpose`: a
+/// pairing-only sign-in is for a pairing connection and only it. On a session
+/// connection it is refused with the ordinary message; on a pairing
+/// connection, session credentials are closed with no word.
+#[derive(Debug, PartialEq, Eq)]
+enum SignInForPurpose {
+    Accept,
+    Refuse,
+    CloseSilently,
+}
+
+fn sign_in_for_purpose(
+    response: &AuthResponse,
+    purpose: arcen_protocol::lanes::LanePurpose,
+) -> SignInForPurpose {
+    use arcen_protocol::lanes::LanePurpose;
+    let is_pair = response.purpose == arcen_protocol::paired_status::SignInPurpose::Pair;
+    match (is_pair, purpose) {
+        (false, LanePurpose::Session) | (true, LanePurpose::Pair) => SignInForPurpose::Accept,
+        (true, LanePurpose::Session) => SignInForPurpose::Refuse,
+        _ => SignInForPurpose::CloseSilently,
+    }
+}
+
+/// What a peer sends instead of the sign-in answer: the sign-in, or a paired
+/// peer's status question (ADR 0033).
+#[derive(Debug)]
+enum FirstAnswer {
+    SignIn(Box<AuthResponse>),
+    StatusQuery(zeroize::Zeroizing<String>),
+    /// A broker that proves its key (ADR 0036).
+    BrokerPairing(zeroize::Zeroizing<String>),
+}
+
 /// Reads the Deck's answer to the sign-in prompt, typed: what it sent is
 /// classified, never kept (it carries the password, and a wrong frame's
 /// content is untrusted).
@@ -19250,7 +19738,8 @@ async fn recv_auth_response<S, E>(
     ws: &mut S,
     timeout: Duration,
     lane_end: impl Fn(&E) -> Option<arcen_transport::quic::ControlLaneEnd>,
-) -> Result<AuthResponse, AuthReadFailure>
+    purpose: arcen_protocol::lanes::LanePurpose,
+) -> Result<FirstAnswer, AuthReadFailure>
 where
     S: Stream<Item = Result<Message, E>> + Unpin,
     E: std::fmt::Display,
@@ -19268,6 +19757,34 @@ where
                     else {
                         return Err(AuthReadFailure::Malformed);
                     };
+                    // A connection that stated a peer purpose in its opening
+                    // preface gets that purpose's message and nothing else
+                    // (ADR 0033, ADR 0036).
+                    use arcen_protocol::lanes::LanePurpose;
+                    match purpose {
+                        LanePurpose::Status
+                            if actual == arcen_protocol::paired_status::STATUS_QUERY =>
+                        {
+                            return Ok(FirstAnswer::StatusQuery(text));
+                        }
+                        LanePurpose::BrokerPair
+                            if actual == arcen_protocol::broker_pairing::BROKER_PAIR_BEGIN =>
+                        {
+                            return Ok(FirstAnswer::BrokerPairing(text));
+                        }
+                        // Not what the connection said it is for: closed with
+                        // no word, and no later record is read. A pairing
+                        // connection takes a sign-in and nothing else; the
+                        // session's skips are the session's.
+                        // A share connection is served before this read.
+                        LanePurpose::Status | LanePurpose::BrokerPair | LanePurpose::Share => {
+                            return Err(AuthReadFailure::WrongFrame);
+                        }
+                        LanePurpose::Pair if actual != AUTH_RESPONSE => {
+                            return Err(AuthReadFailure::WrongFrame);
+                        }
+                        LanePurpose::Session | LanePurpose::Pair => {}
+                    }
                     match handshake_step(text.as_str(), &actual, AUTH_RESPONSE, false) {
                         HandshakeStep::PassOver => continue,
                         HandshakeStep::Detach | HandshakeStep::Refuse(_) => {
@@ -19277,9 +19794,15 @@ where
                     }
                     // The shared reader, as on every Pier (#713 R3-11).
                     return arcen_protocol::messages::read_auth_response(text.as_str())
+                        .map(|response| FirstAnswer::SignIn(Box::new(response)))
                         .map_err(|_| AuthReadFailure::Malformed);
                 }
                 Some(Ok(Message::Close(_))) | None => return Err(AuthReadFailure::Closed),
+                // A record that is not text (binary, ping, pong) is not the
+                // purpose's message.
+                Some(Ok(_)) if purpose != arcen_protocol::lanes::LanePurpose::Session => {
+                    return Err(AuthReadFailure::WrongFrame);
+                }
                 Some(Ok(_)) => continue,
                 Some(Err(error)) => {
                     return Err(AuthReadFailure::Transport(
@@ -20378,9 +20901,14 @@ mod tests {
                 .map(|frame| Ok::<Message, String>(Message::Text(frame.into())))
                 .collect::<Vec<_>>();
             let mut stream = futures_util::stream::iter(messages);
-            let failure = recv_auth_response(&mut stream, Duration::from_secs(1), |_| None)
-                .await
-                .expect_err("not an answer");
+            let failure = recv_auth_response(
+                &mut stream,
+                Duration::from_secs(1),
+                |_| None,
+                arcen_protocol::lanes::LanePurpose::Session,
+            )
+            .await
+            .expect_err("not an answer");
             assert_eq!(failure, expected);
             assert!(!failure.to_string().contains("hunter2"), "{failure}");
         }
@@ -20407,11 +20935,21 @@ mod tests {
         let read = |text: String| async move {
             let mut stream =
                 futures_util::stream::iter(vec![Ok::<Message, String>(Message::Text(text.into()))]);
-            recv_auth_response(&mut stream, Duration::from_secs(1), |_| None).await
-        };
-        let within = read(answer(arcen_protocol::messages::MAX_AUTH_RESPONSE_MONITORS))
+            recv_auth_response(
+                &mut stream,
+                Duration::from_secs(1),
+                |_| None,
+                arcen_protocol::lanes::LanePurpose::Session,
+            )
             .await
-            .expect("sixteen displays are read");
+        };
+        let FirstAnswer::SignIn(within) =
+            read(answer(arcen_protocol::messages::MAX_AUTH_RESPONSE_MONITORS))
+                .await
+                .expect("sixteen displays are read")
+        else {
+            panic!("a sign-in is read as one");
+        };
         assert_eq!(
             within.monitors.len(),
             arcen_protocol::messages::MAX_AUTH_RESPONSE_MONITORS
@@ -20424,6 +20962,230 @@ mod tests {
             .expect_err("too many displays"),
             AuthReadFailure::Malformed
         );
+    }
+
+    /// ADR 0033, ADR 0036: on a connection that stated a peer purpose, the
+    /// first record that is not that purpose's own ends the read with no
+    /// reply and nothing after it is read; a session's skips are unchanged.
+    #[tokio::test]
+    async fn a_peer_purpose_ends_on_the_wrong_record_and_reads_nothing_more() {
+        use arcen_protocol::lanes::LanePurpose;
+        use futures_util::StreamExt as _;
+        use tokio_tungstenite::tungstenite::Message;
+        let status = |token: &str| {
+            Message::Text(
+                serde_json::to_string(&arcen_protocol::paired_status::StatusQueryMsg::new(token))
+                    .expect("query")
+                    .into(),
+            )
+        };
+        let begin = || {
+            Message::Text(
+                serde_json::to_string(&arcen_protocol::broker_pairing::BrokerPairBeginMsg::new(
+                    "ab".repeat(32),
+                ))
+                .expect("begin")
+                .into(),
+            )
+        };
+        let sign_in = |purpose: &str| {
+            Message::Text(
+                serde_json::json!({
+                    "type": "auth_response", "method": "pam", "username": "artist",
+                    "credential": "hunter2", "screen_width": 1, "screen_height": 1,
+                    "purpose": purpose,
+                })
+                .to_string()
+                .into(),
+            )
+        };
+        let token = "ab".repeat(32);
+        let cases: Vec<(LanePurpose, Vec<Message>)> = vec![
+            (
+                LanePurpose::Status,
+                vec![Message::Binary(vec![1].into()), status(&token)],
+            ),
+            (LanePurpose::Status, vec![begin(), status(&token)]),
+            (
+                LanePurpose::Status,
+                vec![sign_in("session"), status(&token)],
+            ),
+            (
+                LanePurpose::BrokerPair,
+                vec![Message::Binary(vec![1].into()), begin()],
+            ),
+            (LanePurpose::BrokerPair, vec![status(&token), begin()]),
+            (
+                LanePurpose::Pair,
+                vec![Message::Binary(vec![1].into()), sign_in("pair")],
+            ),
+            (LanePurpose::Pair, vec![status(&token), sign_in("pair")]),
+            (
+                LanePurpose::Pair,
+                vec![Message::Text("{not json".into()), sign_in("pair")],
+            ),
+        ];
+        // Keepalives are not the purpose's message either.
+        let mut cases = cases;
+        for (purpose, next) in [
+            (LanePurpose::Status, status(&token)),
+            (LanePurpose::Pair, sign_in("pair")),
+            (LanePurpose::BrokerPair, begin()),
+        ] {
+            for keepalive in [Message::Ping(vec![1].into()), Message::Pong(vec![1].into())] {
+                let next = match &next {
+                    Message::Text(text) => Message::Text(text.clone()),
+                    _ => unreachable!("a text record"),
+                };
+                cases.push((purpose, vec![keepalive, next]));
+            }
+        }
+        for (purpose, frames) in cases {
+            let queued = frames.len();
+            let mut stream = futures_util::stream::iter(
+                frames
+                    .into_iter()
+                    .map(Ok::<Message, String>)
+                    .collect::<Vec<_>>(),
+            );
+            let read = recv_auth_response(&mut stream, Duration::from_secs(1), |_| None, purpose)
+                .await
+                .expect_err("not the purpose's message");
+            assert!(
+                matches!(
+                    read,
+                    AuthReadFailure::WrongFrame | AuthReadFailure::Malformed
+                ),
+                "{purpose:?}: {read:?}"
+            );
+            let mut unread = 0;
+            while stream.next().await.is_some() {
+                unread += 1;
+            }
+            assert_eq!(unread, queued - 1, "{purpose:?}: nothing after it is read");
+        }
+
+        // Session credentials on a pairing connection are closed silently, a
+        // pairing request on a session connection is refused with the
+        // ordinary message, and each right pairing is accepted.
+        let read = |text: Message| async move {
+            let mut stream = futures_util::stream::iter(vec![Ok::<Message, String>(text)]);
+            recv_auth_response(
+                &mut stream,
+                Duration::from_secs(1),
+                |_| None,
+                LanePurpose::Pair,
+            )
+            .await
+        };
+        let FirstAnswer::SignIn(session) = read(sign_in("session")).await.expect("read") else {
+            panic!("a sign-in");
+        };
+        assert_eq!(
+            sign_in_for_purpose(&session, LanePurpose::Pair),
+            SignInForPurpose::CloseSilently
+        );
+        assert_eq!(
+            sign_in_for_purpose(&session, LanePurpose::Session),
+            SignInForPurpose::Accept
+        );
+        let FirstAnswer::SignIn(pair) = read(sign_in("pair")).await.expect("read") else {
+            panic!("a sign-in");
+        };
+        assert_eq!(
+            sign_in_for_purpose(&pair, LanePurpose::Pair),
+            SignInForPurpose::Accept
+        );
+        assert_eq!(
+            sign_in_for_purpose(&pair, LanePurpose::Session),
+            SignInForPurpose::Refuse
+        );
+
+        // A session still skips a record that is not text and reads on.
+        for skipped in [
+            Message::Binary(vec![1].into()),
+            Message::Ping(vec![1].into()),
+            Message::Pong(vec![1].into()),
+        ] {
+            let mut stream = futures_util::stream::iter(vec![
+                Ok::<Message, String>(skipped),
+                Ok(sign_in("session")),
+            ]);
+            let first = recv_auth_response(
+                &mut stream,
+                Duration::from_secs(1),
+                |_| None,
+                LanePurpose::Session,
+            )
+            .await
+            .expect("read");
+            assert!(matches!(first, FirstAnswer::SignIn(_)));
+        }
+    }
+
+    /// A paired peer's status question is told apart from a sign-in, and a
+    /// good token gets exactly the two-value reply while a bad one gets a
+    /// closed connection, never a word (ADR 0033).
+    #[tokio::test]
+    async fn a_status_question_is_answered_only_for_a_good_token() {
+        use arcen_session::paired_status::{FileStore, PairedPeerBook};
+        use arcen_session::session_admission::PierUse;
+        use tokio_tungstenite::tungstenite::Message;
+        let path = std::env::temp_dir().join(format!(
+            "arcen-paired-status-{}-{}.json",
+            std::process::id(),
+            arcen_session::paired_status::epoch_secs()
+        ));
+        let book = PairedPeerBook::new(FileStore::new(&path), "spki-sha256:test");
+        let token = book
+            .issue(arcen_session::paired_status::epoch_secs())
+            .expect("issued")
+            .token;
+        let query = |token: &str| {
+            serde_json::to_string(&arcen_protocol::paired_status::StatusQueryMsg::new(token))
+                .expect("query")
+        };
+
+        let mut stream = futures_util::stream::iter(vec![Ok::<Message, String>(Message::Text(
+            query(&token).into(),
+        ))]);
+        let first = recv_auth_response(
+            &mut stream,
+            Duration::from_secs(1),
+            |_| None,
+            arcen_protocol::lanes::LanePurpose::Status,
+        )
+        .await
+        .expect("read");
+        assert!(matches!(first, FirstAnswer::StatusQuery(_)));
+
+        let sent = |text: String, in_use: PierUse| {
+            let book = &book;
+            async move {
+                let mut sink: Vec<Message> = Vec::new();
+                let started = std::time::Instant::now();
+                answer_status_query(&mut sink, &text, book, || in_use).await;
+                assert!(
+                    started.elapsed() >= arcen_session::paired_status::ANSWER_FLOOR,
+                    "every question is held for the floor"
+                );
+                let texts = sink
+                    .into_iter()
+                    .filter_map(|message| match message {
+                        Message::Text(text) => Some(text.to_string()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                texts
+            }
+        };
+        let good = sent(query(&token), PierUse::InUse).await;
+        assert_eq!(good.len(), 1);
+        assert!(good[0].contains("in_use"), "{}", good[0]);
+        let free = sent(query(&token), PierUse::Free).await;
+        assert!(free[0].contains("ready"), "{}", free[0]);
+        assert!(sent(query(&"0".repeat(64)), PierUse::Free).await.is_empty());
+        let _ = std::fs::remove_file(&path);
     }
 
     /// What the broker refuses from a Deck: the service's own messages, and
@@ -26877,6 +27639,9 @@ mod desk_privacy_tests {
 }
 
 #[cfg(test)]
+mod share_relay_tests;
+
+#[cfg(test)]
 mod lane_relay_tests {
     //! The broker relay on isolated lanes (ADR 0014): the grant precedes the
     //! agent's first message, Deck input reaches the agent on its own lane,
@@ -26891,10 +27656,10 @@ mod lane_relay_tests {
         SessionLaneSocket,
     };
 
-    const STEP: Duration = Duration::from_secs(5);
+    pub(super) const STEP: Duration = Duration::from_secs(5);
 
     fn configs() -> (quinn::ServerConfig, quinn::ClientConfig) {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = arcen_transport::tls::crypto_provider();
         let key = rcgen::KeyPair::generate().unwrap();
         let certificate = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
             .unwrap()
@@ -26911,7 +27676,7 @@ mod lane_relay_tests {
             .unwrap();
         server.alpn_protocols = vec![arcen_transport::quic::DIRECT_QUIC_ALPN_PROTOCOL.to_vec()];
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(
-            quinn::crypto::rustls::QuicServerConfig::try_from(server).unwrap(),
+            arcen_transport::quic::server_crypto(server).unwrap(),
         ));
         server.transport_config(arcen_transport::quic::lane_transport_config_arc(
             &arcen_transport::BoundedTransportPolicy::default(),
@@ -26926,7 +27691,7 @@ mod lane_relay_tests {
             .with_no_client_auth();
         client.alpn_protocols = vec![arcen_transport::quic::DIRECT_QUIC_ALPN_PROTOCOL.to_vec()];
         let mut client = quinn::ClientConfig::new(Arc::new(
-            quinn::crypto::rustls::QuicClientConfig::try_from(client).unwrap(),
+            arcen_transport::quic::client_crypto(client).unwrap(),
         ));
         client.transport_config(arcen_transport::quic::lane_transport_config_arc(
             &arcen_transport::BoundedTransportPolicy::default(),
@@ -26954,7 +27719,7 @@ mod lane_relay_tests {
         frame
     }
 
-    async fn deck_text(control: &mut SessionLane) -> String {
+    pub(super) async fn deck_text(control: &mut SessionLane) -> String {
         match tokio::time::timeout(STEP, control.reader.next_record())
             .await
             .expect("in time")
@@ -27028,6 +27793,7 @@ mod lane_relay_tests {
                 false,
                 &arcen_observability::ServiceHealth::new(),
                 std::process::id(),
+                None,
             )
             .await;
             matches!(outcome, RelayOutcome::ExplicitClose)
@@ -27137,6 +27903,13 @@ mod lane_relay_tests {
             .unwrap();
         assert!(tokio::time::timeout(STEP, relay).await.unwrap().unwrap());
     }
+    pub(super) async fn send_control(lane: &SessionLane, text: String) {
+        lane.sender
+            .send(session_record_bytes(&SessionRecord::Text(text)))
+            .await
+            .unwrap();
+    }
+
     /// The service's minute `HEALTH_SNAPSHOT` read `unavailable` while a
     /// session streamed critical: the agent's health never reached the
     /// broker. Now the agent reports its committed state, the broker keeps
@@ -27181,6 +27954,7 @@ mod lane_relay_tests {
                 false,
                 &relay_health,
                 std::process::id(),
+                None,
             )
             .await;
             matches!(outcome, RelayOutcome::ExplicitClose)
@@ -27693,6 +28467,7 @@ mod lane_relay_tests {
                 false,
                 &arcen_observability::ServiceHealth::new(),
                 std::process::id(),
+                None,
             )
             .await;
             matches!(outcome, RelayOutcome::AgentFailure(reason) if reason == AGENT_HOLDS_DESK)

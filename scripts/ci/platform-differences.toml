@@ -861,6 +861,30 @@ code = [
 ]
 decision = "docs/earned-differences/ED-0007-shared-input-parity.md"
 
+[[difference]]
+id = "PD-059"
+area = "pairing sign-in"
+products = ["hosts/macos"]
+difference = "A pairing-only sign-in (`purpose: pair`, ADR 0033) is accepted by the macOS Pier only when `platform.service_checks_sign_in` is on. The Linux and Windows Piers check the password in the process that serves the connection and need no setting. The macOS Pier refuses with \"This Pier cannot pair a peer\" otherwise. A status question needs no such setting: a connection that states the `status` purpose in its opening preface is answered by the service from the shared book and the parked agents' own readings, before any agent is attached. The same purpose byte is accepted by the Linux and Windows Piers; macOS differs only in who dispatches it (the service, with no agent), and in prompting a pairing itself."
+earned_by = "On macOS the account's password is checked in the console user's agent, which a pairing must never start, attach or wake. Only the network service, running as the Pier's own account, can check a password without an agent, and only when `platform.service_checks_sign_in` has it do so (Open Directory through the service's own check)."
+code = [
+  { path = "hosts/macos/src/relay.rs", symbol = "fn begin_pairing" },
+  { path = "hosts/macos/src/relay.rs", symbol = "pub async fn serve_peer_purpose" },
+]
+decision = "docs/adr/0033-paired-peer-status.md"
+
+[[difference]]
+id = "PD-060"
+area = "broker pairing"
+products = ["hosts/macos"]
+difference = "The macOS Pier reads a Deck's `via_broker` in its service (after the agent's sign-in was accepted; the agent never sees it) and answers a connection that states the `broker_pair` purpose there, before any agent is attached, however late its first record comes. The Linux and Windows Piers read both in the process that serves the connection."
+earned_by = "On macOS the sign-in prompt and the session belong to the console user's agent, which a broker's pairing must never start, attach or wake; only the network service can hold the book and answer without one."
+code = [
+  { path = "hosts/macos/src/relay.rs", symbol = "pub fn note_via_broker" },
+  { path = "hosts/macos/src/relay.rs", symbol = "async fn answer_broker_pairing" },
+]
+decision = "docs/adr/0036-pair-on-first-sign-in-through-a-broker.md"
+
 [[gap]]
 id = "GAP-053"
 area = "keyboard"
@@ -1335,6 +1359,18 @@ code = [
   { path = "hosts/macos/src/multi_capture.rs", symbol = "pub struct MultiDisplayCapture" },
 ]
 
+[[gap]]
+id = "GAP-089"
+area = "sign-in"
+products = ["clients/windows"]
+difference = "The macOS Deck saves the username typed on a connection (or a broker) when Remember username is on; the Windows Deck shows the option but never saves the typed username, so a connection starts with only what was saved earlier."
+why_open = "Not an OS limit: the shared config repository (set_remembered_username) is the same on both Decks and the Windows shell does not call it. Not fixed with brokers (#1039): a broker card behaves as a machine card on each Deck. Closed when the Windows shell saves the username after a sign-in as the macOS Deck does, with a test."
+owner = "Windows Client"
+code = [
+  { path = "clients/macos/src/ui/app.rs", symbol = "fn remember_username_for_connection(" },
+  { path = "clients/windows/src/shell/launcher.rs", symbol = "remember_username: bool" },
+]
+
 # --- Capability matrix ----------------------------------------------------------
 
 [[capability]]
@@ -1655,3 +1691,9 @@ id = "deck_pen_buttons"
 description = "Sends the pen's barrel buttons by what they do: its settings, its tablet driver's own clicks, and an old Linux Pier's swapped layout"
 proof = 'PenButtonMap'
 status = { "clients/macos" = "present", "clients/windows" = "present" }
+
+[[capability]]
+id = "paired_peer_status"
+description = "Tells a paired peer whether the Pier is ready or in use, and pairs on a sign-in that claims no session (ADR 0033)"
+proof = 'paired_status::'
+status = { "hosts/linux" = "present", "hosts/windows" = "present", "hosts/macos" = "present" }

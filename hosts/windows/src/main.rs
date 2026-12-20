@@ -152,6 +152,7 @@ mod session;
 mod session_admission;
 mod session_end;
 mod session_handover;
+mod share;
 #[cfg(windows)]
 mod support_bundle;
 mod system_paths;
@@ -914,6 +915,9 @@ enum MaintenanceCommand {
     },
     #[cfg(windows)]
     SupportBundle(support_bundle::SupportBundleOptions),
+    /// Lists or revokes the peers paired to read this Pier's status (ADR 0033).
+    #[cfg(windows)]
+    PairedPeers(Vec<String>),
 }
 
 fn parse_u32_argument(value: &str, name: &str) -> Result<u32, String> {
@@ -1261,6 +1265,8 @@ fn parse_maintenance_command() -> Result<Option<MaintenanceCommand>, String> {
         "service" => Ok(Some(MaintenanceCommand::Service)),
         #[cfg(windows)]
         "validate-config" => Ok(Some(MaintenanceCommand::ValidateConfig)),
+        #[cfg(windows)]
+        "paired-peers" => Ok(Some(MaintenanceCommand::PairedPeers(arguments.collect()))),
         #[cfg(windows)]
         "probe-microphone" => {
             let rest = arguments.collect::<Vec<_>>();
@@ -1824,6 +1830,7 @@ where
         config_path = Some(loaded.path);
         let file = loaded.value;
         desk_privacy = file.privacy.desk_policy();
+        arcen_telemetry::clock::start_process_watcher(file.time.ntp_server.as_deref());
         let resolved = file
             .logging
             .resolved_profile()
@@ -1907,6 +1914,9 @@ where
         software_cpu_share =
             arcen_media::canvas::CpuShare::from_setting(file.video.software_cpu_share_percent());
         usb_passthrough = file.usb.passthrough();
+        // `sharing` (ADR 0037): the Pier's hub re-reads it from this file off
+        // the relay, keeping the last valid value.
+        share::configure(config_path.clone(), file.sharing);
         if let Some(value) = file.video.desktop_encoding {
             if arcen_media::video::DesktopSignalEncoding::from_token(&value.to_ascii_lowercase())
                 != Some(arcen_media::video::DesktopSignalEncoding::Sdr)
@@ -2673,6 +2683,7 @@ fn print_help() {
          SUPPORT:\n  arcen-pier support-bundle [--out <DIR>]\n\
                    arcen-pier diagnose displays [--json]\n\n\
          VALIDATE:\n  arcen-pier validate-config [--schema-only] [--config <JSON>] [overrides]\n\n\
+         PAIRED PEERS:\n  arcen-pier paired-peers list | revoke <id> | revoke-all\n\n\
          OPTIONS:\n\
            --config <PATH>        JSON settings (default %ProgramData%\\Arcen\\pier.json)\n\
            --no-config           ignore the default settings file\n\
@@ -2951,6 +2962,37 @@ fn main() {
             if let Err(error) = service::run_dispatcher() {
                 eprintln!("service dispatcher failed: {error}");
                 std::process::exit(1);
+            }
+            return;
+        }
+        #[cfg(windows)]
+        Ok(Some(MaintenanceCommand::PairedPeers(arguments))) => {
+            // The identity comes from the installed certificate, as the
+            // service reads it, without starting the service.
+            let identity = parse_args_from(std::iter::empty())
+                .map_err(|error| format!("paired peers: {error}"))
+                .and_then(|args| {
+                    tls::load(args.tls)
+                        .and_then(|material| material.host_identity())
+                        .map_err(|error| format!("paired peers: TLS configuration: {error}"))
+                });
+            let result = identity.and_then(|identity| {
+                let book = arcen_session::paired_status::PairedPeerBook::in_directory(
+                    &paths::arcen_data_root(),
+                    identity.as_str(),
+                );
+                arcen_session::paired_status::run_admin(
+                    &book,
+                    &arguments,
+                    arcen_session::paired_status::epoch_secs(),
+                )
+            });
+            match result {
+                Ok(text) => println!("{text}"),
+                Err(text) => {
+                    eprintln!("{text}");
+                    std::process::exit(1);
+                }
             }
             return;
         }
@@ -3327,6 +3369,8 @@ fn main() {
                 MaintenanceCommand::NvapiHeadlessProbe { .. } => unreachable!("handled above"),
                 #[cfg(windows)]
                 MaintenanceCommand::SupportBundle(_) => unreachable!("handled above"),
+                #[cfg(windows)]
+                MaintenanceCommand::PairedPeers(_) => unreachable!("handled above"),
                 MaintenanceCommand::Capenc
                 | MaintenanceCommand::LockSession
                 | MaintenanceCommand::SecureDesktop(_)
@@ -3549,12 +3593,7 @@ where
             "configured log retention was clamped to the supported range"
         );
     }
-    if rustls::crypto::ring::default_provider()
-        .install_default()
-        .is_err()
-    {
-        tracing::debug!(target: NET, "rustls crypto provider already installed");
-    }
+    arcen_transport::tls::install_default_provider();
     let tls_material = Arc::new(
         tls::load(args.tls.clone())
             .map_err(|error| format!("tls configuration failed: {error}"))?,
@@ -3593,6 +3632,16 @@ where
     );
 
     let preauth_slots = Arc::new(PreauthAdmission::default());
+    // The share driver's snapshot reads the identity the Pier serves now.
+    {
+        let material = Arc::clone(&tls_material);
+        share::identity_source(Arc::new(move || {
+            material
+                .host_identity()
+                .ok()
+                .map(|identity| identity.as_str().to_owned())
+        }));
+    }
     let agent_lease = Arc::new(session::BrokerAgentLease::new(
         args.profile,
         args.config.qos_targets,
@@ -3849,7 +3898,7 @@ where
                         };
                         let connection = match tokio::time::timeout(
                             TCP_TLS_HANDSHAKE_TIMEOUT,
-                            incoming,
+                            arcen_transport::quic::complete_handshake(incoming, "Deck"),
                         )
                         .await
                         {
@@ -3956,6 +4005,21 @@ where
                             "QUIC path established"
                         );
                         tracing::info!(target: NET, %peer, "QUIC session lanes ready");
+                        // A share connection (ADR 0037) is checked by the
+                        // shared driver before anything is attached for a
+                        // session, as a status query is.
+                        if socket.lanes().peer_purpose()
+                            == Some(arcen_protocol::lanes::LanePurpose::Share)
+                        {
+                            session::serve_share(
+                                socket,
+                                peer.to_string(),
+                                preauth_guard,
+                                host_identity,
+                            )
+                            .await;
+                            return;
+                        }
                         session::run(
                             crate::resume::direct_session_socket(socket),
                             config,

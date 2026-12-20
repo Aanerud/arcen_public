@@ -525,3 +525,14 @@ older deployments may be removed from `/opt/arcen/bin/`.
   native_seat)`), never seatless; its seat is not built unless
   `native_seat::polkit_blocker` passes. Never add a second polkit rule or
   module for one product path. Site restrictions must sort before `05-`.
+
+## Pairing and status (ADR 0033, #1051)
+
+The Pier adds only storage and wiring for pairing: the paired-peers file
+(`paired_peers.rs`, `FileStore`) and the connection that hands a status query
+to the shared `PairedPeerBook`. The decisions, the token book and the
+`paired-peers` admin command (`list`, `revoke`, `revoke-all`) are shared
+(`arcen_session::paired_status`). Pairing on first sign-in (#1051) is one
+Pier, one broker; changing brokers needs `paired-peers revoke-all`. A status
+query never claims a session or disturbs one. Never name a fleet product in
+this tree; say "broker" or "paired peer".

@@ -80,6 +80,32 @@ while IFS=$'\t' read -r package manifest; do
     fi
 done < <(jq -r '.packages[] | [.name, .manifest_path] | @tsv' <<< "$metadata")
 
+# One C crypto library (aws-lc) in everything that has no reason for ring
+# (ADR 0032, ED-0018). The Windows Pier keeps ring through arcen-cp-ipc, the
+# credential provider's envelope, so it is not listed. The three product
+# targets are named because `--target all` also resolves quinn-proto's
+# wasm-only ring, which no product builds.
+for package in arcen-deck-core arcen-deck-macos arcen-deck-windows arcen-transport \
+    arcen-pier-linux arcen-pier-macos; do
+    for target in aarch64-apple-darwin x86_64-pc-windows-msvc x86_64-unknown-linux-gnu; do
+        if found=$(cargo tree --locked -p "$package" -e normal,build --target "$target" --prefix none |
+            grep -E '^ring v'); then
+            echo "$package ($target) links $(sort -u <<< "$found" | paste -sd, -); aws-lc is the one crypto provider" >&2
+            status=1
+        fi
+    done
+done
+
+# No Deck or Pier source names a crypto backend: the one provider is built in
+# arcen-transport (ADR 0032). hosts/windows/cp-ipc keeps ring on purpose, for
+# the credential provider's sealed envelope; it is not TLS.
+if found=$(grep -rnE 'aws_lc_rs|crypto::ring' --include='*.rs' hosts clients packaging |
+    grep -v '^hosts/windows/cp-ipc/'); then
+    echo "a Deck or Pier names a crypto backend (use arcen_transport::tls):" >&2
+    echo "$found" >&2
+    status=1
+fi
+
 if ((status == 0)); then
     echo "workspace boundaries: ok"
 fi

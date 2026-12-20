@@ -133,7 +133,7 @@ certificates. Use repeatable `--tls-expected-san <DNS|IP>` to require every
 operator-selected identity, `--tls-minimum-version TLS1.3`, repeatable
 `--tls-disabled-cipher-suite <IANA-NAME>`, and
 `--tls-expiry-warning-days <0..3650>`. The shipped QUIC product accepts only
-`TLS1.3`; its defaults are TLS 1.3, all three TLS 1.3 ring suites, and 30 days.
+`TLS1.3`; its defaults are TLS 1.3, both 256-bit TLS 1.3 suites, and 30 days.
 During an upgrade, the installer atomically migrates an existing direct-listener
 configuration to UDP 18444 and TLS 1.3 and preserves the pre-migration file as
 `/etc/arcen/pier.json.pre-quic`.

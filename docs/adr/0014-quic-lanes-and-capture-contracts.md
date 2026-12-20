@@ -98,8 +98,8 @@ raising limits alone would only admit streams nothing accepts.
 
 ### 2. Lane preface v1
 
-36 bytes, fixed: magic `ARLN`, version `u16`, role `u8`, reserved flags `u8`
-(zero), attachment generation `u64`, lane generation `u32` (nonzero), and a
+36 bytes, fixed: magic `ARLN`, version `u16`, role `u8`, flags `u8`
+(the connection's purpose on the control lane, zero elsewhere; ADR 0033), attachment generation `u64`, lane generation `u32` (nonzero), and a
 16-byte binding. The control preface carries zero attachment generation and
 binding; every other role must carry both. A reader reads the 6-byte header
 first, so a legacy or other-version peer is reported before more is read.

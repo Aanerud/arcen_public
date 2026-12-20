@@ -396,6 +396,59 @@ fn monitor_stream_window(
     }
 }
 
+/// The most lifecycle records of sharing waiting for the shell at once.
+const MAX_SHARE_NEWS: usize = 256;
+/// The most shares whose latest statistics wait for the shell.
+const MAX_SHARE_STATS: usize = 16;
+
+/// The Pier's `share_*` records for the shell (ADR 0037): the lifecycle
+/// (`share_available`, `_started`, `_refused`, `_ended`) in order, and only
+/// the latest `share_stats` of each share. Statistics arrive every second
+/// and are replaced, so a shell that has not looked for a while still finds
+/// every lifecycle record, an end included.
+#[derive(Debug, Default)]
+pub struct ShareNews {
+    lifecycle: Vec<serde_json::Value>,
+    stats: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
+impl ShareNews {
+    /// Keeps `value`; false when it is not a share record.
+    pub fn push(&mut self, value: serde_json::Value) -> bool {
+        use arcen_protocol::share::{
+            SHARE_AVAILABLE, SHARE_ENDED, SHARE_REFUSED, SHARE_STARTED, SHARE_STATS,
+        };
+        match msg_type(&value) {
+            Some(SHARE_STATS) => {
+                let key = value
+                    .get("share_id")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                if self.stats.contains_key(&key) || self.stats.len() < MAX_SHARE_STATS {
+                    self.stats.insert(key, value);
+                }
+                true
+            }
+            Some(SHARE_AVAILABLE | SHARE_STARTED | SHARE_REFUSED | SHARE_ENDED) => {
+                if self.lifecycle.len() < MAX_SHARE_NEWS {
+                    self.lifecycle.push(value);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Takes everything: the lifecycle in order, then each share's latest
+    /// statistics.
+    pub fn take(&mut self) -> Vec<serde_json::Value> {
+        let mut records = std::mem::take(&mut self.lifecycle);
+        records.extend(std::mem::take(&mut self.stats).into_values());
+        records
+    }
+}
+
 /// What the media worker publishes for the UI thread, behind one mutex.
 pub struct SharedMediaState<M: MediaPlatform> {
     /// The audio worker's own status cell (ADR 0014): audio playout never
@@ -410,6 +463,9 @@ pub struct SharedMediaState<M: MediaPlatform> {
     /// A change of account's news, in order, for the shell's
     /// [`crate::account_switch::AccountSwitchPrompt`]; the shell drains it.
     pub account_switch: Vec<crate::account_switch::AccountSwitchNews>,
+    /// The Pier's `share_*` records (ADR 0037), in order, for the shell's
+    /// [`crate::share::ShareModel`]; the shell drains it.
+    pub share_news: ShareNews,
     pub connection_status_hint: Option<String>,
     /// Newest decoded frame, taken (and uploaded) by the UI thread.
     pub latest_frame: Option<DecodedVideoFrame<M::NativeFrame>>,
@@ -450,6 +506,9 @@ pub struct SharedMediaState<M: MediaPlatform> {
     /// pre-session answer.
     pub decoder_hardware_accelerated: Option<bool>,
     pub server_hello: Option<ServerHelloMsg>,
+    /// When `server_hello` arrived (monotonic): its clock claim is only as
+    /// current as this (ADR 0035). Unknown reads as stale.
+    pub server_hello_at: Option<Instant>,
     /// The layout the host serves against this attachment's request
     /// (`SessionEvent::ServedLayout`), there before `server_hello`.
     pub served_layout: Option<arcen_protocol::served_layout::ServedLayoutReport>,
@@ -478,6 +537,9 @@ pub struct SharedMediaState<M: MediaPlatform> {
     pub microphone_active: bool,
     pub display_update_result: Option<DisplayUpdateResultMsg>,
     pub host_health: Option<HealthStatsMsg>,
+    /// When `host_health` arrived: its clock claim (ADR 0035) is only as
+    /// current as this.
+    pub host_health_at: Option<Instant>,
     /// The host displays last reported limited (`HealthStatsMsg.monitors`),
     /// with their reason, so each change is logged once.
     pub host_limited_displays: Vec<(u16, String)>,
@@ -659,6 +721,7 @@ impl<M: MediaPlatform> Default for SharedMediaState<M> {
             pending_auth: Default::default(),
             pending_authentication: Default::default(),
             account_switch: Default::default(),
+            share_news: ShareNews::default(),
             connection_status_hint: Default::default(),
             latest_frame: Default::default(),
             eight_bit_video_presenter: Default::default(),
@@ -681,6 +744,7 @@ impl<M: MediaPlatform> Default for SharedMediaState<M> {
             decoder_backend_name: Default::default(),
             decoder_hardware_accelerated: Default::default(),
             server_hello: Default::default(),
+            server_hello_at: None,
             served_layout: None,
             served_pipeline: Default::default(),
             desk_privacy_update: Default::default(),
@@ -696,6 +760,7 @@ impl<M: MediaPlatform> Default for SharedMediaState<M> {
             microphone_active: Default::default(),
             display_update_result: Default::default(),
             host_health: Default::default(),
+            host_health_at: None,
             host_limited_displays: Vec::new(),
             last_health_pong: Default::default(),
             last_health_pong_at: None,
@@ -1116,6 +1181,7 @@ pub fn spawn_media_worker<M, F>(
                         {
                             let mut state = shared.lock().expect("media state poisoned");
                             state.server_hello = Some(hello);
+                            state.server_hello_at = Some(Instant::now());
                         }
                         tracing::info!(
                             target: crate::log_target::VIDEO,
@@ -1179,6 +1245,7 @@ pub fn spawn_media_worker<M, F>(
                                         &stats,
                                     );
                                     state.host_health = Some(stats);
+                                    state.host_health_at = Some(Instant::now());
                                     if served_fps.is_some() {
                                         state.served_source_fps = served_fps;
                                     }
@@ -1250,6 +1317,16 @@ pub fn spawn_media_worker<M, F>(
                                 {
                                     state.display_update_result = Some(result);
                                 }
+                            }
+                            Some(
+                                arcen_protocol::share::SHARE_AVAILABLE
+                                | arcen_protocol::share::SHARE_STARTED
+                                | arcen_protocol::share::SHARE_REFUSED
+                                | arcen_protocol::share::SHARE_ENDED
+                                | arcen_protocol::share::SHARE_STATS,
+                            ) => {
+                                wake = msg_type(&value) != Some(arcen_protocol::share::SHARE_STATS);
+                                state.share_news.push(value);
                             }
                             // The session loop hands `audio_stream_result`
                             // to the audio worker itself, on receipt.
@@ -2494,6 +2571,7 @@ where
             Ok(Some(frame)) => {
                 let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
                 decoded_keyframe |= header.is_keyframe();
+                telemetry.record_capture_age(header.timestamp_ms);
                 publish_decoded_frame(
                     shared,
                     frame,
@@ -2669,6 +2747,7 @@ where
                     continue;
                 };
                 decoded_any = true;
+                telemetry.record_capture_age(header.timestamp_ms);
                 // Every negotiated monitor's frame passes the shared
                 // timeline (ADR 0026); one that must wait for the other
                 // monitors is published later by `release_held_frames`.
@@ -3788,6 +3867,33 @@ fn wire_clock_age_ms(timestamp_ms: u32) -> i32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn statistics_replace_each_other_and_never_displace_a_lifecycle_record() {
+        use arcen_protocol::share::{
+            ShareEndReason, ShareEndedMsg, ShareId, ShareStartedMsg, ShareStatsMsg,
+        };
+        let share = ShareId::from_bytes(&[3; 16]);
+        let mut news = ShareNews::default();
+        news.push(serde_json::to_value(ShareStartedMsg::new(share.clone(), 1)).unwrap());
+        // A shell that did not look for a long while: far more statistics
+        // than the lifecycle list holds.
+        for sent in 0..10_000_u64 {
+            let mut stats = ShareStatsMsg::new(sent, sent, 0, 0, 0, false);
+            stats.share_id = Some(share.clone());
+            assert!(news.push(serde_json::to_value(stats).unwrap()));
+        }
+        news.push(serde_json::to_value(ShareEndedMsg::new(share, ShareEndReason::Locked)).unwrap());
+        let records = news.take();
+        let kinds: Vec<_> = records
+            .iter()
+            .filter_map(|record| msg_type(record).map(str::to_owned))
+            .collect();
+        assert_eq!(kinds, ["share_started", "share_ended", "share_stats"]);
+        assert_eq!(records[2]["sent_records"], 9_999, "the latest sample");
+        assert!(news.take().is_empty());
+        assert!(!news.push(serde_json::json!({"type": "health_stats"})));
+    }
+
     use super::*;
 
     #[test]

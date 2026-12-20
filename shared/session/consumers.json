@@ -16,6 +16,23 @@
       "dependency_kind": "normal",
       "contracts": [
         "crate"
+      ],
+      "forwarded_features": {
+        "test-support": [
+          "share-driver"
+        ]
+      }
+    },
+    {
+      "package": "arcen-deck-core",
+      "dependency_kind": "dev",
+      "contracts": [
+        "paired_status",
+        "share_registry",
+        "share_driver"
+      ],
+      "features": [
+        "paired-status"
       ]
     },
     {
@@ -83,6 +100,7 @@
       "package": "arcen-pier-linux",
       "dependency_kind": "normal",
       "contracts": [
+        "native_state",
         "auth_throttle",
         "compositor_prefix",
         "console_session",
@@ -96,6 +114,7 @@
         "host_shutdown",
         "local_playback",
         "operator_policy",
+        "paired_status",
         "pier_config",
         "preauth_snapshot",
         "restore_lease",
@@ -108,10 +127,14 @@
         "wayland_session",
         "wayland_x11",
         "x11_seat",
-        "zoneinfo"
+        "zoneinfo",
+        "share_registry",
+        "share_driver"
       ],
       "features": [
-        "resume-registry"
+        "paired-status",
+        "resume-registry",
+        "share-driver"
       ],
       "production_uses": [
         {
@@ -675,12 +698,20 @@
         "host_shutdown",
         "install_lifecycle",
         "local_playback",
+        "native_state",
         "native_warmup",
         "operator_policy",
+        "paired_status",
         "pier_config",
         "session_admission",
         "session_setup",
-        "zoneinfo"
+        "zoneinfo",
+        "share_registry",
+        "share_driver"
+      ],
+      "features": [
+        "paired-status",
+        "share-driver"
       ],
       "production_uses": [
         {
@@ -852,7 +883,9 @@
         "host_lifecycle",
         "host_shutdown",
         "local_playback",
+        "native_state",
         "operator_policy",
+        "paired_status",
         "pier_config",
         "preauth_snapshot",
         "restore_lease",
@@ -860,12 +893,21 @@
         "session_admission",
         "session_handover",
         "session_setup",
-        "setup_budget"
+        "setup_budget",
+        "share_registry",
+        "share_driver"
       ],
       "features": [
-        "resume-registry"
+        "paired-status",
+        "resume-registry",
+        "share-driver"
       ],
       "production_uses": [
+        {
+          "id": "windows-share-driver",
+          "symbol": "ShareHub",
+          "reason": "Every rule of sharing a display through the paired broker (ADR 0037), its tap on the operator's own lanes, its sender and its notices are the shared driver's. The Pier reads its config and paired-broker file off the relay into the driver's snapshot, notices lock and sign-out, and hands the driver its sockets."
+        },
         {
           "id": "windows-preauth-output-offer",
           "symbol": "PreauthSnapshot",

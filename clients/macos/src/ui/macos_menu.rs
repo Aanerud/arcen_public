@@ -107,6 +107,11 @@ mod platform {
                 push_menu_command(MenuCommand::Disconnect);
             }
 
+            #[unsafe(method(arcenShareDisplay:))]
+            fn share_display(&self, _sender: *mut AnyObject) {
+                push_menu_command(MenuCommand::ShareDisplay);
+            }
+
             #[unsafe(method(arcenReleaseModifiers:))]
             fn release_modifiers(&self, _sender: *mut AnyObject) {
                 push_menu_command(MenuCommand::ReleaseModifiers);
@@ -282,6 +287,35 @@ mod platform {
                     note.setIndentationLevel(1);
                     ns_menu.addItem(&note);
                 }
+            }
+        });
+    }
+
+    thread_local! {
+        /// Share Display… and the reason line under it.
+        static SHARE_ITEMS: std::cell::RefCell<Option<[Retained<NSMenuItem>; 2]>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Shows Share Display… as the session's Pier allows: left out, greyed
+    /// with its reason, or enabled. Main thread only; a no-op elsewhere.
+    pub fn set_share(button: &arcen_deck_core::share::ShareButton) {
+        use arcen_deck_core::share::ShareButton;
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+        SHARE_ITEMS.with(|items| {
+            let Some([item, reason]) = items.borrow().as_ref().cloned() else {
+                return;
+            };
+            item.setHidden(matches!(button, ShareButton::Hidden));
+            item.setEnabled(matches!(button, ShareButton::Offered));
+            match button {
+                ShareButton::Blocked { reason: words } => {
+                    reason.setTitle(&NSString::from_str(words));
+                    reason.setHidden(false);
+                }
+                ShareButton::Hidden | ShareButton::Offered => reason.setHidden(true),
             }
         });
     }
@@ -536,6 +570,23 @@ mod platform {
                 modifiers: Some(NSEventModifierFlags::Control | NSEventModifierFlags::Option),
             }),
         ));
+        // Share Display… and, when the administrator has turned sharing off,
+        // the reason under it: both hidden until the Pier says (`set_share`).
+        let share_item = action_item(
+            mtm,
+            &menu_target,
+            title(MenuCommand::ShareDisplay),
+            sel!(arcenShareDisplay:),
+            None,
+        );
+        share_item.setHidden(true);
+        connection_menu.addItem(&share_item);
+        let share_reason = menu_item(mtm, "", None, None);
+        share_reason.setEnabled(false);
+        share_reason.setHidden(true);
+        share_reason.setIndentationLevel(1);
+        connection_menu.addItem(&share_reason);
+        SHARE_ITEMS.with(|items| *items.borrow_mut() = Some([share_item, share_reason]));
         connection_menu.addItem(&action_item(
             mtm,
             &menu_target,
@@ -838,6 +889,7 @@ mod platform {
     pub fn set_clipboard_notice(_notice: Option<&str>) {}
     pub fn set_input_notices(_notices: &[String]) {}
     pub fn set_devices(_menu: Option<&arcen_deck_core::session_devices::DevicesMenu>) {}
+    pub fn set_share(_button: &arcen_deck_core::share::ShareButton) {}
 }
 
 pub fn install() {
@@ -882,6 +934,11 @@ pub fn set_input_notices(notices: &[String]) {
 /// See `platform::set_devices`.
 pub fn set_devices(menu: Option<&arcen_deck_core::session_devices::DevicesMenu>) {
     platform::set_devices(menu);
+}
+
+/// See `platform::set_share`.
+pub fn set_share(button: &arcen_deck_core::share::ShareButton) {
+    platform::set_share(button);
 }
 
 /// See `platform::forward_app_shortcuts_to_host`.

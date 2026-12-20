@@ -65,6 +65,7 @@ fn main() -> ExitCode {
             }
             "usb-bridge-ipc-self-test" => Some(arcen_pier_linux::usb_bridge::ipc_self_test_main()),
             "new-host-cert" => Some(arcen_pier_linux::host_cert::main(&args[2..])),
+            "paired-peers" => Some(arcen_pier_linux::paired_peers::main(&args[2..])),
             "probe-microphone" => Some(arcen_pier_linux::microphone_probe::probe_main(&args[2..])),
             "wayland" => Some(arcen_pier_linux::session::wayland::wayland_main(&args[2..])),
             #[cfg(target_os = "linux")]
@@ -600,6 +601,7 @@ fn print_help() {
          \x20  arcen-pier validate-config [--config <PATH>] [overrides]\n\
          \x20  arcen-pier capenc|audiocap|input-helper|session-agent|session-launcher ...\n\
          \x20  arcen-pier new-host-cert [--directory <DIR>]\n\
+         \x20  arcen-pier paired-peers [--directory <DIR>] list | revoke <ID> | revoke-all\n\
          \x20  arcen-pier wayland qualify [--write] [--user <NAME> --password-file <FILE>]\n\
          \x20  arcen-pier repair-x11-unix-dir [--check | [--requalify] [--record PATH]]\n\
          \x20  arcen-pier diagnose displays [--json]\n\

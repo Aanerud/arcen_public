@@ -12,7 +12,7 @@ use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair};
 
 use super::*;
 use crate::test_keys::{openssl_sec1_key, sec1_label};
-use crate::tls::{ClockError, RingCipherSuite, TlsVersionFloor};
+use crate::tls::{ClockError, TlsCipherSuite, TlsVersionFloor};
 
 const NOW: u64 = 1_800_000_000;
 const SERVICE_UID: u32 = 1001;
@@ -207,7 +207,7 @@ fn source(expected_sans: Vec<String>) -> HostTlsSource {
         expected_sans,
         posture: TlsPosture::new(
             TlsVersionFloor::default(),
-            std::iter::empty::<RingCipherSuite>(),
+            std::iter::empty::<TlsCipherSuite>(),
         )
         .expect("posture"),
         key_policy: CertificateKeyPolicy::default(),

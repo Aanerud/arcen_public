@@ -36,7 +36,8 @@ use std::fmt::{Display, Formatter};
 use std::num::{NonZeroU32, NonZeroU64};
 
 use arcen_protocol::lanes::{
-    LANE_ROLE_COUNT, LaneAttachment, LaneEndpoint, LanePreface, LaneRole, LaneRoleSet, LaneShape,
+    LANE_ROLE_COUNT, LaneAttachment, LaneEndpoint, LanePreface, LanePurpose, LaneRole, LaneRoleSet,
+    LaneShape,
 };
 use arcen_protocol::{
     AUDIO_PRIORITY_MAX_FRAME_BYTES, MAX_MICROPHONE_OPUS_BYTES, MICROPHONE_HEADER_SIZE,
@@ -679,6 +680,10 @@ impl LaneRecoveryAction {
 #[derive(Debug, Clone)]
 pub struct LaneRegistry {
     local: LaneEndpoint,
+    /// What the local opener states in its control preface.
+    local_purpose: LanePurpose,
+    /// What the peer stated in the control preface it opened.
+    peer_purpose: Option<LanePurpose>,
     phase: Phase,
     lanes: [LaneSlot; LANE_ROLE_COUNT],
 }
@@ -689,6 +694,8 @@ impl LaneRegistry {
     pub const fn new(local: LaneEndpoint) -> Self {
         Self {
             local,
+            local_purpose: LanePurpose::Session,
+            peer_purpose: None,
             phase: Phase::AwaitingControl,
             lanes: [LaneSlot::NEW; LANE_ROLE_COUNT],
         }
@@ -698,6 +705,19 @@ impl LaneRegistry {
     #[must_use]
     pub const fn local(&self) -> LaneEndpoint {
         self.local
+    }
+
+    /// States `purpose` in the control preface this endpoint opens.
+    #[must_use]
+    pub const fn with_purpose(mut self, purpose: LanePurpose) -> Self {
+        self.local_purpose = purpose;
+        self
+    }
+
+    /// What the peer's control preface stated, once it was admitted.
+    #[must_use]
+    pub const fn peer_purpose(&self) -> Option<LanePurpose> {
+        self.peer_purpose
     }
 
     /// Authorized attachment, once granted.
@@ -746,7 +766,7 @@ impl LaneRegistry {
             LanePreface::bound(role, attachment, generation)
                 .map_err(|_| LaneOpenError::Refused(LaneRefusal::AttachmentMismatch(role)))?
         } else {
-            LanePreface::control(generation)
+            LanePreface::control_for(generation, self.local_purpose)
         };
         self.register(role.shape(), &preface, false)
             .map_err(LaneOpenError::Refused)?;
@@ -882,6 +902,9 @@ impl LaneRegistry {
         slot.state = LaneState::Open(presented);
         if !role.requires_attachment() {
             self.phase = Phase::Unauthorized;
+            if allow_supersede {
+                self.peer_purpose = Some(preface.purpose());
+            }
         }
         Ok(LaneAdmission {
             role,

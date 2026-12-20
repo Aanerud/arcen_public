@@ -33,6 +33,7 @@ pub mod microphone_input;
 pub mod microphone_probe;
 pub mod net;
 pub mod netinfo;
+pub mod paired_peers;
 pub mod service_signals;
 pub mod session;
 pub mod session_admission;

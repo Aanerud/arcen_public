@@ -59,7 +59,7 @@ Shared code never depends on a product crate.
 
 `resume_registry` is opt-in, so the default surface stays light: it adds
 `arcen-identity`, `arcen-protocol`, `arcen-transport` (TLS core, no QUIC),
-`ring`, `getrandom` and `zeroize`, and no async runtime. One
+`aws-lc-rs`, `getrandom` and `zeroize`, and no async runtime. One
 `ResumeRegistry<O>` per Pier process holds one entry (attached, detached,
 resuming, draining) under one mutex. `prepare_resume` authenticates a grant
 (HMAC, bindings, time, transport binding), places it in the slot (current or

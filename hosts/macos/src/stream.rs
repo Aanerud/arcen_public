@@ -2583,6 +2583,8 @@ pub async fn stream(
         HEALTH_STATS_WINDOW,
     );
     health_stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The session's screen lock, known to the service before any share starts.
+    let lock_watch = crate::screen_lock::LockWatch::start();
     let mut health_stats = HealthStatsReporter::new(
         codec,
         capture.pixel_format.chroma(),
@@ -2644,6 +2646,10 @@ pub async fn stream(
         let pump = drive_writer(&mut sink, &mut priority_queue, &mut writer_queue, &bulk_writes);
         tokio::pin!(pump);
         send_input_mode_results(&priority, &input_mode_results).await?;
+        // The lock state first, so the service knows it before a share starts.
+        if let Some(text) = lock_watch.report() {
+            let _ = priority.try_send(Message::Text(text));
+        }
         // Native tablet (ADR 0022): inactive unless the handshake accepted it.
         let (mut native_tablet, first) = crate::bridged_tablet::SessionTablet::start(
             input_mode_results.native_tablet.clone(),
@@ -2944,6 +2950,12 @@ pub async fn stream(
                     // again, and a service-only metric must not hold the
                     // session loop behind a full lane.
                     if let Some(text) = committed_health_message(health_stats.committed().state) {
+                        let _ = priority.try_send(Message::Text(text));
+                    }
+                    // The session's screen lock, for the service's shares: the
+                    // service cannot read this session's own window-server
+                    // record. Best effort, said again every tick.
+                    if let Some(text) = lock_watch.report() {
                         let _ = priority.try_send(Message::Text(text));
                     }
                     continue;
@@ -3438,6 +3450,8 @@ pub async fn stream_multi(
         HEALTH_STATS_WINDOW,
     );
     health_stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // The session's screen lock, known to the service before any share starts.
+    let lock_watch = crate::screen_lock::LockWatch::start();
     let mut health_stats = HealthStatsReporter::new(
         codec,
         primary_capture.map_or(arcen_media::ChromaSubsampling::Yuv420, |capture| {
@@ -3501,6 +3515,10 @@ pub async fn stream_multi(
         // path, where a pen sample's fraction is the captured display's.
         input_mode_results.cursor.cursor_positions = false;
         send_input_mode_results(&priority, &input_mode_results).await?;
+        // The lock state first, so the service knows it before a share starts.
+        if let Some(text) = lock_watch.report() {
+            let _ = priority.try_send(Message::Text(text));
+        }
         // Native tablet (ADR 0022): inactive unless the handshake accepted it.
         let (mut native_tablet, first) = crate::bridged_tablet::SessionTablet::start(
             input_mode_results.native_tablet.clone(),
@@ -3793,6 +3811,12 @@ pub async fn stream_multi(
                     // again, and a service-only metric must not hold the
                     // session loop behind a full lane.
                     if let Some(text) = committed_health_message(health_stats.committed().state) {
+                        let _ = priority.try_send(Message::Text(text));
+                    }
+                    // The session's screen lock, for the service's shares: the
+                    // service cannot read this session's own window-server
+                    // record. Best effort, said again every tick.
+                    if let Some(text) = lock_watch.report() {
                         let _ = priority.try_send(Message::Text(text));
                     }
                     continue;

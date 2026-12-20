@@ -19,8 +19,7 @@ use crate::BoundedTransportPolicy;
 /// Returns a message when Quinn refuses the TLS configuration.
 pub fn pier_server_config(mut tls: rustls::ServerConfig) -> Result<quinn::ServerConfig, String> {
     tls.alpn_protocols = vec![DIRECT_QUIC_ALPN_PROTOCOL.to_vec()];
-    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
-        .map_err(|error| format!("build QUIC crypto config: {error}"))?;
+    let crypto = super::server_crypto(tls)?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     config.transport_config(super::lane_transport_config_arc(
         &BoundedTransportPolicy::default(),
@@ -50,13 +49,14 @@ mod tests {
 
     #[test]
     fn a_pier_server_speaks_only_arcen_alpn() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::tls::install_default_provider();
         let key = rcgen::KeyPair::generate().expect("key");
         let certificate = rcgen::CertificateParams::new(vec!["localhost".to_owned()])
             .expect("params")
             .self_signed(&key)
             .expect("certificate");
-        let mut tls = rustls::ServerConfig::builder()
+        let mut tls = crate::tls::server_config_builder()
+            .expect("tls13 builder")
             .with_no_client_auth()
             .with_single_cert(
                 vec![certificate.der().clone()],

@@ -25,9 +25,13 @@ pub mod local_playback;
 pub mod login_cgroup;
 pub mod login_window_handover;
 pub mod native_seat;
+#[cfg(feature = "paired-status")]
+pub mod native_state;
 pub mod native_warmup;
 pub mod network_reachability;
 pub mod operator_policy;
+#[cfg(feature = "paired-status")]
+pub mod paired_status;
 pub mod pier_config;
 pub mod polkit_remote;
 pub mod preauth_snapshot;
@@ -39,6 +43,10 @@ pub mod session_handover;
 pub mod session_locale;
 pub mod session_setup;
 pub mod setup_budget;
+#[cfg(feature = "share-driver")]
+pub mod share_driver;
+#[cfg(feature = "paired-status")]
+pub mod share_registry;
 pub mod wayland_outputs;
 pub mod wayland_qualification;
 pub mod wayland_session;

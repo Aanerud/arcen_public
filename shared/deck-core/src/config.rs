@@ -29,6 +29,9 @@ use crate::settings::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionKind {
     DirectMachine,
+    /// An address that lists the machines the user may open after one
+    /// sign-in (ADR 0034).
+    Broker,
 }
 
 /// The transport a saved connection records (`"transport"` in
@@ -74,6 +77,7 @@ impl ConnectionKind {
     pub const fn icon(self) -> &'static str {
         match self {
             Self::DirectMachine => "◉",
+            Self::Broker => "◎",
         }
     }
 
@@ -81,6 +85,7 @@ impl ConnectionKind {
     pub const fn title(self) -> &'static str {
         match self {
             Self::DirectMachine => "Direct Machine",
+            Self::Broker => "Broker",
         }
     }
 
@@ -88,13 +93,14 @@ impl ConnectionKind {
     pub const fn short_description(self) -> &'static str {
         match self {
             Self::DirectMachine => "Connect to a specific workstation by address.",
+            Self::Broker => "Sign in once, then pick a workstation from a list.",
         }
     }
 
     #[must_use]
     pub const fn primary_action(self) -> &'static str {
         match self {
-            Self::DirectMachine => "Connect",
+            Self::DirectMachine | Self::Broker => "Connect",
         }
     }
 
@@ -102,7 +108,7 @@ impl ConnectionKind {
     pub const fn default_port(self) -> u16 {
         match self {
             // Direct-to-Pier product sessions use QUIC on UDP 18444.
-            Self::DirectMachine => 18444,
+            Self::DirectMachine | Self::Broker => 18444,
         }
     }
 
@@ -110,14 +116,19 @@ impl ConnectionKind {
     pub const fn as_key(self) -> &'static str {
         match self {
             Self::DirectMachine => "direct",
+            Self::Broker => "broker",
         }
     }
 
-    /// Every saved connection is a direct machine; an unknown or retired
-    /// kind key loads as one.
+    /// `"broker"` is a broker; every other key, unknown or retired, loads
+    /// as a direct machine, so a config saved before brokers loads unchanged.
     #[must_use]
-    pub fn from_key(_key: &str) -> Self {
-        Self::DirectMachine
+    pub fn from_key(key: &str) -> Self {
+        if key == Self::Broker.as_key() {
+            Self::Broker
+        } else {
+            Self::DirectMachine
+        }
     }
 }
 
@@ -884,6 +895,11 @@ pub fn parse_client_settings(
     {
         settings.keep_desk_private = enabled;
     }
+    settings.ntp_server = value
+        .get("ntp_server")
+        .and_then(serde_json::Value::as_str)
+        .filter(|server| arcen_telemetry::clock::is_valid_server(server))
+        .map(|server| server.trim().to_owned());
     if let Some(enabled) = value.get("canvas").and_then(serde_json::Value::as_bool) {
         settings.canvas = enabled;
     }
@@ -1330,6 +1346,9 @@ pub fn write_client_settings_into(
         "keep_desk_private".to_string(),
         settings.keep_desk_private.into(),
     );
+    if let Some(server) = &settings.ntp_server {
+        value.insert("ntp_server".to_string(), server.clone().into());
+    }
     value.insert("canvas".to_string(), settings.canvas.into());
     value.insert(
         "canvas_cache_mib".to_string(),

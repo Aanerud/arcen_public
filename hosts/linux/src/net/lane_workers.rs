@@ -1293,7 +1293,7 @@ pub(super) async fn bulk_lane_reader(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     //! Product-level lane isolation on a real QUIC loopback: the Linux
     //! Pier's own writers and readers against a Deck-side lane connection.
 
@@ -1391,17 +1391,22 @@ mod tests {
 
     const STEP: Duration = Duration::from_secs(5);
 
-    struct Pair {
+    pub(in crate::net) struct Pair {
         _server: quinn::Endpoint,
         _client: quinn::Endpoint,
-        pier: LaneConnection,
-        deck: LaneConnection,
+        pub(in crate::net) pier: LaneConnection,
+        pub(in crate::net) deck: LaneConnection,
         _pier_control: SessionLane,
         _deck_control: SessionLane,
     }
 
     async fn pair() -> Pair {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        pair_with(LaneRoleSet::BASE).await
+    }
+
+    /// An operator connection's lanes, the roles of `roles` granted.
+    pub(in crate::net) async fn pair_with(roles: LaneRoleSet) -> Pair {
+        arcen_transport::tls::install_default_provider();
         let certified =
             rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("certificate");
         let cert = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
@@ -1409,23 +1414,25 @@ mod tests {
             rustls::pki_types::PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der()),
         );
         let policy = arcen_transport::BoundedTransportPolicy::default();
-        let mut server_tls = rustls::ServerConfig::builder()
+        let mut server_tls = arcen_transport::tls::server_config_builder()
+            .expect("tls13 builder")
             .with_no_client_auth()
             .with_single_cert(vec![cert.clone()], key)
             .expect("server tls");
         server_tls.alpn_protocols = vec![b"arcen-lanes-test".to_vec()];
         let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(
-            quinn::crypto::rustls::QuicServerConfig::try_from(server_tls).expect("quic server"),
+            arcen_transport::quic::server_crypto(server_tls).expect("quic server"),
         ));
         server_config.transport_config(lane_transport_config_arc(&policy, LaneEndpoint::Pier));
         let mut roots = rustls::RootCertStore::empty();
         roots.add(cert).expect("root");
-        let mut client_tls = rustls::ClientConfig::builder()
+        let mut client_tls = arcen_transport::tls::client_config_builder()
+            .expect("tls13 builder")
             .with_root_certificates(roots)
             .with_no_client_auth();
         client_tls.alpn_protocols = vec![b"arcen-lanes-test".to_vec()];
         let mut client_config = quinn::ClientConfig::new(Arc::new(
-            quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).expect("quic client"),
+            arcen_transport::quic::client_crypto(client_tls).expect("quic client"),
         ));
         client_config.transport_config(lane_transport_config_arc(&policy, LaneEndpoint::Deck));
         let server = quinn::Endpoint::server(
@@ -1462,7 +1469,7 @@ mod tests {
         let grant = grant_attachment(
             &pier,
             arcen_transport::quic::next_attachment_generation(),
-            LaneRoleSet::BASE,
+            roles,
         )
         .expect("grant");
         accept_attachment(&deck, &grant).expect("accept grant");
@@ -1485,15 +1492,15 @@ mod tests {
         AudioControl::new(true, false, true, None, stream)
     }
 
-    struct Running {
-        writers: JoinHandle<SessionEndReason>,
-        video: Arc<FrameQueue>,
-        audio: Arc<AudioQueue>,
+    pub(in crate::net) struct Running {
+        pub(in crate::net) writers: JoinHandle<SessionEndReason>,
+        pub(in crate::net) video: Arc<FrameQueue>,
+        pub(in crate::net) audio: Arc<AudioQueue>,
         idr_rx: mpsc::UnboundedReceiver<()>,
         _control_tx: ControlSender,
     }
 
-    fn start_writers(pair: &Pair) -> Running {
+    pub(in crate::net) fn start_writers(pair: &Pair) -> Running {
         let (idr, idr_rx) = fake_idr();
         let video = Arc::new(FrameQueue::new(idr.clone()));
         let audio = Arc::new(AudioQueue::new());
@@ -1528,7 +1535,7 @@ mod tests {
         }
     }
 
-    fn audio_packet(sequence: u32) -> EncodedAudioPacket {
+    pub(in crate::net) fn audio_packet(sequence: u32) -> EncodedAudioPacket {
         EncodedAudioPacket {
             codec: AudioCodec::Pcm,
             payload: vec![u8::try_from(sequence % 251).unwrap_or(0); 640],
@@ -1536,7 +1543,7 @@ mod tests {
         }
     }
 
-    async fn next_frame(reader: &mut PeerLaneReader) -> Bytes {
+    pub(in crate::net) async fn next_frame(reader: &mut PeerLaneReader) -> Bytes {
         loop {
             match tokio::time::timeout(STEP, reader.next())
                 .await

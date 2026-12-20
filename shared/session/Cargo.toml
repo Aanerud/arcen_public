@@ -19,24 +19,51 @@ resume-registry = [
     "dep:arcen-protocol",
     "dep:arcen-transport",
     "dep:getrandom",
-    "dep:ring",
+    "dep:aws-lc-rs",
     "dep:zeroize",
+]
+
+# A Pier's status for the peers it paired with (`paired_status`, ADR 0033).
+paired-status = [
+    "dep:arcen-protocol",
+    "dep:arcen-transport",
+    "dep:getrandom",
+    "dep:serde_json",
+    "dep:zeroize",
+]
+
+# The portable share driver (`share_driver`, ADR 0037): the share hub, the
+# lane tap sink and the share connection server. Pulls in the QUIC adapter
+# and tokio; a Pier enables it, nothing else does.
+share-driver = [
+    "paired-status",
+    "dep:arcen-media",
+    "dep:bytes",
+    "dep:futures-util",
+    "dep:tokio",
+    "arcen-transport/quic",
 ]
 
 [dependencies]
 arcen-identity.workspace = true
+arcen-media = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["sink"], optional = true }
+tokio = { workspace = true, optional = true }
 arcen-protocol = { workspace = true, optional = true }
 arcen-telemetry.workspace = true
 arcen-transport = { workspace = true, optional = true }
 arcen-usb-bridge.workspace = true
 getrandom = { workspace = true, optional = true }
-ring = { workspace = true, optional = true }
+aws-lc-rs = { workspace = true, optional = true }
 serde.workspace = true
+serde_json = { workspace = true, optional = true }
 sha2.workspace = true
 subtle.workspace = true
 zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
+rcgen.workspace = true
 serde_json.workspace = true
 
 [lints]

@@ -324,6 +324,7 @@ mod tests {
             canvas: arcen_deck_core::canvas::CanvasRequest::Unavailable,
             account_switch: arcen_deck_core::account_switch::AccountSwitchMode::Off,
             usb_forward: arcen_deck_core::hid_devices::ForwardChoice::nothing(),
+            broker_route: None,
         }
     }
 

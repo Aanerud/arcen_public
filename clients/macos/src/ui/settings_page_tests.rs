@@ -305,6 +305,7 @@ fn home_scene_output(
         remember_username: &mut remember,
         connection_test: None,
         notice: &mut notice,
+        brokers: &arcen_deck_core::broker::BrokerSessions::new(),
     };
     let opening = match scene {
         HomeScene::Connect => Some(HomeAction::SelectConnection(0)),

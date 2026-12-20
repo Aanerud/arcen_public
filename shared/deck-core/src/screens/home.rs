@@ -149,6 +149,9 @@ pub struct HomeViewState<'a> {
     /// ([`show_pending_pen_notice`]), under the connection list until
     /// dismissed ([`super::profile::ProfileOutcome::home_notice`]).
     pub notice: &'a mut Option<HomeNotice>,
+    /// The brokers this Deck is signed in to: a broker's card shows its
+    /// machine list while one is held (ADR 0034).
+    pub brokers: &'a crate::broker::BrokerSessions,
 }
 
 /// A quiet line under Home's connection list saying what Export or Import
@@ -180,6 +183,7 @@ pub enum HomeAction {
     ImportProfile,
     /// Confirm a new-connection form.
     SaveNew {
+        kind: ConnectionKind,
         name: String,
         host: String,
         port: u16,
@@ -190,6 +194,7 @@ pub enum HomeAction {
     /// Confirm an edit-connection form.
     SaveEdit {
         index: usize,
+        kind: ConnectionKind,
         name: String,
         host: String,
         port: u16,
@@ -209,6 +214,8 @@ pub enum HomeAction {
     TestSaved(usize),
     /// A button in the connection test's report.
     ConnectionTest(super::connection_test::ConnectionTestAction),
+    /// Sign out of the broker saved with this id.
+    BrokerSignOut(String),
 }
 
 /// What the shell must do after [`apply_home_action`].
@@ -228,6 +235,9 @@ pub enum HomeEffect {
     ExportProfile(usize),
     /// Import a profile ([`super::profile::ProfileSharing::import`]).
     ImportProfile,
+    /// Close the connection to this saved broker and wipe its credentials
+    /// ([`crate::runtime::broker::BrokerController::sign_out`]).
+    BrokerSignOut(String),
 }
 
 /// The result of [`apply_home_action`]: the effect, the saved connections
@@ -262,6 +272,7 @@ pub fn apply_home_action(
             HomeOutcome::effect(HomeEffect::TestConnection { host, port })
         }
         HomeAction::ConnectionTest(panel) => HomeOutcome::effect(HomeEffect::ConnectionTest(panel)),
+        HomeAction::BrokerSignOut(id) => HomeOutcome::effect(HomeEffect::BrokerSignOut(id)),
         HomeAction::ExportProfile(index) => HomeOutcome::effect(HomeEffect::ExportProfile(index)),
         HomeAction::ImportProfile => HomeOutcome::effect(HomeEffect::ImportProfile),
         HomeAction::BeginAdd => {
@@ -326,6 +337,9 @@ pub fn apply_home_action(
                 match repository.delete_connection(&removed.id, &removed) {
                     Ok(store) => {
                         outcome.store = Some(store);
+                        if removed.kind == ConnectionKind::Broker {
+                            outcome.effect = HomeEffect::BrokerSignOut(removed.id.clone());
+                        }
                         outcome.status = Some(format!("Removed {}", removed.name));
                         // Clear selection if we deleted the selected one
                         if state.direct.saved_connection_id.as_deref() == Some(removed.id.as_str())
@@ -342,6 +356,7 @@ pub fn apply_home_action(
             outcome
         }
         HomeAction::SaveNew {
+            kind,
             name,
             host,
             port,
@@ -349,13 +364,9 @@ pub fn apply_home_action(
             overrides,
         } => {
             let mut outcome = HomeOutcome::effect(HomeEffect::None);
-            let port_num = if port == 0 {
-                ConnectionKind::DirectMachine.default_port()
-            } else {
-                port
-            };
+            let port_num = if port == 0 { kind.default_port() } else { port };
             let id = crate::config::new_saved_connection_id(
-                ConnectionKind::DirectMachine,
+                kind,
                 &host,
                 port_num,
                 true,
@@ -365,7 +376,7 @@ pub fn apply_home_action(
             );
             let connection = SavedConnectionSummary {
                 id: id.clone(),
-                kind: ConnectionKind::DirectMachine,
+                kind,
                 name: name.clone(),
                 host: host.clone(),
                 port: port_num,
@@ -404,6 +415,7 @@ pub fn apply_home_action(
         }
         HomeAction::SaveEdit {
             index,
+            kind,
             name,
             host,
             port,
@@ -417,6 +429,15 @@ pub fn apply_home_action(
                 updated.name.clone_from(&name);
                 updated.host = host;
                 updated.port = port_num;
+                updated.kind = kind;
+                // A list the broker gave belongs to the address it came from.
+                if original.kind == ConnectionKind::Broker
+                    && (updated.kind != original.kind
+                        || updated.host != original.host
+                        || updated.port != original.port)
+                {
+                    outcome.effect = HomeEffect::BrokerSignOut(original.id.clone());
+                }
                 updated.settings.remembered_username =
                     crate::config::validated_remembered_username(&username);
                 updated.settings.unknown.remove("remembered_username");
@@ -1524,6 +1545,9 @@ fn detail_connection(
     use super::theme;
     let mut action = None;
     let saved = state.saved_connections[idx].clone();
+    if saved.kind == ConnectionKind::Broker {
+        return detail_broker(ui, state, idx);
+    }
     let colours = theme::colours(ui);
     // A resume that asked for a password keeps it asked for.
     let asked = state
@@ -1584,6 +1608,85 @@ fn detail_connection(
     action
 }
 
+/// A saved broker's card: the sign-in form, then, once the broker has
+/// answered, its machine list (ADR 0034). Both are the machine card's own
+/// shape: the heading, Username and Password, one primary button.
+fn detail_broker(
+    ui: &mut egui::Ui,
+    state: &mut HomeViewState<'_>,
+    idx: usize,
+) -> Option<HomeAction> {
+    use super::theme;
+    let mut action = None;
+    let saved = state.saved_connections[idx].clone();
+    detail_column(ui, "detail_scroll", 24.0, |ui| {
+        let address = display_address(ui.ctx(), &saved.host, saved.port);
+        machine_heading(ui, &saved.name, &address, None, saved.use_tls);
+        if let Some(panel) = test_report(ui, state.connection_test) {
+            action = Some(HomeAction::ConnectionTest(panel));
+        }
+        ui.add_space(theme::GROUP_GAP);
+
+        if let Some((machines, offline)) = state.brokers.listing(&saved.id) {
+            let width = control_width(ui);
+            let chosen = match super::broker::render(ui, machines, offline, width) {
+                Some(super::broker::BrokerListAction::Open(machine)) => state
+                    .brokers
+                    .machine_draft(&saved, &machine)
+                    .map(HomeAction::Connect),
+                Some(super::broker::BrokerListAction::SignOut) => {
+                    Some(HomeAction::BrokerSignOut(saved.id.clone()))
+                }
+                None => None,
+            };
+            if chosen.is_some() {
+                action = chosen;
+            }
+            // Opening a machine can fail on that machine's own sign-in: its
+            // words sit under the list, where the user is looking.
+            if let Some(feedback) = state
+                .sign_in
+                .feedback()
+                .filter(|feedback| feedback.connection_id.as_deref() == Some(saved.id.as_str()))
+            {
+                field_problem(ui, &feedback.message, control_width(ui));
+            }
+            return;
+        }
+
+        let returned = credentials(ui, state, Some(&saved.id), (true, true));
+        if let Some(words) = state.brokers.refusal(&saved.id) {
+            field_problem(ui, words, control_width(ui));
+        }
+        ui.add_space(theme::GROUP_GAP);
+        if state.brokers.is_signing_in(&saved.id) {
+            ui.vertical_centered(|ui| {
+                ui.label(
+                    egui::RichText::new(SIGNING_IN)
+                        .color(theme::colours(ui).text2)
+                        .size(theme::TEXT_BODY),
+                );
+            });
+        } else if super::widgets::primary_button(ui, "Connect", control_width(ui)).clicked()
+            || returned
+        {
+            action = Some(HomeAction::Connect(card_draft(state.direct, &saved)));
+        }
+        ui.add_space(theme::CONNECT_TO_OPTIONS);
+        let _ = quiet_option(ui, state.remember_username, "Remember username");
+        ui.add_space(theme::CONNECT_TO_OPTIONS);
+        ui.vertical_centered(|ui| {
+            if super::widgets::text_button(ui, "Edit", false).clicked() {
+                action = Some(HomeAction::Edit(idx));
+            }
+        });
+    });
+    action
+}
+
+/// Under a broker's form while the broker is being asked.
+pub const SIGNING_IN: &str = "Signing in\u{2026}";
+
 // ── Add / Edit form ───────────────────────────────────────────────────────────
 
 /// What the connection form keeps between frames (in egui's memory, gone
@@ -1593,6 +1696,8 @@ fn detail_connection(
 struct FormMemory {
     form: Option<usize>,
     attempted: bool,
+    /// The address lists machines after sign-in (a broker).
+    broker: bool,
 }
 
 fn form_memory_id() -> egui::Id {
@@ -1662,7 +1767,11 @@ fn connection_form(
         .unwrap_or(FormMemory {
             form: editing_index,
             attempted: false,
+            broker: editing_index
+                .and_then(|index| state.saved_connections.get(index))
+                .is_some_and(|saved| saved.kind == ConnectionKind::Broker),
         });
+    let mut broker = memory.broker;
     let address = parse_address(state.form_host);
     let username_ok =
         state.form_username.trim().is_empty() || validate_username(state.form_username).is_some();
@@ -1720,6 +1829,8 @@ fn connection_form(
             if !username_ok {
                 field_problem(ui, USERNAME_INVALID, column);
             }
+            ui.add_space(theme::FIELD_TO_LABEL);
+            let _ = quiet_option(ui, &mut broker, BROKER_OPTION);
         };
         let machine = |ui: &mut egui::Ui,
                        overrides: &mut crate::overrides::ConnectionOverrides,
@@ -1843,9 +1954,15 @@ fn connection_form(
                 };
                 let username = state.form_username.trim().to_owned();
                 let overrides = *state.form_overrides;
+                let kind = if broker {
+                    ConnectionKind::Broker
+                } else {
+                    ConnectionKind::DirectMachine
+                };
                 action = Some(if let Some(index) = editing_index {
                     HomeAction::SaveEdit {
                         index,
+                        kind,
                         name,
                         host: host.clone(),
                         port: *port,
@@ -1854,6 +1971,7 @@ fn connection_form(
                     }
                 } else {
                     HomeAction::SaveNew {
+                        kind,
                         name,
                         host: host.clone(),
                         port: *port,
@@ -1884,9 +2002,13 @@ fn connection_form(
     if action.is_none() && escape_cancels {
         action = Some(HomeAction::CancelForm);
     }
+    memory.broker = broker;
     ui.data_mut(|data| data.insert_temp(form_memory_id(), memory));
     action
 }
+
+/// The form's option that makes the connection a broker.
+pub const BROKER_OPTION: &str = "This address lists machines after sign-in";
 
 /// The form's right column's title.
 pub const ON_THIS_MACHINE: &str = "On this machine";
@@ -2415,6 +2537,7 @@ mod tests {
         sign_in: SignInState,
         overlay_open: bool,
         notice: Option<HomeNotice>,
+        brokers: crate::broker::BrokerSessions,
     }
 
     impl HomeFixture {
@@ -2431,6 +2554,7 @@ mod tests {
                 sign_in: SignInState::default(),
                 overlay_open: false,
                 notice: None,
+                brokers: crate::broker::BrokerSessions::new(),
             }
         }
 
@@ -2456,6 +2580,7 @@ mod tests {
                 remember_username: &mut self.remember,
                 connection_test: None,
                 notice: &mut self.notice,
+                brokers: &self.brokers,
             }
         }
 
@@ -2687,6 +2812,7 @@ mod tests {
             &mut home.state(),
             HomeAction::SaveEdit {
                 index: 0,
+                kind: ConnectionKind::DirectMachine,
                 name: "Studio".to_owned(),
                 host: "203.0.113.50".to_owned(),
                 port: 18444,
@@ -3243,6 +3369,115 @@ mod tests {
             Some("Enter your password to connect.")
         );
         assert_eq!(home.sign_in.take_focus(), Some(SignInField::Password));
+    }
+
+    fn listed_broker() -> HomeFixture {
+        use arcen_protocol::broker::{BrokerMachine, BrokerMachineStatus};
+        let machine = |id: &str, status| BrokerMachine {
+            id: id.to_owned(),
+            name: format!("Desk {id}"),
+            server_name: format!("pier-{id}.example.internal"),
+            status,
+        };
+        let mut home = HomeFixture::new();
+        home.saved[0].kind = ConnectionKind::Broker;
+        "Office".clone_into(&mut home.saved[0].name);
+        home.brokers.begin_sign_in("studio", "alice", "secret");
+        home.brokers.apply(
+            "studio",
+            crate::broker::BrokerNews::Machines(vec![
+                machine("a", BrokerMachineStatus::Ready),
+                machine("b", BrokerMachineStatus::InUse),
+                machine("c", BrokerMachineStatus::Unreachable),
+            ]),
+        );
+        let _ = home.apply(HomeAction::SelectConnection(0));
+        home
+    }
+
+    #[test]
+    fn a_signed_in_broker_lists_its_machines_and_connects_the_one_chosen() {
+        let mut home = listed_broker();
+        let ctx = egui::Context::default();
+        let _ = home_frame(&ctx, &mut home, Vec::new());
+        let (shown, _) = home_frame(&ctx, &mut home, Vec::new());
+        let words: Vec<&str> = shown.iter().map(|(text, _)| text.as_str()).collect();
+        for expected in [
+            "Office",
+            "Desk a",
+            "Ready",
+            "Desk b",
+            "In use",
+            "Desk c",
+            "Unreachable",
+            "Sign out",
+        ] {
+            assert!(words.contains(&expected), "{expected} in {words:?}");
+        }
+        // No sign-in form while the list shows.
+        assert!(!words.contains(&"Password"), "{words:?}");
+
+        let mut connects: Vec<egui::Pos2> = shown
+            .iter()
+            .filter(|(text, _)| text == "Connect")
+            .map(|(_, at)| *at)
+            .collect();
+        connects.sort_by(|a, b| a.y.total_cmp(&b.y));
+        assert_eq!(connects.len(), 3);
+        // The first row's Connect (a ready machine) opens it, signing in with
+        // the broker's own credentials; the unreachable one does nothing.
+        let mut opened = None;
+        for (row, expect) in [(0, true), (1, true), (2, false)] {
+            let mut action = None;
+            for events in click_at(connects[row]).into_iter().map(|event| vec![event]) {
+                let (_, taken) = home_frame(&ctx, &mut home, events);
+                action = action.or(taken);
+            }
+            match (expect, action) {
+                (true, Some(HomeAction::Connect(draft))) => {
+                    if row == 0 {
+                        opened = Some(draft);
+                    }
+                }
+                (false, None) => {}
+                (_, other) => panic!("row {row}: {other:?}"),
+            }
+        }
+        let draft = opened.unwrap();
+        assert_eq!(draft.host, "pier-a.example.internal");
+        assert_eq!(
+            draft.via.as_ref().map(|route| route.host.as_str()),
+            Some("203.0.113.10")
+        );
+        assert_eq!(
+            (draft.username.as_str(), draft.password.as_str()),
+            ("alice", "secret")
+        );
+        let outcome = home.apply(HomeAction::Connect(draft));
+        assert!(matches!(outcome.effect, HomeEffect::Connect(_)));
+    }
+
+    #[test]
+    fn a_broker_card_signs_in_with_the_machine_form_and_signing_out_is_the_shells() {
+        let mut home = HomeFixture::new();
+        home.saved[0].kind = ConnectionKind::Broker;
+        let _ = home.apply(HomeAction::SelectConnection(0));
+        home.direct.username = "alice".to_owned();
+        home.direct.password = "secret".to_owned();
+        let words = home.texts();
+        for expected in ["Username", "Password", "Connect"] {
+            assert!(words.iter().any(|text| text == expected), "{words:?}");
+        }
+        let ctx = egui::Context::default();
+        let (shown, _) = home_frame(&ctx, &mut home, Vec::new());
+        assert!(!shown.iter().any(|(text, _)| text == "Sign out"));
+        let outcome = home.apply(HomeAction::Connect(ConnectionDraft::new(
+            ConnectionKind::Broker,
+        )));
+        // Nothing is dialled without a username and password.
+        assert!(matches!(outcome.effect, HomeEffect::None));
+        let outcome = home.apply(HomeAction::BrokerSignOut("studio".to_owned()));
+        assert!(matches!(outcome.effect, HomeEffect::BrokerSignOut(id) if id == "studio"));
     }
 
     #[test]

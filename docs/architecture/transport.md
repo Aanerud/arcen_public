@@ -37,6 +37,10 @@ connection; the single ordered stream they describe is the layout releases
 before protocol v5 used, and the one a current Pier refuses.
 
 - Pier and Deck negotiate TLS 1.3 with ALPN `arcen-quic-v1` over Quinn.
+- Every connection uses the key exchange X25519MLKEM768 and one of the two
+  256-bit suites, from the one provider `arcen_transport::tls::crypto_provider()`
+  ([ADR 0032](../adr/0032-post-quantum-key-exchange.md)). There is no classical
+  fallback; a peer from 0.24.x or earlier is refused in the handshake.
 - Both Piers use the shared reloadable certificate resolver. Deck reuses
   system/private-CA validation, certificate/SPKI pins, session-only TOFU, and
   the double-gated insecure development verifier.
@@ -88,12 +92,14 @@ gains.
 The richer adapter remains feature-gated and tested. Default dependency-tree
 CI proves Quinn/Tokio are absent from the normal `arcen-transport` graph.
 
-1. Build your own `rustls::ServerConfig` / `rustls::ClientConfig` — your
+1. Build your own `rustls::ServerConfig` / `rustls::ClientConfig` on
+   `tls::server_config_builder()` / `tls::client_config_builder()` — your
    certificates, private keys, ALPN protocols, and certificate verifier. This
    crate never supplies a default verifier and never ships a "skip
    verification" helper.
 2. Wrap that into `quinn::ServerConfig` / `quinn::ClientConfig` via
-   `quinn::crypto::rustls::QuicServerConfig`/`QuicClientConfig`, and attach
+   `quic::server_crypto` / `quic::client_crypto` (they give Quinn the Initial
+   suite the provider no longer lists), and attach
    `quic::recommended_transport_config_arc(&policy)` (or your own
    `quinn::TransportConfig` with at least one concurrent bidirectional stream
    and one concurrent unidirectional stream per direction).

@@ -2680,6 +2680,16 @@ pub(crate) async fn session_state(session_id: &str) -> SessionState {
     session_state_from(&SYSTEM_LOGIND, session_id).await
 }
 
+/// Whether logind says the desktop session `session_id` is locked
+/// (`LockedHint`, which an X11 and a Wayland desktop both set when they lock
+/// the screen, the session itself going on); `None` when logind does not
+/// answer. One `loginctl` call.
+pub(crate) async fn session_locked(session_id: &str) -> Option<bool> {
+    session_fact_from(&SYSTEM_LOGIND, session_id)
+        .await
+        .map(|fact| fact.locked)
+}
+
 async fn session_state_from(logind: &Logind<'_>, session_id: &str) -> SessionState {
     match session_presence_from(logind, session_id).await {
         SessionState::Known { fact, .. } if fact.origin() == model::ConsoleOrigin::Arcen => {

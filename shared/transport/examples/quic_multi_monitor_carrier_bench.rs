@@ -214,7 +214,7 @@ fn generate_ephemeral_identity() -> EphemeralIdentity {
 }
 
 fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    arcen_transport::tls::crypto_provider()
 }
 
 fn build_server_config(
@@ -242,8 +242,8 @@ fn build_server_config(
         .expect("server rustls config");
     rustls_config.alpn_protocols = vec![ALPN.to_vec()];
 
-    let quic_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(rustls_config)
-        .expect("quic server crypto config");
+    let quic_crypto =
+        arcen_transport::quic::server_crypto(rustls_config).expect("quic server crypto config");
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(quic_crypto));
     config.transport_config(transport_config(policy));
     config
@@ -271,8 +271,8 @@ fn build_client_config(
         .expect("client rustls config");
     rustls_config.alpn_protocols = vec![ALPN.to_vec()];
 
-    let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(rustls_config)
-        .expect("quic client crypto config");
+    let quic_crypto =
+        arcen_transport::quic::client_crypto(rustls_config).expect("quic client crypto config");
     let mut config = quinn::ClientConfig::new(Arc::new(quic_crypto));
     config.transport_config(transport_config(policy));
     config

@@ -488,6 +488,7 @@ fn show(args: &[String]) -> Result<bool, String> {
         // A tool that cannot answer keeps the host's refusal.
         account_switch: arcen_deck_core::account_switch::AccountSwitchMode::Off,
         usb_forward: arcen_deck_core::hid_devices::ForwardChoice::nothing(),
+        broker_route: None,
     };
     let mut auth = Some(AuthSubmission { username, password });
     let requested_video = arcen_deck_core::connect_plan::profile_video(&options.profile);

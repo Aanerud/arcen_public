@@ -23,6 +23,9 @@ pub struct ConnectionDraft {
     #[cfg(feature = "runtime")]
     pub tls_trust: Option<crate::runtime::tls::TlsTrustConfig>,
     pub auto_reconnect: bool,
+    /// Set when a broker lists the machine this draft opens: the broker's
+    /// address is dialled, `host` is the TLS server name (ADR 0034).
+    pub via: Option<Box<crate::broker::BrokerRoute>>,
 }
 
 #[allow(
@@ -42,7 +45,10 @@ impl std::fmt::Debug for ConnectionDraft {
             .field("use_tls", &self.use_tls);
         #[cfg(feature = "runtime")]
         debug.field("tls_trust", &self.tls_trust);
-        debug.field("auto_reconnect", &self.auto_reconnect).finish()
+        debug
+            .field("via", &self.via)
+            .field("auto_reconnect", &self.auto_reconnect)
+            .finish()
     }
 }
 
@@ -67,6 +73,7 @@ impl ConnectionDraft {
             #[cfg(feature = "runtime")]
             tls_trust: None,
             auto_reconnect: true,
+            via: None,
         }
     }
 

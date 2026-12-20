@@ -45,7 +45,56 @@ pub struct PierConfig<P> {
     /// What the desk shows and accepts while a Deck is attached.
     #[serde(default)]
     pub privacy: PrivacyConfig,
+    /// Where this Pier's clock is checked, so frame times can be compared
+    /// with a Deck's (ADR 0035). Absent: nothing changes.
+    #[serde(default)]
+    pub time: TimeConfig,
+    /// Whether a Deck user may share a display through the paired broker
+    /// (`sharing`, ADR 0037). Absent: allowed.
+    #[serde(default)]
+    pub sharing: SharingPolicy,
     pub platform: P,
+}
+
+/// The administrator's `sharing` key (ADR 0037): whether a Deck user in a
+/// session through the paired broker may share a display. `blocked` shows the
+/// Deck's Share button disabled with a reason and ends every live share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SharingPolicy {
+    #[default]
+    Allowed,
+    Blocked,
+}
+
+/// Clock policy (`time`).
+///
+/// `time.ntp_server` names the NTP server this Pier's operating-system clock
+/// is checked against. The Pier never sets the clock: it asks the server what
+/// time it is, compares that with its own clock, and states in its hello
+/// whether the two agree. A Deck that checks against the same server can then
+/// show an encoder-output-to-decode latency estimate. Absent, nothing is checked and no frame
+/// carries a time.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TimeConfig {
+    /// `time.ntp_server`: a host name or address, with an optional port.
+    #[serde(deserialize_with = "valid_ntp_server")]
+    pub ntp_server: Option<String>,
+}
+
+fn valid_ntp_server<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    match Option::<String>::deserialize(deserializer)? {
+        Some(server) if !arcen_telemetry::clock::is_valid_server(&server) => {
+            Err(serde::de::Error::custom(
+                "time.ntp_server must be a host name or address of at most 255 characters, \
+                 without spaces",
+            ))
+        }
+        other => Ok(other.map(|server| server.trim().to_owned())),
+    }
 }
 
 /// Multi-monitor policy every Pier reads (`multi_monitor`). Each key is
@@ -1103,6 +1152,31 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<PierConfig<TestPlatform>>(document).is_err());
         }
+    }
+
+    #[test]
+    fn time_ntp_server_is_optional_and_must_name_a_server() {
+        let base = r#""audio":{"enabled":false,"compressed":false},
+            "microphone_input":{"enabled":false},"platform":{"name":"test"}"#;
+        let parse = |time: &str| {
+            serde_json::from_str::<PierConfig<TestPlatform>>(&format!("{{{time}{base}}}"))
+        };
+        assert_eq!(parse("").expect("without time").time.ntp_server, None);
+        assert_eq!(
+            parse(r#""time":{"ntp_server":" time.example.internal "},"#)
+                .expect("a named server")
+                .time
+                .ntp_server
+                .as_deref(),
+            Some("time.example.internal")
+        );
+        for bad in [r#""""#, r#""two words""#, "5"] {
+            assert!(
+                parse(&format!(r#""time":{{"ntp_server":{bad}}},"#)).is_err(),
+                "{bad}"
+            );
+        }
+        assert!(parse(r#""time":{"server":"x"},"#).is_err());
     }
 
     #[test]

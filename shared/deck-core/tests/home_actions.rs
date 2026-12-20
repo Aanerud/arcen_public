@@ -70,6 +70,7 @@ fn apply(
         remember_username: &mut form.remember,
         connection_test: None,
         notice: &mut form.notice,
+        brokers: &arcen_deck_core::broker::BrokerSessions::new(),
     };
     let outcome = apply_home_action(&mut state, action, repository, SecurityMode::Medium);
     if let Some(store) = outcome.store {
@@ -98,6 +99,7 @@ fn saving_a_new_connection_drops_another_connection_s_sign_in_error() {
         &mut saved,
         &repository,
         HomeAction::SaveNew {
+            kind: ConnectionKind::DirectMachine,
             name: "Unreachable test".to_owned(),
             host: "203.0.113.10".to_owned(),
             port: 18444,
@@ -137,6 +139,7 @@ fn a_saved_connection_is_selected_and_deleting_it_clears_the_selection() {
         &mut saved,
         &repository,
         HomeAction::SaveNew {
+            kind: ConnectionKind::DirectMachine,
             name: "Studio".to_owned(),
             host: "203.0.113.82".to_owned(),
             port: 0,
@@ -192,6 +195,7 @@ fn use_app_defaults_hands_every_own_setting_back_and_persists() {
         &mut saved,
         &repository,
         HomeAction::SaveNew {
+            kind: ConnectionKind::DirectMachine,
             name: "Z8".to_owned(),
             host: "203.0.113.100".to_owned(),
             port: 18444,
@@ -253,4 +257,68 @@ fn connect_and_test_are_left_to_the_shell() {
         },
     );
     assert!(matches!(effect, HomeEffect::TestConnection { .. }));
+}
+
+#[test]
+fn a_broker_is_saved_as_a_broker_and_changing_its_address_or_deleting_it_signs_out() {
+    let dir = ScratchDir::new("broker-kind");
+    let repository = ClientConfigRepository::at(dir.0.clone());
+    let mut form = Form::default();
+    let mut direct = ConnectionDraft::new(ConnectionKind::DirectMachine);
+    let mut saved = Vec::new();
+    let save = |kind, host: &str| HomeAction::SaveNew {
+        kind,
+        name: "Office".to_owned(),
+        host: host.to_owned(),
+        port: 0,
+        username: String::new(),
+        overrides: ConnectionOverrides::default(),
+    };
+    apply(
+        &mut form,
+        &mut direct,
+        &mut saved,
+        &repository,
+        save(ConnectionKind::Broker, "broker.example.internal"),
+    );
+    assert_eq!(saved[0].kind, ConnectionKind::Broker);
+    assert_eq!(saved[0].port, 18444);
+    let id = saved[0].id.clone();
+
+    let edit = |host: &str| HomeAction::SaveEdit {
+        index: 0,
+        kind: ConnectionKind::Broker,
+        name: "Office".to_owned(),
+        host: host.to_owned(),
+        port: 18444,
+        username: String::new(),
+        overrides: ConnectionOverrides::default(),
+    };
+    let (effect, _) = apply(
+        &mut form,
+        &mut direct,
+        &mut saved,
+        &repository,
+        edit("broker.example.internal"),
+    );
+    assert!(
+        matches!(effect, HomeEffect::None),
+        "same address keeps the list"
+    );
+    let (effect, _) = apply(
+        &mut form,
+        &mut direct,
+        &mut saved,
+        &repository,
+        edit("other.example.internal"),
+    );
+    assert!(matches!(effect, HomeEffect::BrokerSignOut(ref out) if *out == id));
+    let (effect, _) = apply(
+        &mut form,
+        &mut direct,
+        &mut saved,
+        &repository,
+        HomeAction::Delete(0),
+    );
+    assert!(matches!(effect, HomeEffect::BrokerSignOut(ref out) if *out == id));
 }

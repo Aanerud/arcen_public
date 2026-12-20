@@ -64,6 +64,7 @@ Pier clone count.
 | F2 | Native-event excerpt budget | #633 F2 | Linux and Windows Piers | `arcen_observability::event_excerpt` | Shared/Architecture; Linux Host, Windows Host | measured: both readers (#663); pair −14 | Shared byte and count metadata only once a common consumer exists; live proof in #708 | Boundary tests |
 | F3 | Pier TLS lifecycle forwarding | #633 F3 | Linux and Windows Piers | `arcen_transport::HostTlsMaterial` used directly | Release/Security, Shared/Architecture; host owners | measured: both Piers (#687); pair −11 | Share forwarding with the macOS Pier only if its worker benefits, not its scheduling; live proof in #708 | Material and reload tests |
 | G | Match My Layout's Separate Spaces preflight | #633 G | macOS Deck | Retained: PD-053 | macOS Client; Shared/Architecture | retained | Revisit only for an equivalent precondition on another OS | macOS Deck topology tests |
+| P | Pairing on first sign-in: `via_broker`, proof of the broker's key, pending entries, one Pier one broker | #1051 | Piers, Decks | `arcen_protocol` (+ `WIRE.md`), `arcen_session::paired_status`, `arcen_deck_core` broker runtime | Shared/Architecture; host and Deck owners | candidate (needs an ADR and an earned-difference record) | The ADR; each Pier adds only storage and wiring (ADR 0033) | Session tests: no trust without proof, second broker refused, expiry, `revoke-all` |
 
 Status reviewed at version 0.23.2. Each lane updates its rows as its PRs
 merge.

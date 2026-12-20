@@ -28,6 +28,9 @@ pub enum MenuCommand {
     /// Show/hide the lossless-tile debug view.
     ToggleLosslessTiles,
     Disconnect,
+    /// Connection ▸ Share Display…: opens the picker of displays to share
+    /// through the paired broker ([`crate::share`]).
+    ShareDisplay,
     /// Release Stuck Keys: every key and button held on the host, and the
     /// pointer lock (what F9 did before it went to the host).
     ReleaseModifiers,
@@ -91,6 +94,7 @@ impl MenuCommand {
                 DeckPlatform::Pc => "Connection Health (not on Windows yet)",
             },
             Self::ToggleStreamStats => "Stream Statistics",
+            Self::ShareDisplay => "Share Display…",
             Self::ToggleLosslessTiles => "Lossless Tile View",
             Self::ReleaseModifiers => "Release Stuck Keys",
             Self::SendKey(key) => key.title(),
@@ -181,6 +185,9 @@ pub enum MenuEntry {
     /// The session's devices, one box each
     /// ([`crate::session_devices::DevicesMenu`]), filled in by the shell.
     Devices,
+    /// Share Display…, which the shell shows, greys or leaves out from the
+    /// session's [`crate::share::ShareButton`].
+    Share,
 }
 
 impl MenuEntry {
@@ -189,7 +196,7 @@ impl MenuEntry {
     pub fn commands(self) -> Vec<MenuCommand> {
         match self {
             Self::Command(command) => vec![command],
-            Self::Separator | Self::Devices => Vec::new(),
+            Self::Separator | Self::Devices | Self::Share => Vec::new(),
             Self::Submenu { commands, .. } => commands.to_vec(),
         }
     }
@@ -209,7 +216,11 @@ pub fn deck_menus(platform: DeckPlatform, dev_tools: bool) -> Vec<Menu> {
     use MenuCommand as C;
     use MenuEntry::{Command, Separator};
     let pc = platform == DeckPlatform::Pc;
-    let mut connection = vec![Command(C::Disconnect), Command(C::ReleaseModifiers)];
+    let mut connection = vec![
+        Command(C::Disconnect),
+        MenuEntry::Share,
+        Command(C::ReleaseModifiers),
+    ];
     if pc {
         connection.push(Command(C::SendSecureAttention));
     }
@@ -335,6 +346,36 @@ pub fn render_devices_menu(
         }
     }
     chosen
+}
+
+/// Draws Share Display… in an egui menu: nothing when sharing is not on
+/// offer, a disabled line with the reason when it is blocked, the command
+/// when it is offered. Returns the command chosen.
+pub fn render_share_menu(
+    ui: &mut egui::Ui,
+    platform: DeckPlatform,
+    share: &crate::share::ShareButton,
+    enabled: &impl Fn(MenuCommand) -> bool,
+) -> Option<MenuCommand> {
+    match share {
+        crate::share::ShareButton::Hidden => None,
+        crate::share::ShareButton::Blocked { reason } => {
+            let colours = super::theme::colours(ui);
+            ui.add_enabled(
+                false,
+                egui::Button::new(MenuCommand::ShareDisplay.title(platform)),
+            );
+            ui.label(
+                egui::RichText::new(reason)
+                    .size(super::theme::TEXT_LABEL)
+                    .color(colours.text2),
+            );
+            None
+        }
+        crate::share::ShareButton::Offered => {
+            bar_command(ui, platform, MenuCommand::ShareDisplay, enabled)
+        }
+    }
 }
 
 /// How long the quit chord (⌘Q on a Mac, Alt+F4 on a PC) must be held in
@@ -467,6 +508,7 @@ pub fn render_connection_bar(
     title: &str,
     pinned: bool,
     devices: Option<&crate::session_devices::DevicesMenu>,
+    share: &crate::share::ShareButton,
     enabled: impl Fn(MenuCommand) -> bool,
 ) -> ConnectionBarPass {
     let id = egui::Id::new(CONNECTION_BAR_ID);
@@ -503,6 +545,13 @@ pub fn render_connection_bar(
                                         }
                                         MenuEntry::Devices => {
                                             if let Some(command) = render_devices_menu(ui, devices)
+                                            {
+                                                chosen = Some(command);
+                                            }
+                                        }
+                                        MenuEntry::Share => {
+                                            if let Some(command) =
+                                                render_share_menu(ui, platform, share, &enabled)
                                             {
                                                 chosen = Some(command);
                                             }
@@ -586,6 +635,7 @@ mod tests {
                         MenuEntry::Command(command) => command.title(platform),
                         MenuEntry::Separator => "-",
                         MenuEntry::Devices => "(devices)",
+                        MenuEntry::Share => "(share)",
                         MenuEntry::Submenu { title, .. } => title,
                     })
                     .collect();
@@ -603,6 +653,7 @@ mod tests {
                     "Connection",
                     vec![
                         "Disconnect",
+                        "(share)",
                         "Release Stuck Keys",
                         "Keyboard: Host or This Computer",
                         "Send Key",
@@ -680,6 +731,7 @@ mod tests {
             pc[0].1,
             vec![
                 "Disconnect",
+                "(share)",
                 "Release Stuck Keys",
                 "Send Ctrl+Alt+Del",
                 "Keyboard: Host or This Computer",
@@ -717,10 +769,15 @@ mod tests {
                 input.events.push(egui::Event::PointerMoved(at));
             }
             let output = ctx.run_ui(input, |ui| {
-                pass =
-                    render_connection_bar(ui.ctx(), DeckPlatform::Pc, "pier", pinned, None, |_| {
-                        true
-                    });
+                pass = render_connection_bar(
+                    ui.ctx(),
+                    DeckPlatform::Pc,
+                    "pier",
+                    pinned,
+                    None,
+                    &crate::share::ShareButton::Hidden,
+                    |_| true,
+                );
             });
             if pass.area.is_none() {
                 // Fullscreen is pixel-perfect: nothing at all is drawn.

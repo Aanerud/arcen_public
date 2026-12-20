@@ -15,7 +15,7 @@ use arcen_media::clipboard::{
     ClipboardContent, ClipboardDirection, ClipboardPolicy, HARD_MAX_CLIPBOARD_BYTES,
 };
 use arcen_protocol::messages::{InitialVideoRequestMsg, VideoSelectionIntent};
-use arcen_transport::tls::{CertificateTimePolicy, RingCipherSuite, TlsPosture, TlsVersionFloor};
+use arcen_transport::tls::{CertificateTimePolicy, TlsCipherSuite, TlsPosture, TlsVersionFloor};
 
 use crate::display::topology::{HeadCapability, HeadInventory};
 use crate::media::capenc::{parse_encoder_selection, CapencConfig, EncoderSelection};
@@ -401,6 +401,9 @@ pub struct Config {
     /// `privacy.desk`: a joined console's desk is private while a Deck is
     /// attached unless the administrator turned it off.
     pub desk_privacy: arcen_session::console_session::desk_privacy::DeskPrivacyPolicy,
+    /// `sharing` (ADR 0037): whether a Deck user may share a display through
+    /// the paired broker.
+    pub sharing: arcen_session::share_registry::SharingPolicy,
     /// `multi_monitor_v1` advertisement gate. Defaults to advertised when
     /// startup NVIDIA-head discovery succeeds; `advertise_enabled: false`
     /// remains the administrator off switch.
@@ -1781,6 +1784,7 @@ impl Default for Config {
             deskside: crate::deskside::LinuxDesksideConfig::default(),
             desk_privacy: arcen_session::console_session::desk_privacy::DeskPrivacyPolicy::default(
             ),
+            sharing: arcen_session::share_registry::SharingPolicy::default(),
             multi_monitor: crate::config::LinuxMultiMonitorConfig::default(),
             multi_monitor_policy: arcen_session::operator_policy::MultiMonitorPolicy::defaults(
                 linux_pier(),
@@ -1829,7 +1833,7 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
         .unwrap_or_else(|| cfg.tls_posture.version_floor());
     let disabled_overrides = flag_values(args, "--tls-disabled-cipher-suite")?;
     let disabled_suites = if disabled_overrides.is_empty() {
-        RingCipherSuite::ALL
+        TlsCipherSuite::ALL
             .iter()
             .copied()
             .filter(|suite| !cfg.tls_posture.enabled_suites().contains(suite))
@@ -1839,7 +1843,7 @@ pub fn parse(args: &[String]) -> Result<Config, String> {
             .into_iter()
             .map(|value| {
                 value
-                    .parse::<RingCipherSuite>()
+                    .parse::<TlsCipherSuite>()
                     .map_err(|_| format!("unsupported --tls-disabled-cipher-suite: {value}"))
             })
             .collect::<Result<Vec<_>, _>>()?
@@ -2419,7 +2423,7 @@ fn apply_file_config(cfg: &mut Config, file: crate::config::PierFileConfig) -> R
         .into_iter()
         .map(|value| {
             value
-                .parse::<RingCipherSuite>()
+                .parse::<TlsCipherSuite>()
                 .map_err(|_| format!("Pier config tls.disabled_cipher_suites contains {value:?}"))
         })
         .collect::<Result<Vec<_>, _>>()?;
@@ -2555,6 +2559,8 @@ fn apply_file_config(cfg: &mut Config, file: crate::config::PierFileConfig) -> R
     }
     cfg.usb_passthrough = file.usb.passthrough();
     cfg.desk_privacy = file.privacy.desk_policy();
+    cfg.sharing = file.sharing;
+    arcen_telemetry::clock::start_process_watcher(file.time.ntp_server.as_deref());
     // `LoggingConfig::deserialize` already validated the canonical/legacy
     // fields; `resolved_profile` is called here only as defense-in-depth so
     // a manually constructed conflict fails fast with a clear message.
@@ -4893,7 +4899,7 @@ mod tests {
         );
         assert!(!c.tls_enabled(), "material remains operator-supplied");
         assert_eq!(c.tls_posture.version_floor(), TlsVersionFloor::default());
-        assert_eq!(c.tls_posture.enabled_suites(), RingCipherSuite::ALL);
+        assert_eq!(c.tls_posture.enabled_suites(), TlsCipherSuite::ALL);
         assert_eq!(c.tls_time_policy.warning_window_secs, 30 * 24 * 60 * 60);
         assert!(c.tls_expected_sans.is_empty());
         assert_eq!(

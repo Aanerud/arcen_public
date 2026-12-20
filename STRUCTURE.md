@@ -76,18 +76,18 @@ them. Nothing in them is ever committed or published.
 
 | Crate | Owns |
 | --- | --- |
-| `protocol` (`arcen-protocol`) | The wire format; `WIRE.md` documents every message. |
-| `transport` (`arcen-transport`) | QUIC and TLS: certificate lifecycle, validation, pinning. The QUIC runtime is an optional feature. |
+| `protocol` (`arcen-protocol`) | The wire format; `WIRE.md` documents every message, including the broker messages and the clock claim. |
+| `transport` (`arcen-transport`) | QUIC and TLS: certificate lifecycle, validation, pinning, and the one crypto provider (`tls::crypto_provider`, post-quantum key exchange). The QUIC runtime is an optional feature. |
 | `media` (`arcen-media`) | Codec negotiation, colour, clipboard rules, video plane maths; the OpenH264 software encoder behind a feature. |
 | `input` (`arcen-input`) | Pointer, keyboard and pen: motion, ordering, keyboard policy, cursor authority. |
 | `outputs` (`arcen-outputs`) | Monitor lifecycle, multi-display arrangement and admission. |
-| `session` (`arcen-session`) | Reconnection, restore leases, deskside policy. |
+| `session` (`arcen-session`) | Reconnection, restore leases, deskside policy, paired-peer status. |
 | `identity` (`arcen-identity`) | Resume grants and acknowledgement evidence. |
 | `keel` (`arcen-keel`) | Damage tracking: which 16×16 blocks changed. |
-| `telemetry` (`arcen-telemetry`) | The event vocabulary. |
+| `telemetry` (`arcen-telemetry`) | The event vocabulary; the optional SNTP clock check. |
 | `observability` (`arcen-observability`) | Structured logging that cannot block a video thread. |
 | `usb-bridge` (`arcen-usb-bridge`) | USB passthrough policy and state machines. |
-| `deck-core` (`arcen-deck-core`) | The portable Deck: settings, saved connections and pins, screens (egui), session engine, reconnect flow, presentation and input routing shared by the macOS and Windows Decks. |
+| `deck-core` (`arcen-deck-core`) | The portable Deck: settings, saved connections and pins, screens (egui), session engine, reconnect flow, presentation and input routing shared by the macOS and Windows Decks, the broker runtime and screens, and the pairing/status helpers. |
 
 Each crate lists its product consumers in `consumers.json`
 (see [`docs/architecture/shared-consumers.md`](docs/architecture/shared-consumers.md)).

@@ -102,8 +102,20 @@ fn windows_principal(sid: &str, wts_session_id: u32) -> NativePrincipal {
     }
 }
 
+// The grant tag is plain HMAC-SHA256; this vector was produced by an
+// independent implementation, so the provider behind it can change without
+// changing a grant's bytes.
 #[test]
-fn ring_hmac_rejects_tamper_and_debug_never_contains_key() {
+fn resume_hmac_matches_the_known_hmac_sha256_vector() {
+    let key = RingResumeKey { bytes: [0x5a; 32] };
+    let tag = key.sign(b"arcen resume grant canonical bytes").unwrap();
+    let expected = "f6b85e769a273cd2f1a016d9615319d35fa5e74ea6dbf74586248a6752f611f9";
+    let hex: String = tag.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(hex, expected);
+}
+
+#[test]
+fn resume_hmac_rejects_tamper_and_debug_never_contains_key() {
     let key = RingResumeKey { bytes: [0x5a; 32] };
     let signature = key.sign(b"canonical").unwrap();
     assert!(key.verify(b"canonical", &signature).is_ok());

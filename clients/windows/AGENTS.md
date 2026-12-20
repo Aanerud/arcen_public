@@ -208,3 +208,13 @@ password file must pass an owner/ACL check before it is read.
 Escalate shared API or protocol changes to Shared/Architecture; signing,
 installer, privilege (the USB service) and release changes to
 Release/Security.
+
+## Brokers (ADR 0034, #1051)
+
+The broker kind, sign-in, machine list and open-through-a-broker come from
+`arcen-deck-core` (`broker::BrokerController`, the broker screens and
+`runtime::paired_status::{pair, query_status}`); this Deck adds only the shell
+that shows them. Do not re-implement them here, and never name `ring` or
+`aws-lc-rs`: use `arcen_transport::tls::crypto_provider()`. After a successful
+sign-in through a broker the shared runtime relays the broker's fingerprint
+(#1051); a direct connection sends nothing new. The Windows Deck shows "Remember username" but never saves the typed username: a recorded difference, GAP-089 (a broker card behaves as a machine card).

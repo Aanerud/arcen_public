@@ -172,6 +172,9 @@ pub(super) struct Shared {
     stats: [RoleStats; LANE_ROLE_COUNT],
     refused_without_role: AtomicU64,
     local_mismatch: Mutex<Option<PeerTransportMismatch>>,
+    /// The post-admission observer of this connection's lanes (ADR 0037).
+    tap: std::sync::RwLock<Option<Arc<dyn LaneTap>>>,
+    tap_set: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for Shared {
@@ -183,6 +186,26 @@ impl Drop for Shared {
 impl Shared {
     fn state(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Tells the tap, if one is installed, that `record` was accepted into
+    /// `role`'s lane queue. One relaxed load when none is.
+    pub(super) fn tap_enqueued(&self, role: LaneRole, record: &bytes::Bytes) {
+        if !self.tap_set.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let tap = self
+            .tap
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(tap) = tap {
+            tap.enqueued(role, record);
+        }
+    }
+
+    pub(super) fn tap_wanted(&self) -> bool {
+        self.tap_set.load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(super) const fn stats(&self, role: LaneRole) -> &RoleStats {
@@ -702,7 +725,48 @@ impl Debug for LaneConnection {
     }
 }
 
+/// An observer of the records a connection's lanes accepted, installed with
+/// [`LaneConnection::set_lane_tap`] (ADR 0037: a share's copy of what the
+/// operator's Deck receives).
+///
+/// [`LaneTap::enqueued`] is called by whoever enqueued the record, after the
+/// record's final form was decided and the lane's queue accepted it, so it
+/// sees exactly what the writer will send and nothing the lane dropped, held
+/// back or replaced. It must not block or wait for anything: it is on the
+/// producer's path.
+pub trait LaneTap: Send + Sync {
+    /// `record` was accepted into `role`'s lane queue, in the form the
+    /// writer sends: a media record verbatim, or a length-prefixed session
+    /// record on a session-message lane.
+    fn enqueued(&self, role: LaneRole, record: &bytes::Bytes);
+}
+
 impl LaneConnection {
+    /// Installs the lane tap, replacing any earlier one. Costs one relaxed
+    /// load per enqueued record while none is installed.
+    pub fn set_lane_tap(&self, tap: Arc<dyn LaneTap>) {
+        *self
+            .shared
+            .tap
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = Some(tap);
+        self.shared
+            .tap_set
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Removes the lane tap.
+    pub fn clear_lane_tap(&self) {
+        self.shared
+            .tap_set
+            .store(false, std::sync::atomic::Ordering::Release);
+        *self
+            .shared
+            .tap
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
     /// Takes over `connection`'s stream acceptance and spawns its accept
     /// dispatcher. Nothing else may call `accept_bi`/`accept_uni` on this
     /// connection afterwards. Must be called inside a Tokio runtime.
@@ -717,6 +781,7 @@ impl LaneConnection {
             policy,
             preface_timeout,
             telemetry,
+            purpose,
         } = config;
         let shutdown = CancellationToken::new();
         let shared = Arc::new(Shared {
@@ -727,7 +792,7 @@ impl LaneConnection {
             telemetry: LaneTelemetry::new(telemetry),
             epoch: Instant::now(),
             state: Mutex::new(State {
-                registry: LaneRegistry::new(local),
+                registry: LaneRegistry::new(local).with_purpose(purpose),
                 held: std::array::from_fn(|_| None),
                 live: std::array::from_fn(|_| None),
                 delivered: std::array::from_fn(|_| None),
@@ -738,6 +803,8 @@ impl LaneConnection {
             stats: std::array::from_fn(|_| RoleStats::default()),
             refused_without_role: AtomicU64::new(0),
             local_mismatch: Mutex::new(None),
+            tap: std::sync::RwLock::new(None),
+            tap_set: std::sync::atomic::AtomicBool::new(false),
         });
         tokio::spawn(dispatch(
             Arc::downgrade(&shared),
@@ -1009,6 +1076,14 @@ impl LaneConnection {
             .local_mismatch
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What the peer's control lane said the connection is for, once it was
+    /// admitted (`None` before). A Pier serves a peer purpose itself, before
+    /// anything is attached for a session.
+    #[must_use]
+    pub fn peer_purpose(&self) -> Option<arcen_protocol::lanes::LanePurpose> {
+        self.shared.state().registry.peer_purpose()
     }
 
     /// How the QUIC connection ended, once it has.

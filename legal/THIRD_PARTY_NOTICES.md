@@ -19,7 +19,9 @@ release lockfile and update this file before distribution.
 | `typed-path` 0.12.3 | Chip Senkbeil and contributors | MIT OR Apache-2.0 | https://github.com/chipsenkbeil/typed-path | Transitive dependency of `zip`; retain the selected license notice in distributed dependency notices. |
 | `zlib-rs` 0.6.6 | Trifecta Tech Foundation and contributors | Zlib | https://github.com/trifectatechfoundation/zlib-rs | Deflate backend selected for `zip`; retain the Zlib license notice in distributed dependency notices. |
 | `rustls` 0.23.41 | rustls contributors | Apache-2.0 OR ISC OR MIT | https://github.com/rustls/rustls | Production direct-QUIC TLS 1.3 implementation; retain the selected license notice(s) in distributed dependency notices. |
-| `ring` 0.17.14 | Brian Smith and contributors | Apache-2.0 AND ISC | https://github.com/briansmith/ring | Production rustls cryptographic provider; retain all applicable license notices in distributed dependency notices. |
+| `ring` 0.17.14 | Brian Smith and contributors | Apache-2.0 AND ISC | https://github.com/briansmith/ring | Since ADR 0032 (amended by ED-0018) not the TLS or certificate provider: used only by the Windows credential provider's sealed envelope (`arcen-cp-ipc`), so only in the Windows Pier and its credential provider; retain all applicable license notices in distributed dependency notices. |
+| `aws-lc-rs` 1.20.0 | Amazon.com, Inc. and contributors | ISC AND (Apache-2.0 OR ISC) | https://github.com/aws/aws-lc-rs | Production rustls cryptographic provider since ADR 0032: the only provider with the X25519MLKEM768 hybrid key exchange; retain the complete notices in the generated inventory below. |
+| `aws-lc-sys` 0.48.0 | Amazon.com, Inc., Google Inc. (BoringSSL), the OpenSSL Project and contributors | ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0) | https://github.com/aws/aws-lc-rs | Bundled AWS-LC (a BoringSSL/OpenSSL fork), compiled from C and assembly into every Deck and Pier; AWS-LC code is Apache-2.0 OR ISC, BoringSSL-derived code ISC or Apache-2.0, with further MIT and BSD-3-Clause parts; retain the complete LICENSE text, reproduced in the generated inventory below. `dunce` 1.0.5 (CC0-1.0 OR MIT-0 OR Apache-2.0) is its build dependency. |
 | `rand_core` 0.6.4 | RustCrypto Developers | Apache-2.0 OR MIT | https://github.com/rust-random/rand/tree/0.8.5/rand_core | OS-random interface; retain the selected license notice in distributed dependency notices. |
 | `rustix` 1.1.4 | Bytecode Alliance contributors | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/rustix/tree/v1.1.4 | Safe Unix dirfd and no-follow filesystem interface; retain the selected license notice in distributed dependency notices. |
 | `x509-parser` 0.18.1 | Rusticata contributors | MIT OR Apache-2.0 | https://github.com/rusticata/x509-parser | Production certificate-policy parsing; retain the selected license notice in distributed dependency notices. |
@@ -1021,7 +1023,7 @@ Do not edit this section by hand; regenerate it.
 
 Every package below is reachable from a release artefact through a `normal` or `build` dependency edge on that artefact's target triple, with build-script and proc-macro dependencies resolved for the machine the release is built on (macOS on Apple silicon, Linux x86-64, Windows x86-64 MSVC). Dev-dependencies are excluded because they are not redistributed. The *Artefacts* column records which builds carry the package.
 
-434 third-party packages across 32 distinct licence expressions.
+438 third-party packages across 35 distinct licence expressions.
 
 ### (MIT OR Apache-2.0) AND OFL-1.1 AND Ubuntu-font-1.0
 
@@ -1056,7 +1058,7 @@ Every package below is reachable from a release artefact through a `normal` or `
 
 | Package | Version | Artefacts | Source |
 | --- | --- | --- | --- |
-| `ring` | 0.17.14 | macOS, Windows, Linux | https://github.com/briansmith/ring |
+| `ring` | 0.17.14 | Windows | https://github.com/briansmith/ring |
 
 ### Apache-2.0 AND MIT
 
@@ -1186,13 +1188,32 @@ Every package below is reachable from a release artefact through a `normal` or `
 | --- | --- | --- | --- |
 | `hexf-parse` | 0.2.1 | macOS, Windows | https://github.com/lifthrasiir/hexf |
 
+### CC0-1.0 OR MIT-0 OR Apache-2.0
+
+| Package | Version | Artefacts | Source |
+| --- | --- | --- | --- |
+| `dunce` | 1.0.5 | macOS, Windows, Linux | https://gitlab.com/kornelski/dunce |
+
 ### ISC
 
 | Package | Version | Artefacts | Source |
 | --- | --- | --- | --- |
 | `libloading` | 0.8.9 | macOS, Windows, Linux | https://github.com/nagisa/rust_libloading/ |
 | `rustls-webpki` | 0.103.16 | macOS, Windows, Linux | https://github.com/rustls/webpki |
+| `untrusted` | 0.7.1 | macOS, Windows, Linux | https://github.com/briansmith/untrusted |
 | `untrusted` | 0.9.0 | macOS, Windows, Linux | https://github.com/briansmith/untrusted |
+
+### ISC AND (Apache-2.0 OR ISC)
+
+| Package | Version | Artefacts | Source |
+| --- | --- | --- | --- |
+| `aws-lc-rs` | 1.20.0 | macOS, Windows, Linux | https://github.com/aws/aws-lc-rs |
+
+### ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0)
+
+| Package | Version | Artefacts | Source |
+| --- | --- | --- | --- |
+| `aws-lc-sys` | 0.48.0 | macOS, Windows, Linux | https://github.com/aws/aws-lc-rs |
 
 ### MIT
 
@@ -5824,6 +5845,26 @@ SOFTWARE.
 
 #### Notice 65 — applies to 2 package(s)
 
+`untrusted 0.7.1`, `untrusted 0.9.0`
+
+```text
+// Copyright 2015-2016 Brian Smith.
+//
+// Permission to use, copy, modify, and/or distribute this software for any
+// purpose with or without fee is hereby granted, provided that the above
+// copyright notice and this permission notice appear in all copies.
+//
+// THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHORS DISCLAIM ALL WARRANTIES
+// WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+// MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR
+// ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+// WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+// ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+// OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+```
+
+#### Notice 66 — applies to 2 package(s)
+
 `vello_common 0.0.9`, `vello_cpu 0.0.9`
 
 ```text
@@ -5854,7 +5895,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 66 — applies to 2 package(s)
+#### Notice 67 — applies to 2 package(s)
 
 `winnow 0.7.15`, `winnow 1.0.4`
 
@@ -5879,7 +5920,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 67 — applies to 2 package(s)
+#### Notice 68 — applies to 2 package(s)
 
 `x11rb 0.13.2`, `x11rb-protocol 0.13.2`
 
@@ -5911,7 +5952,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 68 — applies to 2 package(s)
+#### Notice 69 — applies to 2 package(s)
 
 `zerocopy 0.8.55`, `zerocopy-derive 0.8.55`
 
@@ -5943,7 +5984,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 69 — applies to 2 package(s)
+#### Notice 70 — applies to 2 package(s)
 
 `zerocopy 0.8.55`, `zerocopy-derive 0.8.55`
 
@@ -6151,7 +6192,7 @@ Apache License
    limitations under the License.
 ```
 
-#### Notice 70 — applies to 1 package(s)
+#### Notice 71 — applies to 1 package(s)
 
 `ahash 0.8.12`
 
@@ -6183,7 +6224,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 71 — applies to 1 package(s)
+#### Notice 72 — applies to 1 package(s)
 
 `arrayvec 0.7.8`
 
@@ -6215,7 +6256,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 72 — applies to 1 package(s)
+#### Notice 73 — applies to 1 package(s)
 
 `async-broadcast 0.7.2`
 
@@ -6243,7 +6284,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 73 — applies to 1 package(s)
+#### Notice 74 — applies to 1 package(s)
 
 `async-broadcast 0.7.2`
 
@@ -6440,7 +6481,7 @@ Apache License
    limitations under the License.
 ```
 
-#### Notice 74 — applies to 1 package(s)
+#### Notice 75 — applies to 1 package(s)
 
 `autocfg 1.5.1`
 
@@ -6472,7 +6513,539 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 75 — applies to 1 package(s)
+#### Notice 76 — applies to 1 package(s)
+
+`aws-lc-rs 1.20.0`
+
+```text
+SPDX-License-Identifier: ISC AND (Apache-2.0 OR ISC)
+
+
+Apache 2.0 license
+-------------------------------------
+
+
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+   1. Definitions.
+
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
+
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
+
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, "submitted"
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as "Not a Contribution."
+
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
+
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
+
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
+
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
+
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
+
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
+
+      (d) If the Work includes a "NOTICE" text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
+
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
+
+   5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
+
+   6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
+
+   7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
+
+   8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
+
+   9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, indemnity,
+      or other liability obligations and/or rights consistent with this
+      License. However, in accepting such obligations, You may act only
+      on Your own behalf and on Your sole responsibility, not on behalf
+      of any other Contributor, and only if You agree to indemnify,
+      defend, and hold each Contributor harmless for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
+
+   END OF TERMS AND CONDITIONS
+
+
+ISC license
+-------------------------------------
+
+
+Copyright Amazon.com, Inc. or its affiliates.
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+```
+
+#### Notice 77 — applies to 1 package(s)
+
+`aws-lc-sys 0.48.0`
+
+```text
+AWS Libcrypto (AWS-LC)
+
+AWS-LC is a fork of BoringSSL, which is itself a fork of OpenSSL.
+Content from these and other sources retains their original licensing,
+as described below. New files from AWS-LC are made available under the Apache-2.0 license OR the ISC
+license. These licenses are reproduced at the bottom of this file.
+
+```
+Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+SPDX-License-Identifier: Apache-2.0 OR ISC
+```
+
+
+================================================================================
+BoringSSL
+================================================================================
+
+BoringSSL is a Google-maintained fork of OpenSSL. Historically, code
+authored by Google for BoringSSL was licensed under the ISC License.
+BoringSSL has since relicensed upstream to Apache License 2.0. Existing
+AWS-LC code originating from BoringSSL retains its ISC license, while
+newer code taken from BoringSSL is licensed under Apache License 2.0.
+
+```
+Copyright (c) 2014-2024 Google Inc.
+SPDX-License-Identifier: ISC
+```
+
+Additional individual contributions to BoringSSL-derived code are
+covered under the ISC license:
+
+  - Brian Smith (Copyright 2016)
+  - Robert Nagy (Copyright 2022)
+  - Arm Ltd (Copyright 2020)
+
+```
+Copyright (c) 2025-2026 Google Inc.
+SPDX-License-Identifier: Apache-2.0
+```
+
+================================================================================
+OpenSSL
+================================================================================
+
+Code derived from the OpenSSL project is licensed under the
+Apache License, Version 2.0.
+
+```
+Copyright (c) 1998-2011 The OpenSSL Project. All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+```
+
+Some OpenSSL-derived files also carry the original SSLeay copyright:
+
+```
+Copyright (c) 1995-1998 Eric Young (eay@cryptsoft.com). All rights reserved.
+SPDX-License-Identifier: Apache-2.0
+```
+
+Portions of OpenSSL-derived code include contributions from:
+
+  - Sun Microsystems, Inc. (Copyright 2002)
+  - Nokia (Copyright 2005)
+  - Intel Corporation (Copyright 2012-2021)
+
+These contributions are covered under the Apache-2.0 license.
+
+================================================================================
+mlkem-native
+================================================================================
+
+Code from the mlkem-native project is licensed under Apache License 2.0 or MIT or ISC.
+
+```
+Copyright (c) The mlkem-native project authors.
+SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT
+```
+
+================================================================================
+mldsa-native
+================================================================================
+
+Code from the mldsa-native project is licensed under Apache License 2.0 or MIT or ISC
+
+```
+Copyright (c) The mldsa-native project authors.
+SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT
+```
+
+================================================================================
+Third-Party Libraries (compiled into libcrypto/libssl)
+================================================================================
+
+Fiat Cryptography
+-----------------
+Synthesizing Correct-by-Construction Code for Cryptographic Primitives.
+See third_party/fiat/LICENSE.
+
+```
+Copyright (c) 2015-2020 the fiat-crypto authors.
+SPDX-License-Identifier: MIT
+```
+
+s2n-bignum
+----------
+Integer arithmetic routines for cryptography.
+See third_party/s2n-bignum/s2n-bignum-imported/LICENSE.
+
+```
+Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
+SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
+```
+
+Note: ML-KEM/SHA3 code within s2n-bignum is licensed as
+Apache-2.0 OR ISC OR MIT (with attribution), sourced from the
+mlkem-native project.
+
+Jitter Entropy RNG
+-------------------
+CPU Jitter Random Number Generator Library.
+See third_party/jitterentropy/jitterentropy-library/LICENSE.
+
+The Jitter Entropy library is dual-licensed under a BSD-style license
+and the GNU General Public License Version 2. Amazon expressly elects
+to distribute the package under the 3-Clause BSD License and NOT under
+GNU General Public License Version 2.
+
+```
+Copyright (C) 2017 - 2025, Stephan Mueller <smueller@chronox.de>.
+SPDX-License-Identifier: BSD-3-Clause
+```
+
+Keccak / AES Reference Implementations
+---------------------------------------
+Public domain (CC0) contributions.
+https://creativecommons.org/public-domain/cc0
+
+Code from sources and by authors listed in comments on top of the respective files.
+
+
+================================================================================
+Third-Party Libraries (NOT compiled into libcrypto/libssl)
+================================================================================
+
+The following are used for testing and build tooling only. Distributing
+code linked against AWS-LC (libcrypto/libssl) does NOT trigger these
+license obligations.
+
+Google Test
+-----------
+See third_party/googletest/LICENSE.
+
+```
+Copyright 2008 Google Inc.
+SPDX-License-Identifier: BSD-3-Clause
+```
+
+Go Standard Library
+-------------------
+Code in ssl/test/runner/ is derived from the Go standard library.
+
+```
+Copyright (c) The Go Authors. All rights reserved.
+SPDX-License-Identifier: BSD-3-Clause
+```
+
+Wycheproof Test Vectors
+------------------------
+Project Wycheproof is a community managed repository of test vectors that can be used by cryptography library
+developers to test against known attacks, specification inconsistencies, and other various implementation bugs.
+
+See third_party/wycheproof_testvectors/LICENSE.
+
+```
+SPDX-License-Identifier: Apache-2.0
+```
+
+
+================================================================================
+Full License Texts
+================================================================================
+
+Apache License 2.0
+------------------
+Apache License
+Version 2.0, January 2004
+http://www.apache.org/licenses/
+
+TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+    1. Definitions.
+
+        "License" shall mean the terms and conditions for use, reproduction, and distribution as defined by Sections 1 through 9 of this document.
+
+        "Licensor" shall mean the copyright owner or entity authorized by the copyright owner that is granting the License.
+
+        "Legal Entity" shall mean the union of the acting entity and all other entities that control, are controlled by, or are under common control with that entity. For the purposes of this definition, "control" means (i) the power, direct or indirect, to cause the direction or management of such entity, whether by contract or otherwise, or (ii) ownership of fifty percent (50%) or more of the outstanding shares, or (iii) beneficial ownership of such entity.
+
+        "You" (or "Your") shall mean an individual or Legal Entity exercising permissions granted by this License.
+
+        "Source" form shall mean the preferred form for making modifications, including but not limited to software source code, documentation source, and configuration files.
+
+        "Object" form shall mean any form resulting from mechanical transformation or translation of a Source form, including but not limited to compiled object code, generated documentation, and conversions to other media types.
+
+        "Work" shall mean the work of authorship, whether in Source or Object form, made available under the License, as indicated by a copyright notice that is included in or attached to the work (an example is provided in the Appendix below).
+
+        "Derivative Works" shall mean any work, whether in Source or Object form, that is based on (or derived from) the Work and for which the editorial revisions, annotations, elaborations, or other modifications represent, as a whole, an original work of authorship. For the purposes of this License, Derivative Works shall not include works that remain separable from, or merely link (or bind by name) to the interfaces of, the Work and Derivative Works thereof.
+
+        "Contribution" shall mean any work of authorship, including the original version of the Work and any modifications or additions to that Work or Derivative Works thereof, that is intentionally submitted to Licensor for inclusion in the Work by the copyright owner or by an individual or Legal Entity authorized to submit on behalf of the copyright owner. For the purposes of this definition, "submitted" means any form of electronic, verbal, or written communication sent to the Licensor or its representatives, including but not limited to communication on electronic mailing lists, source code control systems, and issue tracking systems that are managed by, or on behalf of, the Licensor for the purpose of discussing and improving the Work, but excluding communication that is conspicuously marked or otherwise designated in writing by the copyright owner as "Not a Contribution."
+
+        "Contributor" shall mean Licensor and any individual or Legal Entity on behalf of whom a Contribution has been received by Licensor and subsequently incorporated within the Work.
+    2. Grant of Copyright License. Subject to the terms and conditions of this License, each Contributor hereby grants to You a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable copyright license to reproduce, prepare Derivative Works of, publicly display, publicly perform, sublicense, and distribute the Work and such Derivative Works in Source or Object form.
+    3. Grant of Patent License. Subject to the terms and conditions of this License, each Contributor hereby grants to You a perpetual, worldwide, non-exclusive, no-charge, royalty-free, irrevocable (except as stated in this section) patent license to make, have made, use, offer to sell, sell, import, and otherwise transfer the Work, where such license applies only to those patent claims licensable by such Contributor that are necessarily infringed by their Contribution(s) alone or by combination of their Contribution(s) with the Work to which such Contribution(s) was submitted. If You institute patent litigation against any entity (including a cross-claim or counterclaim in a lawsuit) alleging that the Work or a Contribution incorporated within the Work constitutes direct or contributory patent infringement, then any patent licenses granted to You under this License for that Work shall terminate as of the date such litigation is filed.
+    4. Redistribution. You may reproduce and distribute copies of the Work or Derivative Works thereof in any medium, with or without modifications, and in Source or Object form, provided that You meet the following conditions:
+        (a) You must give any other recipients of the Work or Derivative Works a copy of this License; and
+        (b) You must cause any modified files to carry prominent notices stating that You changed the files; and
+        (c) You must retain, in the Source form of any Derivative Works that You distribute, all copyright, patent, trademark, and attribution notices from the Source form of the Work, excluding those notices that do not pertain to any part of the Derivative Works; and
+        (d) If the Work includes a "NOTICE" text file as part of its distribution, then any Derivative Works that You distribute must include a readable copy of the attribution notices contained within such NOTICE file, excluding those notices that do not pertain to any part of the Derivative Works, in at least one of the following places: within a NOTICE text file distributed as part of the Derivative Works; within the Source form or documentation, if provided along with the Derivative Works; or, within a display generated by the Derivative Works, if and wherever such third-party notices normally appear. The contents of the NOTICE file are for informational purposes only and do not modify the License. You may add Your own attribution notices within Derivative Works that You distribute, alongside or as an addendum to the NOTICE text from the Work, provided that such additional attribution notices cannot be construed as modifying the License.
+
+    You may add Your own copyright statement to Your modifications and may provide additional or different license terms and conditions for use, reproduction, or distribution of Your modifications, or for any such Derivative Works as a whole, provided Your use, reproduction, and distribution of the Work otherwise complies with the conditions stated in this License.
+    5. Submission of Contributions. Unless You explicitly state otherwise, any Contribution intentionally submitted for inclusion in the Work by You to the Licensor shall be under the terms and conditions of this License, without any additional terms or conditions. Notwithstanding the above, nothing herein shall supersede or modify the terms of any separate license agreement you may have executed with Licensor regarding such Contributions.
+    6. Trademarks. This License does not grant permission to use the trade names, trademarks, service marks, or product names of the Licensor, except as required for reasonable and customary use in describing the origin of the Work and reproducing the content of the NOTICE file.
+    7. Disclaimer of Warranty. Unless required by applicable law or agreed to in writing, Licensor provides the Work (and each Contributor provides its Contributions) on an "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied, including, without limitation, any warranties or conditions of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A PARTICULAR PURPOSE. You are solely responsible for determining the appropriateness of using or redistributing the Work and assume any risks associated with Your exercise of permissions under this License.
+    8. Limitation of Liability. In no event and under no legal theory, whether in tort (including negligence), contract, or otherwise, unless required by applicable law (such as deliberate and grossly negligent acts) or agreed to in writing, shall any Contributor be liable to You for damages, including any direct, indirect, special, incidental, or consequential damages of any character arising as a result of this License or out of the use or inability to use the Work (including but not limited to damages for loss of goodwill, work stoppage, computer failure or malfunction, or any and all other commercial damages or losses), even if such Contributor has been advised of the possibility of such damages.
+    9. Accepting Warranty or Additional Liability. While redistributing the Work or Derivative Works thereof, You may choose to offer, and charge a fee for, acceptance of support, warranty, indemnity, or other liability obligations and/or rights consistent with this License. However, in accepting such obligations, You may act only on Your own behalf and on Your sole responsibility, not on behalf of any other Contributor, and only if You agree to indemnify, defend, and hold each Contributor harmless for any liability incurred by, or claims asserted against, such Contributor by reason of your accepting any such warranty or additional liability.
+
+END OF TERMS AND CONDITIONS
+
+APPENDIX: How to apply the Apache License to your work.
+
+To apply the Apache License to your work, attach the following boilerplate notice, with the fields enclosed by brackets "[]" replaced with your own identifying information. (Don't include the brackets!) The text should be enclosed in the appropriate comment syntax for the file format. We also recommend that a file or class name and description of purpose be included on the same "printed page" as the copyright notice for easier identification within third-party archives.
+
+Copyright [yyyy] [name of copyright owner]
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+
+ISC License
+-----------
+Permission to use, copy, modify, and/or distribute this software for
+any purpose with or without fee is hereby granted, provided that the
+above copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL
+WARRANTIES WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE
+AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL
+DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR
+PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.
+
+MIT License
+-----------
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to
+permit persons to whom the Software is furnished to do so, subject to
+the following conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,
+TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+BSD 3-Clause License
+--------------------
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in the
+   documentation and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+   contributors may be used to endorse or promote products derived
+   from this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+MIT No Attribution (MIT-0)
+--------------------------
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+```
+
+#### Notice 78 — applies to 1 package(s)
 
 `base64 0.22.1`
 
@@ -6500,7 +7073,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-#### Notice 76 — applies to 1 package(s)
+#### Notice 79 — applies to 1 package(s)
 
 `bindgen 0.72.1`
 
@@ -6536,7 +7109,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-#### Notice 77 — applies to 1 package(s)
+#### Notice 80 — applies to 1 package(s)
 
 `bit-set 0.9.1`
 
@@ -6568,7 +7141,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 78 — applies to 1 package(s)
+#### Notice 81 — applies to 1 package(s)
 
 `bit-vec 0.9.1`
 
@@ -6600,7 +7173,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 79 — applies to 1 package(s)
+#### Notice 82 — applies to 1 package(s)
 
 `block-buffer 0.10.4`
 
@@ -6632,7 +7205,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 80 — applies to 1 package(s)
+#### Notice 83 — applies to 1 package(s)
 
 `bytes 1.12.1`
 
@@ -6664,7 +7237,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 81 — applies to 1 package(s)
+#### Notice 84 — applies to 1 package(s)
 
 `cexpr 0.6.0`
 
@@ -6696,7 +7269,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 82 — applies to 1 package(s)
+#### Notice 85 — applies to 1 package(s)
 
 `cfg_aliases 0.2.2`
 
@@ -6712,7 +7285,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 83 — applies to 1 package(s)
+#### Notice 86 — applies to 1 package(s)
 
 `crc32fast 1.5.0`
 
@@ -6740,7 +7313,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 84 — applies to 1 package(s)
+#### Notice 87 — applies to 1 package(s)
 
 `crypto-common 0.1.7`
 
@@ -6772,7 +7345,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 85 — applies to 1 package(s)
+#### Notice 88 — applies to 1 package(s)
 
 `cursor-icon 1.2.0`
 
@@ -6798,7 +7371,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 86 — applies to 1 package(s)
+#### Notice 89 — applies to 1 package(s)
 
 `cursor-icon 1.2.0`
 
@@ -7006,7 +7579,7 @@ Apache License
    limitations under the License.
 ```
 
-#### Notice 87 — applies to 1 package(s)
+#### Notice 90 — applies to 1 package(s)
 
 `data-encoding 2.11.0`
 
@@ -7035,7 +7608,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 88 — applies to 1 package(s)
+#### Notice 91 — applies to 1 package(s)
 
 `deranged 0.5.8`
 
@@ -7061,7 +7634,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 89 — applies to 1 package(s)
+#### Notice 92 — applies to 1 package(s)
 
 `deranged 0.5.8`
 
@@ -7269,7 +7842,7 @@ Apache License
    limitations under the License.
 ```
 
-#### Notice 90 — applies to 1 package(s)
+#### Notice 93 — applies to 1 package(s)
 
 `digest 0.10.7`
 
@@ -7301,7 +7874,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 91 — applies to 1 package(s)
+#### Notice 94 — applies to 1 package(s)
 
 `dlib 0.5.3`
 
@@ -7327,7 +7900,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-#### Notice 92 — applies to 1 package(s)
+#### Notice 95 — applies to 1 package(s)
 
 `document-features 0.2.12`
 
@@ -7353,7 +7926,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 93 — applies to 1 package(s)
+#### Notice 96 — applies to 1 package(s)
 
 `document-features 0.2.12`
 
@@ -7433,7 +8006,135 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-#### Notice 94 — applies to 1 package(s)
+#### Notice 97 — applies to 1 package(s)
+
+`dunce 1.0.5`
+
+```text
+Creative Commons Legal Code
+
+CC0 1.0 Universal
+
+    CREATIVE COMMONS CORPORATION IS NOT A LAW FIRM AND DOES NOT PROVIDE
+    LEGAL SERVICES. DISTRIBUTION OF THIS DOCUMENT DOES NOT CREATE AN
+    ATTORNEY-CLIENT RELATIONSHIP. CREATIVE COMMONS PROVIDES THIS
+    INFORMATION ON AN "AS-IS" BASIS. CREATIVE COMMONS MAKES NO WARRANTIES
+    REGARDING THE USE OF THIS DOCUMENT OR THE INFORMATION OR WORKS
+    PROVIDED HEREUNDER, AND DISCLAIMS LIABILITY FOR DAMAGES RESULTING FROM
+    THE USE OF THIS DOCUMENT OR THE INFORMATION OR WORKS PROVIDED
+    HEREUNDER.
+
+Statement of Purpose
+
+The laws of most jurisdictions throughout the world automatically confer
+exclusive Copyright and Related Rights (defined below) upon the creator
+and subsequent owner(s) (each and all, an "owner") of an original work of
+authorship and/or a database (each, a "Work").
+
+Certain owners wish to permanently relinquish those rights to a Work for
+the purpose of contributing to a commons of creative, cultural and
+scientific works ("Commons") that the public can reliably and without fear
+of later claims of infringement build upon, modify, incorporate in other
+works, reuse and redistribute as freely as possible in any form whatsoever
+and for any purposes, including without limitation commercial purposes.
+These owners may contribute to the Commons to promote the ideal of a free
+culture and the further production of creative, cultural and scientific
+works, or to gain reputation or greater distribution for their Work in
+part through the use and efforts of others.
+
+For these and/or other purposes and motivations, and without any
+expectation of additional consideration or compensation, the person
+associating CC0 with a Work (the "Affirmer"), to the extent that he or she
+is an owner of Copyright and Related Rights in the Work, voluntarily
+elects to apply CC0 to the Work and publicly distribute the Work under its
+terms, with knowledge of his or her Copyright and Related Rights in the
+Work and the meaning and intended legal effect of CC0 on those rights.
+
+1. Copyright and Related Rights. A Work made available under CC0 may be
+protected by copyright and related or neighboring rights ("Copyright and
+Related Rights"). Copyright and Related Rights include, but are not
+limited to, the following:
+
+  i. the right to reproduce, adapt, distribute, perform, display,
+     communicate, and translate a Work;
+ ii. moral rights retained by the original author(s) and/or performer(s);
+iii. publicity and privacy rights pertaining to a person's image or
+     likeness depicted in a Work;
+ iv. rights protecting against unfair competition in regards to a Work,
+     subject to the limitations in paragraph 4(a), below;
+  v. rights protecting the extraction, dissemination, use and reuse of data
+     in a Work;
+ vi. database rights (such as those arising under Directive 96/9/EC of the
+     European Parliament and of the Council of 11 March 1996 on the legal
+     protection of databases, and under any national implementation
+     thereof, including any amended or successor version of such
+     directive); and
+vii. other similar, equivalent or corresponding rights throughout the
+     world based on applicable law or treaty, and any national
+     implementations thereof.
+
+2. Waiver. To the greatest extent permitted by, but not in contravention
+of, applicable law, Affirmer hereby overtly, fully, permanently,
+irrevocably and unconditionally waives, abandons, and surrenders all of
+Affirmer's Copyright and Related Rights and associated claims and causes
+of action, whether now known or unknown (including existing as well as
+future claims and causes of action), in the Work (i) in all territories
+worldwide, (ii) for the maximum duration provided by applicable law or
+treaty (including future time extensions), (iii) in any current or future
+medium and for any number of copies, and (iv) for any purpose whatsoever,
+including without limitation commercial, advertising or promotional
+purposes (the "Waiver"). Affirmer makes the Waiver for the benefit of each
+member of the public at large and to the detriment of Affirmer's heirs and
+successors, fully intending that such Waiver shall not be subject to
+revocation, rescission, cancellation, termination, or any other legal or
+equitable action to disrupt the quiet enjoyment of the Work by the public
+as contemplated by Affirmer's express Statement of Purpose.
+
+3. Public License Fallback. Should any part of the Waiver for any reason
+be judged legally invalid or ineffective under applicable law, then the
+Waiver shall be preserved to the maximum extent permitted taking into
+account Affirmer's express Statement of Purpose. In addition, to the
+extent the Waiver is so judged Affirmer hereby grants to each affected
+person a royalty-free, non transferable, non sublicensable, non exclusive,
+irrevocable and unconditional license to exercise Affirmer's Copyright and
+Related Rights in the Work (i) in all territories worldwide, (ii) for the
+maximum duration provided by applicable law or treaty (including future
+time extensions), (iii) in any current or future medium and for any number
+of copies, and (iv) for any purpose whatsoever, including without
+limitation commercial, advertising or promotional purposes (the
+"License"). The License shall be deemed effective as of the date CC0 was
+applied by Affirmer to the Work. Should any part of the License for any
+reason be judged legally invalid or ineffective under applicable law, such
+partial invalidity or ineffectiveness shall not invalidate the remainder
+of the License, and in such case Affirmer hereby affirms that he or she
+will not (i) exercise any of his or her remaining Copyright and Related
+Rights in the Work or (ii) assert any associated claims and causes of
+action with respect to the Work, in either case contrary to Affirmer's
+express Statement of Purpose.
+
+4. Limitations and Disclaimers.
+
+ a. No trademark or patent rights held by Affirmer are waived, abandoned,
+    surrendered, licensed or otherwise affected by this document.
+ b. Affirmer offers the Work as-is and makes no representations or
+    warranties of any kind concerning the Work, express, implied,
+    statutory or otherwise, including without limitation warranties of
+    title, merchantability, fitness for a particular purpose, non
+    infringement, or the absence of latent or other defects, accuracy, or
+    the present or absence of errors, whether or not discoverable, all to
+    the greatest extent permissible under applicable law.
+ c. Affirmer disclaims responsibility for clearing rights of other persons
+    that may apply to the Work or any use thereof, including without
+    limitation any person's Copyright and Related Rights in the Work.
+    Further, Affirmer disclaims responsibility for obtaining any necessary
+    consents, permissions or other rights required for any use of the
+    Work.
+ d. Affirmer understands and acknowledges that Creative Commons is not a
+    party to this document and has no duty or obligation with respect to
+    this CC0 or use of the Work.
+```
+
+#### Notice 98 — applies to 1 package(s)
 
 `enumflags2 0.7.12`
 
@@ -7465,7 +8166,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 95 — applies to 1 package(s)
+#### Notice 99 — applies to 1 package(s)
 
 `enumflags2 0.7.12`
 
@@ -7540,7 +8241,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-#### Notice 96 — applies to 1 package(s)
+#### Notice 100 — applies to 1 package(s)
 
 `enumflags2_derive 0.7.12`
 
@@ -7572,7 +8273,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 97 — applies to 1 package(s)
+#### Notice 101 — applies to 1 package(s)
 
 `enumflags2_derive 0.7.12`
 
@@ -7647,7 +8348,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-#### Notice 98 — applies to 1 package(s)
+#### Notice 102 — applies to 1 package(s)
 
 `equivalent 1.0.2`
 
@@ -7679,7 +8380,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 99 — applies to 1 package(s)
+#### Notice 103 — applies to 1 package(s)
 
 `errno 0.3.14`
 
@@ -7711,7 +8412,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 100 — applies to 1 package(s)
+#### Notice 104 — applies to 1 package(s)
 
 `fax 0.2.7`
 
@@ -7725,7 +8426,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 101 — applies to 1 package(s)
+#### Notice 105 — applies to 1 package(s)
 
 `flate2 1.1.9`
 
@@ -7757,7 +8458,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 102 — applies to 1 package(s)
+#### Notice 106 — applies to 1 package(s)
 
 `foldhash 0.2.0`
 
@@ -7783,7 +8484,7 @@ the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 ```
 
-#### Notice 103 — applies to 1 package(s)
+#### Notice 107 — applies to 1 package(s)
 
 `form_urlencoded 1.2.3`
 
@@ -7815,7 +8516,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 104 — applies to 1 package(s)
+#### Notice 108 — applies to 1 package(s)
 
 `funty 2.0.0`
 
@@ -7843,7 +8544,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 105 — applies to 1 package(s)
+#### Notice 109 — applies to 1 package(s)
 
 `generic-array 0.14.7`
 
@@ -7871,7 +8572,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 106 — applies to 1 package(s)
+#### Notice 110 — applies to 1 package(s)
 
 `getrandom 0.2.17`
 
@@ -7904,7 +8605,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 107 — applies to 1 package(s)
+#### Notice 111 — applies to 1 package(s)
 
 `getrandom 0.4.3`
 
@@ -7937,7 +8638,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 108 — applies to 1 package(s)
+#### Notice 112 — applies to 1 package(s)
 
 `gpu-allocator 0.28.0`
 
@@ -7951,7 +8652,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 109 — applies to 1 package(s)
+#### Notice 113 — applies to 1 package(s)
 
 `gpu-allocator 0.28.0`
 
@@ -8159,7 +8860,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-#### Notice 110 — applies to 1 package(s)
+#### Notice 114 — applies to 1 package(s)
 
 `guillotiere 0.7.0`
 
@@ -8186,7 +8887,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 111 — applies to 1 package(s)
+#### Notice 115 — applies to 1 package(s)
 
 `guillotiere 0.7.0`
 
@@ -8206,7 +8907,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-#### Notice 112 — applies to 1 package(s)
+#### Notice 116 — applies to 1 package(s)
 
 `harfrust 0.7.0`
 
@@ -8214,7 +8915,7 @@ limitations under the License.
 ../LICENSE
 ```
 
-#### Notice 113 — applies to 1 package(s)
+#### Notice 117 — applies to 1 package(s)
 
 `hex 0.4.3`
 
@@ -8241,7 +8942,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 114 — applies to 1 package(s)
+#### Notice 118 — applies to 1 package(s)
 
 `idna_adapter 1.2.1`
 
@@ -8273,7 +8974,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 115 — applies to 1 package(s)
+#### Notice 119 — applies to 1 package(s)
 
 `indexmap 2.14.0`
 
@@ -8305,7 +9006,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 116 — applies to 1 package(s)
+#### Notice 120 — applies to 1 package(s)
 
 `io-kit-sys 0.4.1`
 
@@ -8319,7 +9020,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 117 — applies to 1 package(s)
+#### Notice 121 — applies to 1 package(s)
 
 `io-kit-sys 0.4.1`
 
@@ -8528,7 +9229,7 @@ Apache License
    limitations under the License.
 ```
 
-#### Notice 118 — applies to 1 package(s)
+#### Notice 122 — applies to 1 package(s)
 
 `libc 0.2.189`
 
@@ -8560,7 +9261,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 119 — applies to 1 package(s)
+#### Notice 123 — applies to 1 package(s)
 
 `libloading 0.8.9`
 
@@ -8579,7 +9280,7 @@ NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE US
 THIS SOFTWARE.
 ```
 
-#### Notice 120 — applies to 1 package(s)
+#### Notice 124 — applies to 1 package(s)
 
 `libm 0.2.16`
 
@@ -8844,7 +9545,7 @@ have been licensed under extremely permissive terms.
 Copyright notices are retained in src/* files where relevant.
 ```
 
-#### Notice 121 — applies to 1 package(s)
+#### Notice 125 — applies to 1 package(s)
 
 `litrs 1.0.0`
 
@@ -8876,7 +9577,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 122 — applies to 1 package(s)
+#### Notice 126 — applies to 1 package(s)
 
 `lru-slab 0.1.2`
 
@@ -8890,7 +9591,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 123 — applies to 1 package(s)
+#### Notice 127 — applies to 1 package(s)
 
 `mach2 0.4.3`
 
@@ -8922,7 +9623,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 124 — applies to 1 package(s)
+#### Notice 128 — applies to 1 package(s)
 
 `matchers 0.2.0`
 
@@ -8948,7 +9649,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 125 — applies to 1 package(s)
+#### Notice 129 — applies to 1 package(s)
 
 `memoffset 0.9.1`
 
@@ -8974,7 +9675,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 126 — applies to 1 package(s)
+#### Notice 130 — applies to 1 package(s)
 
 `minimal-lexical 0.2.1`
 
@@ -9018,7 +9719,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-#### Notice 127 — applies to 1 package(s)
+#### Notice 131 — applies to 1 package(s)
 
 `miniz_oxide 0.8.9`
 
@@ -9050,7 +9751,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 128 — applies to 1 package(s)
+#### Notice 132 — applies to 1 package(s)
 
 `mio 1.2.2`
 
@@ -9076,7 +9777,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-#### Notice 129 — applies to 1 package(s)
+#### Notice 133 — applies to 1 package(s)
 
 `nohash-hasher 0.2.0`
 
@@ -9101,7 +9802,7 @@ WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 130 — applies to 1 package(s)
+#### Notice 134 — applies to 1 package(s)
 
 `nu-ansi-term 0.50.3`
 
@@ -9130,7 +9831,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 131 — applies to 1 package(s)
+#### Notice 135 — applies to 1 package(s)
 
 `num-conv 0.2.2`
 
@@ -9156,7 +9857,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 132 — applies to 1 package(s)
+#### Notice 136 — applies to 1 package(s)
 
 `opusic-c 1.6.1`
 
@@ -9191,7 +9892,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-#### Notice 133 — applies to 1 package(s)
+#### Notice 137 — applies to 1 package(s)
 
 `opusic-sys 0.7.3`
 
@@ -9242,7 +9943,7 @@ Broadcom Corporation:
 https://datatracker.ietf.org/ipr/1526/
 ```
 
-#### Notice 134 — applies to 1 package(s)
+#### Notice 138 — applies to 1 package(s)
 
 `ordered-float 5.3.0`
 
@@ -9274,7 +9975,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 135 — applies to 1 package(s)
+#### Notice 139 — applies to 1 package(s)
 
 `pam-client2 0.5.5`
 
@@ -9654,7 +10355,7 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
   defined by the Mozilla Public License, v. 2.0.
 ```
 
-#### Notice 136 — applies to 1 package(s)
+#### Notice 140 — applies to 1 package(s)
 
 `pam-sys2 1.0.2`
 
@@ -9680,7 +10381,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 137 — applies to 1 package(s)
+#### Notice 141 — applies to 1 package(s)
 
 `pam-sys2 1.0.2`
 
@@ -9877,7 +10578,7 @@ Apache License
    limitations under the License.
 ```
 
-#### Notice 138 — applies to 1 package(s)
+#### Notice 142 — applies to 1 package(s)
 
 `pem 3.0.6`
 
@@ -9905,7 +10606,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 139 — applies to 1 package(s)
+#### Notice 143 — applies to 1 package(s)
 
 `png 0.18.1`
 
@@ -9937,7 +10638,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 140 — applies to 1 package(s)
+#### Notice 144 — applies to 1 package(s)
 
 `pollster 0.4.0`
 
@@ -9969,7 +10670,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 141 — applies to 1 package(s)
+#### Notice 145 — applies to 1 package(s)
 
 `powerfmt 0.2.0`
 
@@ -9995,7 +10696,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 142 — applies to 1 package(s)
+#### Notice 146 — applies to 1 package(s)
 
 `powerfmt 0.2.0`
 
@@ -10203,7 +10904,7 @@ Apache License
    limitations under the License.
 ```
 
-#### Notice 143 — applies to 1 package(s)
+#### Notice 147 — applies to 1 package(s)
 
 `ppv-lite86 0.2.21`
 
@@ -10235,7 +10936,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 144 — applies to 1 package(s)
+#### Notice 148 — applies to 1 package(s)
 
 `ppv-lite86 0.2.21`
 
@@ -10443,7 +11144,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-#### Notice 145 — applies to 1 package(s)
+#### Notice 149 — applies to 1 package(s)
 
 `quick-error 2.0.1`
 
@@ -10469,7 +11170,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 146 — applies to 1 package(s)
+#### Notice 150 — applies to 1 package(s)
 
 `radium 0.7.0`
 
@@ -10497,7 +11198,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 147 — applies to 1 package(s)
+#### Notice 151 — applies to 1 package(s)
 
 `rand_core 0.10.1`
 
@@ -10529,7 +11230,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 148 — applies to 1 package(s)
+#### Notice 152 — applies to 1 package(s)
 
 `rand_pcg 0.10.2`
 
@@ -10562,7 +11263,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 149 — applies to 1 package(s)
+#### Notice 153 — applies to 1 package(s)
 
 `raw-window-metal 1.1.0`
 
@@ -10586,7 +11287,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 150 — applies to 1 package(s)
+#### Notice 154 — applies to 1 package(s)
 
 `rcgen 0.14.8`
 
@@ -10807,7 +11508,7 @@ Apache License, version 2.0
    END OF TERMS AND CONDITIONS
 ```
 
-#### Notice 151 — applies to 1 package(s)
+#### Notice 155 — applies to 1 package(s)
 
 `renderdoc-sys 1.1.0`
 
@@ -10839,7 +11540,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 152 — applies to 1 package(s)
+#### Notice 156 — applies to 1 package(s)
 
 `ring 0.17.14`
 
@@ -10855,7 +11556,7 @@ See src/polyfill/once_cell/LICENSE-APACHE and src/polyfill/once_cell/LICENSE-MIT
 for the license to code that was sourced from the once_cell project.
 ```
 
-#### Notice 153 — applies to 1 package(s)
+#### Notice 157 — applies to 1 package(s)
 
 `rustls-native-certs 0.8.4`
 
@@ -10871,7 +11572,7 @@ respectively.  You may use this software under the terms of any
 of these licenses, at your option.
 ```
 
-#### Notice 154 — applies to 1 package(s)
+#### Notice 158 — applies to 1 package(s)
 
 `rustls-pemfile 2.2.0`
 
@@ -10887,7 +11588,7 @@ respectively.  You may use this software under the terms of any
 of these licenses, at your option.
 ```
 
-#### Notice 155 — applies to 1 package(s)
+#### Notice 159 — applies to 1 package(s)
 
 `rustls-pki-types 1.15.1`
 
@@ -10919,7 +11620,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 156 — applies to 1 package(s)
+#### Notice 160 — applies to 1 package(s)
 
 `rustls-pki-types 1.15.1`
 
@@ -11127,7 +11828,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-#### Notice 157 — applies to 1 package(s)
+#### Notice 161 — applies to 1 package(s)
 
 `rustls-webpki 0.103.16`
 
@@ -11153,7 +11854,7 @@ The files under third-party/chromium are licensed as described in
 third-party/chromium/LICENSE.
 ```
 
-#### Notice 158 — applies to 1 package(s)
+#### Notice 162 — applies to 1 package(s)
 
 `ruzstd 0.9.1`
 
@@ -11181,7 +11882,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 159 — applies to 1 package(s)
+#### Notice 163 — applies to 1 package(s)
 
 `schannel 0.1.29`
 
@@ -11195,7 +11896,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 160 — applies to 1 package(s)
+#### Notice 164 — applies to 1 package(s)
 
 `scopeguard 1.2.0`
 
@@ -11227,7 +11928,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 161 — applies to 1 package(s)
+#### Notice 165 — applies to 1 package(s)
 
 `sha2 0.10.9`
 
@@ -11261,7 +11962,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 162 — applies to 1 package(s)
+#### Notice 166 — applies to 1 package(s)
 
 `sharded-slab 0.1.7`
 
@@ -11287,7 +11988,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-#### Notice 163 — applies to 1 package(s)
+#### Notice 167 — applies to 1 package(s)
 
 `signal-hook-registry 1.4.8`
 
@@ -11319,7 +12020,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 164 — applies to 1 package(s)
+#### Notice 168 — applies to 1 package(s)
 
 `simd-adler32 0.3.10`
 
@@ -11347,7 +12048,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 165 — applies to 1 package(s)
+#### Notice 169 — applies to 1 package(s)
 
 `slab 0.4.12`
 
@@ -11379,7 +12080,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 166 — applies to 1 package(s)
+#### Notice 170 — applies to 1 package(s)
 
 `smallvec 1.15.2`
 
@@ -11411,7 +12112,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 167 — applies to 1 package(s)
+#### Notice 171 — applies to 1 package(s)
 
 `stable_deref_trait 1.2.1`
 
@@ -11443,7 +12144,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 168 — applies to 1 package(s)
+#### Notice 172 — applies to 1 package(s)
 
 `static_assertions 1.1.0`
 
@@ -11471,7 +12172,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 169 — applies to 1 package(s)
+#### Notice 173 — applies to 1 package(s)
 
 `subtle 2.6.1`
 
@@ -11507,7 +12208,7 @@ NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-#### Notice 170 — applies to 1 package(s)
+#### Notice 174 — applies to 1 package(s)
 
 `symlink 0.1.0`
 
@@ -11539,7 +12240,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 171 — applies to 1 package(s)
+#### Notice 175 — applies to 1 package(s)
 
 `synstructure 0.13.2`
 
@@ -11553,7 +12254,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 172 — applies to 1 package(s)
+#### Notice 176 — applies to 1 package(s)
 
 `tap 1.0.1`
 
@@ -11581,7 +12282,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 173 — applies to 1 package(s)
+#### Notice 177 — applies to 1 package(s)
 
 `target-lexicon 0.13.5`
 
@@ -11806,7 +12507,7 @@ the License, but only in their entirety and only with respect to the Combined
 Software.
 ```
 
-#### Notice 174 — applies to 1 package(s)
+#### Notice 178 — applies to 1 package(s)
 
 `tiff 0.10.3`
 
@@ -11834,7 +12535,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 175 — applies to 1 package(s)
+#### Notice 179 — applies to 1 package(s)
 
 `tokio-macros 2.7.2`
 
@@ -11863,7 +12564,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 176 — applies to 1 package(s)
+#### Notice 180 — applies to 1 package(s)
 
 `tokio-tungstenite 0.24.0`
 
@@ -11890,7 +12591,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-#### Notice 177 — applies to 1 package(s)
+#### Notice 181 — applies to 1 package(s)
 
 `tungstenite 0.24.0`
 
@@ -11917,7 +12618,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-#### Notice 178 — applies to 1 package(s)
+#### Notice 182 — applies to 1 package(s)
 
 `type-map 0.5.1`
 
@@ -12003,7 +12704,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 179 — applies to 1 package(s)
+#### Notice 183 — applies to 1 package(s)
 
 `type-map 0.5.1`
 
@@ -12415,7 +13116,7 @@ limitations under the License.
    limitations under the License.
 ```
 
-#### Notice 180 — applies to 1 package(s)
+#### Notice 184 — applies to 1 package(s)
 
 `typenum 1.20.1`
 
@@ -12423,7 +13124,7 @@ limitations under the License.
 MIT OR Apache-2.0
 ```
 
-#### Notice 181 — applies to 1 package(s)
+#### Notice 185 — applies to 1 package(s)
 
 `typenum 1.20.1`
 
@@ -12451,7 +13152,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 182 — applies to 1 package(s)
+#### Notice 186 — applies to 1 package(s)
 
 `typenum 1.20.1`
 
@@ -12659,27 +13360,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-#### Notice 183 — applies to 1 package(s)
-
-`untrusted 0.9.0`
-
-```text
-// Copyright 2015-2016 Brian Smith.
-//
-// Permission to use, copy, modify, and/or distribute this software for any
-// purpose with or without fee is hereby granted, provided that the above
-// copyright notice and this permission notice appear in all copies.
-//
-// THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHORS DISCLAIM ALL WARRANTIES
-// WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
-// MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR
-// ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
-// WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
-// ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
-// OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
-```
-
-#### Notice 184 — applies to 1 package(s)
+#### Notice 187 — applies to 1 package(s)
 
 `utf8_iter 1.0.4`
 
@@ -12711,7 +13392,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 185 — applies to 1 package(s)
+#### Notice 188 — applies to 1 package(s)
 
 `uuid 1.24.0`
 
@@ -12744,7 +13425,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 186 — applies to 1 package(s)
+#### Notice 189 — applies to 1 package(s)
 
 `version-compare 0.2.1`
 
@@ -12770,7 +13451,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 187 — applies to 1 package(s)
+#### Notice 190 — applies to 1 package(s)
 
 `version_check 0.9.5`
 
@@ -12796,7 +13477,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 188 — applies to 1 package(s)
+#### Notice 191 — applies to 1 package(s)
 
 `web-time 1.1.0`
 
@@ -12824,7 +13505,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 189 — applies to 1 package(s)
+#### Notice 192 — applies to 1 package(s)
 
 `web-time 1.1.0`
 
@@ -13032,7 +13713,7 @@ Apache License
    limitations under the License.
 ```
 
-#### Notice 190 — applies to 1 package(s)
+#### Notice 193 — applies to 1 package(s)
 
 `webbrowser 1.2.2`
 
@@ -13066,7 +13747,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 191 — applies to 1 package(s)
+#### Notice 194 — applies to 1 package(s)
 
 `webbrowser 1.2.2`
 
@@ -13263,7 +13944,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-#### Notice 192 — applies to 1 package(s)
+#### Notice 195 — applies to 1 package(s)
 
 `weezl 0.1.12`
 
@@ -13291,7 +13972,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 193 — applies to 1 package(s)
+#### Notice 196 — applies to 1 package(s)
 
 `xkbcommon-dl 0.4.2`
 
@@ -13319,7 +14000,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 194 — applies to 1 package(s)
+#### Notice 197 — applies to 1 package(s)
 
 `xkeysym 0.2.1`
 
@@ -13345,7 +14026,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 195 — applies to 1 package(s)
+#### Notice 198 — applies to 1 package(s)
 
 `xkeysym 0.2.1`
 
@@ -13553,7 +14234,7 @@ Apache License
    limitations under the License.
 ```
 
-#### Notice 196 — applies to 1 package(s)
+#### Notice 199 — applies to 1 package(s)
 
 `yasna 0.6.0`
 
@@ -13567,7 +14248,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 197 — applies to 1 package(s)
+#### Notice 200 — applies to 1 package(s)
 
 `zeroize 1.9.0`
 
@@ -13599,7 +14280,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-#### Notice 198 — applies to 1 package(s)
+#### Notice 201 — applies to 1 package(s)
 
 `zip 9.0.5`
 
@@ -13627,7 +14308,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-#### Notice 199 — applies to 1 package(s)
+#### Notice 202 — applies to 1 package(s)
 
 `zlib-rs 0.6.6`
 

@@ -120,6 +120,7 @@ fn every_field_changed() -> ClientSettings {
         capture_mac_system_shortcuts: true,
         mac_system_shortcut_offer_answered: true,
         keyboard_switch: arcen_input::keyboard::KeyboardSwitchChord::CONTROL_ALT_SHIFT_Z,
+        ntp_server: Some("time.example.internal".to_owned()),
     }
 }
 
@@ -396,4 +397,35 @@ fn a_symbolic_link_in_the_configurations_place_is_never_replaced() {
             .is_symlink()
     );
     assert_eq!(std::fs::read(&target).unwrap(), b"{}");
+}
+
+/// A broker is a second kind of saved connection (ADR 0034). Every config
+/// written before it loads as direct machines, and a broker survives a
+/// save and a reload.
+#[test]
+fn old_configs_load_as_direct_machines_and_a_broker_round_trips() {
+    use arcen_deck_core::config::ConnectionKind;
+    for input in [
+        "connections.v2.in.json",
+        "connections.v1.in.json",
+        "connections.wss.in.json",
+    ] {
+        let store = parse_saved_connections(&fixture(input)).unwrap();
+        assert!(
+            store
+                .connections
+                .iter()
+                .all(|saved| saved.kind == ConnectionKind::DirectMachine),
+            "{input}"
+        );
+    }
+    let text = br#"{"version":2,"connections":[
+        {"id":"b","kind":"broker","name":"Office","host":"broker.example.internal","port":18444,"transport":"quic","security_mode":"medium"},
+        {"id":"d","kind":"direct","name":"Desk","host":"203.0.113.9","port":18444,"transport":"quic","security_mode":"medium"}]}"#;
+    let store = parse_saved_connections(text).unwrap();
+    assert_eq!(store.connections[0].kind, ConnectionKind::Broker);
+    assert_eq!(store.connections[1].kind, ConnectionKind::DirectMachine);
+    let written = serialize_saved_connections(&store).unwrap();
+    let again = parse_saved_connections(&written).unwrap();
+    assert_eq!(again.connections[0].kind, ConnectionKind::Broker);
 }

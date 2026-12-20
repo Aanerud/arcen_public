@@ -591,6 +591,15 @@ impl SessionHealth {
             clients_connected: 1,
             health_state: observation.assessment.overall.map(health_state_message),
             sample_window_secs: SampleWindowSecs::try_from(HOST_SAMPLE_WINDOW_SECS).ok(),
+            // The clock's state as of this window (ADR 0035), the one
+            // statement every Pier's health stats carry.
+            clock: arcen_telemetry::clock::process_status().map(|status| {
+                arcen_protocol::clock::ClockClaimMsg::ntp(
+                    status.server,
+                    status.synced,
+                    status.offset_ms,
+                )
+            }),
             ..HealthStatsMsg::default()
         }
     }

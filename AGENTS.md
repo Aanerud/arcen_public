@@ -201,6 +201,51 @@ hand it to a shared type, act on what comes back.
 
 ---
 
+## Brokers, pairing and the product boundary
+
+Arcen is complete for one Deck and one Pier. Fleet or management tools outside
+Arcen may sit beside it; a **broker** is the only part of one that Arcen
+knows, and it knows it only as a peer. Rules for every change:
+
+- **Arcen features stand alone.** Each must be complete and useful for one Deck
+  and one Pier. Tools that manage, gather or share many machines live outside
+  Arcen, and Arcen never requires them.
+- **A direct session never changes because brokers exist.** A broker only
+  forwards sessions, unopened and end to end. A Pier has no broker mode.
+- **Never re-encode a Pier's stream for a third party.** ADR 0031 and its
+  "own encode" mode are superseded; Arcen ships no Viewer apps. The only
+  third-party copy is a display share (ADR 0037): the Deck user
+  shares one display, and the Pier sends that display's already-encoded
+  stream to the paired broker, read-only, never re-encoded. It is the one
+  case where a broker receives pixels; the operator's own session stays
+  forwarded unopened.
+- **One crypto provider.** Call `arcen_transport::tls::crypto_provider()` and
+  the `arcen_transport` builders (`client_config_builder`,
+  `server_config_builder`); never name `ring` or `aws-lc-rs` in Deck or Pier
+  code. Key exchange is post-quantum only (X25519MLKEM768), with 256-bit
+  suites only (AES-256-GCM, ChaCha20-Poly1305). Certificates stay classical;
+  never write "quantum-proof" or "fully post-quantum".
+- **Pairing.**
+  - Status and admin answers go only to paired peers.
+  - A Pier and a broker pair on the first sign-in through that broker: the
+    Deck relays the broker's fingerprint, the Pier holds it as pending, and the
+    broker must prove it holds that key (#1051). One Pier, one broker; changing
+    needs `paired-peers revoke-all`. The pairing-only sign-in (#1037) is the
+    manual route.
+  - A Pier stores a token only as a hash.
+  - A status query never claims a session, wakes an agent, displaces a user or
+    disturbs a session.
+- **No jurisdiction-specific governance rules** are hard-coded in the product.
+  Policy for a place is the operator's job.
+- **Public files name no fleet product.** Use "broker", "paired peer" or "fleet
+  or management tools outside Arcen". Internal documents are not part of the
+  public export.
+- **Read** ADRs [0032](docs/adr/0032-post-quantum-key-exchange.md),
+  [0033](docs/adr/0033-paired-peer-status.md),
+  [0034](docs/adr/0034-deck-broker-connections.md),
+  [0035](docs/adr/0035-optional-ntp-server-and-a-shared-frame-clock.md) and
+  [0036](docs/adr/0036-pair-on-first-sign-in-through-a-broker.md).
+
 ## Hard boundaries
 
 - **All first-party source is `AGPL-3.0-only WITH LicenseRef-Arcen-Store-Exception`,
@@ -318,6 +363,9 @@ cargo test --locked -p arcen-transport --features quic
 cargo test --locked -p arcen-transport --features issuer
 cargo clippy --locked -p arcen-transport --features issuer -- -D warnings
 cargo test --locked -p arcen-deck-core --features runtime,egui,wgpu-presenter
+cargo test --locked -p arcen-deck-core --features runtime,test-support \
+  --lib share_tests
+cargo test --locked -p arcen-session --features share-driver
 cargo clippy --locked -p arcen-deck-core --features runtime,egui,wgpu-presenter \
   -- -D warnings
 python3 scripts/check_shared_contracts.py

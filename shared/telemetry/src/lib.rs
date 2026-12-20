@@ -11,6 +11,7 @@ use std::fmt::{Display, Formatter};
 
 use serde::Serialize;
 
+pub mod clock;
 pub mod encoder_admission;
 mod health;
 mod lifecycle;
