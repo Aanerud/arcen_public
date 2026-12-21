@@ -1374,6 +1374,8 @@ serves. Additive: a Pier that does not know these messages never sends
 `flags` = 4 as it refuses any unknown purpose. Nothing here changes what the
 operator's Deck receives.
 
+A Pier sends `share_available` only for a signed-in desktop session, never for a login or pre-sign-in screen.
+
 **Session, control lane (Deck ↔ Pier).**
 
 | Message | Direction | Fields |

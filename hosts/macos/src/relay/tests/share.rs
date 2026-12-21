@@ -100,6 +100,7 @@ async fn session_with(name: &str, share: bool, policy: Option<crate::share::Poli
             policy,
             report_lock: true,
             console: None,
+            agent_uid: Some(UID),
         },
     )
     .await
@@ -112,6 +113,8 @@ struct SessionOpts {
     report_lock: bool,
     /// The console the service reads for a sign-out.
     console: Option<crate::share::ConsoleProbe>,
+    /// The serving agent's account; `None` is the login window's agent.
+    agent_uid: Option<u32>,
 }
 
 async fn session_opts(name: &str, opts: SessionOpts) -> Live {
@@ -120,6 +123,7 @@ async fn session_opts(name: &str, opts: SessionOpts) -> Live {
         policy,
         report_lock,
         console,
+        agent_uid,
     } = opts;
     let (peers, directory) = paired_peers(name);
     let peers = match policy {
@@ -144,7 +148,7 @@ async fn session_opts(name: &str, opts: SessionOpts) -> Live {
             SESSION,
             HandoverRelay {
                 registry: Arc::clone(&registry),
-                agent_uid: Some(UID),
+                agent_uid,
                 connection: SESSION,
                 peer: "127.0.0.1:50000".to_owned(),
                 replay: None,
@@ -186,6 +190,20 @@ async fn session_opts(name: &str, opts: SessionOpts) -> Live {
     ))
     .expect("via");
     send_text(&rig.deck_control, via).await;
+    if agent_uid.is_none() {
+        // The login window's agent serves no signed-in desktop: nothing is
+        // offered, not even a withdrawal.
+        while let Some(text) = next_text(&mut rig.deck_control, Duration::from_secs(1)).await {
+            assert!(ShareAvailableMsg::read(&text).is_none(), "{text}");
+        }
+        return Live {
+            rig,
+            peers,
+            token,
+            share_id: ShareId::from_bytes(&[0; 16]),
+            directory,
+        };
+    }
     let offered = ShareAvailableMsg::read(&deck_text(&mut rig).await).expect("share_available");
     assert!(offered.available);
     let share_id = if share {
@@ -907,6 +925,30 @@ async fn blocking_the_policy_ends_a_live_share_without_a_restart() {
     let _ = std::fs::remove_dir_all(&live.directory);
 }
 
+/// A share is offered only for a signed-in user's desktop: the login window's
+/// agent (no account) is offered nothing, a user's agent is offered one.
+#[tokio::test]
+async fn only_a_signed_in_users_agent_is_offered_a_share() {
+    for (name, agent_uid) in [
+        ("share-login-window", None),
+        ("share-user-agent", Some(UID)),
+    ] {
+        let live = session_opts(
+            name,
+            SessionOpts {
+                share: false,
+                policy: None,
+                report_lock: true,
+                console: None,
+                agent_uid,
+            },
+        )
+        .await;
+        assert_eq!(live.peers.shares().registry().live_count(), 0);
+        let _ = std::fs::remove_dir_all(&live.directory);
+    }
+}
+
 /// No share starts before the agent has said its screen's state; once it
 /// has, one does.
 #[tokio::test]
@@ -918,6 +960,7 @@ async fn no_share_starts_before_the_agent_reports_its_lock_state() {
             policy: None,
             report_lock: false,
             console: None,
+            agent_uid: Some(UID),
         },
     )
     .await;
@@ -994,6 +1037,7 @@ async fn a_native_sign_out_ends_the_share_while_the_agent_keeps_running() {
             policy: None,
             report_lock: true,
             console: Some(probe),
+            agent_uid: Some(UID),
         },
     )
     .await;

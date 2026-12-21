@@ -6,7 +6,8 @@ use arcen_protocol::{ChromaSubsampling, VideoCodec};
 use arcen_session::console_session::{ConsoleNotice, ConsoleRefusal, ForeignService};
 use arcen_telemetry::CorrelationId;
 use serde::{Deserialize, Serialize};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
+use std::time::Instant;
 
 use crate::ipc::PipeStream;
 use crate::{ColorPolicy, HostConfig};
@@ -549,6 +550,15 @@ impl AgentHealth {
         }
         Some(serde_json::from_str(text).unwrap_or_else(|_| Self::new(None)))
     }
+}
+
+/// The agent's word to the broker as Windows signs its session out: it may
+/// precede the service's own notification (`WTS_SESSION_LOGOFF`), which was
+/// measured seconds after the agent had gone.
+pub const AGENT_SESSION_ENDING: &str = "arcen_private_agent_session_ending";
+
+pub fn is_agent_session_ending(text: &str) -> bool {
+    arcen_protocol::lanes::session_text_type(text).as_deref() == Some(AGENT_SESSION_ENDING)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -1482,6 +1492,89 @@ pub(crate) fn selected_user_sid(selected: &SelectedSession) -> &str {
     platform::selected_user_sid(selected)
 }
 
+/// The most recent sign-out per session (session id, when), newest last. A
+/// logon's sign-out is one heard after its attachment began, so only a
+/// session's latest matters. Beyond `SIGNED_OUT_KEPT` sessions the oldest
+/// entry of a session with no live attachment is dropped; an attachment's own
+/// is kept until it ends.
+const SIGNED_OUT_KEPT: usize = 64;
+#[derive(Default)]
+struct SignOuts {
+    heard: Vec<(u32, Instant)>,
+    attached: Vec<u32>,
+}
+static SIGNED_OUT: Mutex<SignOuts> = Mutex::new(SignOuts {
+    heard: Vec::new(),
+    attached: Vec::new(),
+});
+/// Rung at each sign-out heard, so a live relay acts on it at once.
+pub(crate) static BELL: LazyLock<tokio::sync::watch::Sender<()>> =
+    LazyLock::new(|| tokio::sync::watch::channel(()).0);
+
+/// Keeps `session_id`'s sign-out evidence while an attachment to it lives.
+pub(crate) struct Attached(u32);
+
+impl Attached {
+    pub(crate) fn new(session_id: u32) -> Self {
+        let mut state = SIGNED_OUT.lock().unwrap_or_else(|e| e.into_inner());
+        state.attached.push(session_id);
+        Self(session_id)
+    }
+}
+
+impl Drop for Attached {
+    fn drop(&mut self) {
+        let mut state = SIGNED_OUT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(at) = state.attached.iter().position(|&id| id == self.0) {
+            state.attached.swap_remove(at);
+        }
+        state.trim();
+    }
+}
+
+impl SignOuts {
+    fn record(&mut self, session_id: u32, at: Instant) {
+        self.heard.retain(|&(id, _)| id != session_id);
+        self.heard.push((session_id, at));
+        self.trim();
+    }
+
+    fn trim(&mut self) {
+        while self.heard.len() > SIGNED_OUT_KEPT {
+            let Some(at) = self
+                .heard
+                .iter()
+                .position(|(id, _)| !self.attached.contains(id))
+            else {
+                break;
+            };
+            self.heard.remove(at);
+        }
+    }
+}
+
+/// The service's word that `session_id` is signing out (one per sign-out).
+pub(crate) fn note_sign_out(session_id: u32) {
+    let mut state = SIGNED_OUT.lock().unwrap_or_else(|e| e.into_inner());
+    state.record(session_id, Instant::now());
+    drop(state);
+    BELL.send_replace(());
+}
+
+/// Whether the service heard `session_id` sign out after `since`, when the
+/// attachment began.
+pub(crate) fn signed_out_since(session_id: u32, since: Instant) -> bool {
+    let state = SIGNED_OUT.lock().unwrap_or_else(|e| e.into_inner());
+    state
+        .heard
+        .iter()
+        .any(|&(id, at)| id == session_id && since <= at)
+}
+
+/// Whether Windows says `session_id` is locked now: the answer
+/// `observe_session` ends an attachment on.
+pub(crate) use platform::session_locked;
+
 pub(crate) fn observe_bound(
     identity: &WindowsSessionIdentity,
     expected_sid: &str,
@@ -1523,7 +1616,68 @@ pub(crate) mod test_probe {
             .insert(session_id, answer);
     }
 
+    static HELD: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+    /// The held ids whose probe has been entered: the handshake that tells a
+    /// test the relay is inside the probe, with no guess at when.
+    static ENTERED: std::sync::LazyLock<tokio::sync::watch::Sender<Vec<u32>>> =
+        std::sync::LazyLock::new(|| tokio::sync::watch::channel(Vec::new()).0);
+
+    /// Holds (or frees) the native observation of `session_id`: a probe that
+    /// takes a while, as the monitor's blocking one can.
+    pub(crate) fn hold(session_id: u32, held: bool) {
+        let mut ids = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+        ids.retain(|id| *id != session_id);
+        ENTERED.send_modify(|entered| entered.retain(|id| *id != session_id));
+        if held {
+            ids.push(session_id);
+        }
+    }
+
+    /// Returns once a probe of `session_id` is stuck in its hold; bounded.
+    pub(crate) async fn held_entered(session_id: u32) {
+        let mut entered = ENTERED.subscribe();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            entered.wait_for(|ids| ids.contains(&session_id)),
+        )
+        .await
+        .expect("the probe was entered")
+        .expect("the handshake lives");
+    }
+
+    static LOCKED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+    /// The session is locked, as far as a test's `session_locked` is asked.
+    pub(crate) fn set_locked(session_id: u32) {
+        LOCKED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(session_id);
+    }
+
+    pub(super) fn locked(session_id: u32) -> bool {
+        LOCKED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&session_id)
+    }
+
     pub(super) fn answer(session_id: u32) -> Option<Result<(), String>> {
+        if HELD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&session_id)
+        {
+            ENTERED.send_modify(|entered| entered.push(session_id));
+        }
+        while HELD
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&session_id)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         ANSWERS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -2294,6 +2448,11 @@ mod platform {
     }
 
     fn query_session_unlocked(session_id: u32) -> Result<bool, String> {
+        query_session_flags(session_id).map(|flags| flags == WTS_SESSIONSTATE_UNLOCK)
+    }
+
+    /// The session's lock flag; `u32::MAX` when WTS gives no level-1 record.
+    fn query_session_flags(session_id: u32) -> Result<u32, String> {
         let mut buffer = PWSTR::null();
         let mut bytes = 0u32;
         // SAFETY: output pointers are valid and the returned WTS allocation is released below.
@@ -2326,7 +2485,7 @@ mod platform {
         };
         // SAFETY: WTS allocated this buffer and it is freed exactly once.
         unsafe { WTSFreeMemory(buffer.0.cast()) };
-        Ok(flags == WTS_SESSIONSTATE_UNLOCK)
+        Ok(flags)
     }
 
     /// The session Windows considers to be on the physical display ("the
@@ -3155,6 +3314,15 @@ mod platform {
         quoted
     }
 
+    pub fn session_locked(session_id: u32) -> bool {
+        #[cfg(test)]
+        if super::test_probe::locked(session_id) {
+            return true;
+        }
+        let lock = windows::Win32::System::RemoteDesktop::WTS_SESSIONSTATE_LOCK;
+        query_session_flags(session_id) == Ok(lock)
+    }
+
     pub fn observe_session(identity: &WindowsSessionIdentity) -> Result<(), String> {
         observe_session_account(identity)?;
         if !query_session_unlocked(identity.session_id)? {
@@ -3624,6 +3792,11 @@ mod platform {
         use super::*;
 
         #[test]
+        fn a_session_whose_flag_cannot_be_read_is_not_locked() {
+            assert!(!session_locked(u32::MAX - 7));
+        }
+
+        #[test]
         fn no_user_console_snapshot_is_local_and_logon_eligible() {
             let console_id = unsafe { WTSGetActiveConsoleSessionId() };
             assert_ne!(console_id, u32::MAX, "no active physical console");
@@ -3803,6 +3976,10 @@ mod platform {
         Err("Windows session log ACLs are unavailable on this platform".to_string())
     }
 
+    pub fn session_locked(_session_id: u32) -> bool {
+        false
+    }
+
     pub fn observe_session(_identity: &WindowsSessionIdentity) -> Result<(), String> {
         Err("Windows WTS sessions are unavailable on this platform".to_string())
     }
@@ -3893,6 +4070,61 @@ mod platform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sign_out_history_is_bounded_and_keeps_a_live_attachments_own() {
+        let start = Instant::now();
+        let mut state = SignOuts::default();
+        for _ in 0..1000 {
+            state.record(7, Instant::now());
+        }
+        assert_eq!(state.heard.len(), 1);
+        state.attached.push(9);
+        state.record(9, Instant::now());
+        for id in 100..400 {
+            state.record(id, Instant::now());
+        }
+        assert_eq!(state.heard.len(), SIGNED_OUT_KEPT);
+        assert!(state.heard.iter().any(|&(id, at)| id == 9 && start <= at));
+        assert!(state.heard.iter().all(|&(id, _)| id != 7));
+        state.attached.clear();
+        state.trim();
+        assert_eq!(state.heard.len(), SIGNED_OUT_KEPT);
+    }
+
+    #[test]
+    fn a_live_attachments_sign_out_survives_a_flood_through_the_public_path() {
+        let id = 0xFFFF_0001;
+        let guard = Attached::new(id);
+        let since = Instant::now();
+        note_sign_out(id);
+        for other in 0xFFFE_0000..0xFFFE_0000 + 200 {
+            note_sign_out(other);
+        }
+        assert!(signed_out_since(id, since));
+        drop(guard);
+    }
+
+    #[test]
+    fn two_attachments_to_one_session_keep_its_sign_out_until_the_last_ends() {
+        let id = 0xFFFD_0001;
+        let flood = |first: u32| {
+            for other in first..first + SIGNED_OUT_KEPT as u32 + 10 {
+                note_sign_out(other);
+            }
+        };
+        let (first, second) = (Attached::new(id), Attached::new(id));
+        let since = Instant::now();
+        note_sign_out(id);
+        flood(0xFFFD_1000);
+        assert!(signed_out_since(id, since), "both attached");
+        drop(first);
+        flood(0xFFFD_2000);
+        assert!(signed_out_since(id, since), "one attachment is left");
+        drop(second);
+        flood(0xFFFD_3000);
+        assert!(!signed_out_since(id, since), "the last ended: evicted");
+    }
 
     /// R4-05: the broker's lock of a session that will not lock proves the
     /// pinned logon again right before `WTSDisconnectSession`, which names

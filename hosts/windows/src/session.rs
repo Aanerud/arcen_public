@@ -14008,6 +14008,8 @@ where
     };
     let mut audio_capture = AudioRuntime::start(attachment_audio, Arc::clone(&audio)).await;
     let (control_tx, control_rx) = mpsc::channel::<WriterControl>(CONTROL_QUEUE_CAPACITY);
+    let sign_out_slot = Arc::new(crate::session_end::SignOutSlot::default());
+    crate::session_end::tell_broker_on_sign_out(&sign_out_slot);
     let audio_send_state = audio_capture.send_state();
     let video_stats = Arc::new(WriterVideoStats::default());
     let video_writes = Arc::new(arcen_media::video::VideoWriteMeter::default());
@@ -14020,6 +14022,7 @@ where
         Arc::clone(&audio_send_state),
         Arc::clone(&video_stats),
         Arc::clone(&video_writes),
+        sign_out_slot,
     ));
     let rate_control_enabled = std::env::var("ARCEN_RATE_CONTROL").as_deref() != Ok("0");
     let latest_path_signal = Arc::new(std::sync::Mutex::new(None));
@@ -16812,6 +16815,7 @@ async fn writer_loop<S>(
     audio_state: Arc<AudioSendState>,
     video_stats: Arc<WriterVideoStats>,
     video_writes: Arc<arcen_media::video::VideoWriteMeter>,
+    sign_out: Arc<crate::session_end::SignOutSlot>,
 ) -> WriterExit<S>
 where
     S: Sink<Message> + Unpin,
@@ -16826,6 +16830,7 @@ where
         audio_state,
         video_stats,
         video_writes,
+        &sign_out,
     )
     .await;
     WriterExit { sink, result }
@@ -16856,6 +16861,7 @@ async fn writer_loop_inner<S>(
     audio_state: Arc<AudioSendState>,
     video_stats: Arc<WriterVideoStats>,
     video_writes: Arc<arcen_media::video::VideoWriteMeter>,
+    sign_out: &crate::session_end::SignOutSlot,
 ) -> Result<(), String>
 where
     S: Sink<Message> + Unpin,
@@ -16873,6 +16879,7 @@ where
         }
         let outbound = tokio::select! {
             biased;
+            ack = sign_out.next() => WriterItem::SignOut(ack),
             control = control.recv(), if control_open => match control {
                 Some(WriterControl::Message(message)) => WriterItem::Message(message),
                 Some(WriterControl::AudioBarrier(ack)) => WriterItem::AudioBarrier(ack),
@@ -16912,6 +16919,18 @@ where
             WriterItem::Message(message) => {
                 clipboard_allowed = true;
                 (message, None, None)
+            }
+            WriterItem::SignOut(ack) => {
+                if let Some(ack) = ack {
+                    let text = format!(
+                        "{{\"type\":\"{}\"}}",
+                        crate::windows_session::AGENT_SESSION_ENDING
+                    );
+                    send_ws_with_timeout(sink, Message::Text(text.into()), WS_WRITE_TIMEOUT)
+                        .await?;
+                    let _ = ack.send(());
+                }
+                continue;
             }
             WriterItem::Refine(record) => {
                 video
@@ -17010,6 +17029,7 @@ where
 }
 
 enum WriterItem {
+    SignOut(Option<std::sync::mpsc::SyncSender<()>>),
     Message(Message),
     Video {
         monitor_id: u16,
@@ -18949,6 +18969,9 @@ where
         ))
     });
     let mut deferred_close = None;
+    // Only a sign-out heard after this point is this logon's.
+    let logon_mark = Instant::now();
+    let _sign_out_evidence = crate::windows_session::Attached::new(windows_session.session_id);
     let outcome = relay_attachment_with_usbip(
         client,
         agent,
@@ -18971,6 +18994,7 @@ where
         client,
         shares,
         &outcome,
+        (windows_session.session_id, logon_mark),
         deferred_close,
         usbip.release_all("the attachment ended"),
     )
@@ -18987,16 +19011,25 @@ async fn end_attachment<C>(
     client: &mut C,
     shares: Option<crate::share::ShareObserver>,
     outcome: &RelayOutcome,
+    session: (u32, Instant),
     deferred_close: Option<Message>,
     release_devices: impl std::future::Future<Output = ()>,
 ) where
     C: Sink<Message> + Unpin,
     C::Error: std::fmt::Display,
 {
-    let owed = shares
-        .map(|shares| shares.finish(share_end_reason(outcome)))
-        .unwrap_or_default();
+    // The shares stop now, the Deck is told nothing yet: what ended the session
+    // may need a moment, and nothing may flow to a share meanwhile.
+    let live = shares.as_ref().is_some_and(|shares| {
+        shares.session().live_shares() > 0 && shares.session().begin_end() > 0
+    });
     let tell_the_deck = async {
+        // The reason may wait for a sign-out (only with a share live); the
+        // devices are released alongside, never behind it.
+        let mut owed = Vec::new();
+        if let Some(shares) = shares {
+            owed = shares.finish(share_end_reason(outcome, session, live).await);
+        }
         // A Deck that is already gone is not waited for.
         if deck_may_be_listening(outcome) && !owed.is_empty() {
             let _ = tokio::time::timeout(Duration::from_secs(2), async {
@@ -19078,20 +19111,40 @@ fn deck_may_be_listening(outcome: &RelayOutcome) -> bool {
     )
 }
 
-/// Why an attachment's shares end with it.
-fn share_end_reason(outcome: &RelayOutcome) -> arcen_protocol::share::ShareEndReason {
+/// How long the shares of an attachment whose agent failed wait to hear the
+/// session is signing out: Windows ends the agent as it tells the service,
+/// in either order. A real agent failure pays it once, only with a share live.
+const SIGN_OUT_GRACE: Duration = Duration::from_secs(1);
+use crate::windows_session::{session_locked, signed_out_since};
+
+/// Whether this logon's sign-out is heard within the grace: the agent and the
+/// notice may come in either order, and a notice after the deadline is not one.
+async fn sign_out_heard(session: (u32, Instant)) -> bool {
+    let mut bell = crate::windows_session::BELL.subscribe();
+    let heard = bell.wait_for(|_| signed_out_since(session.0, session.1));
+    let heard = matches!(tokio::time::timeout(SIGN_OUT_GRACE, heard).await, Ok(Ok(_)));
+    heard
+}
+
+/// Why the shares end with their attachment (`live`: one is still live). A sign-out only on the service's
+/// word that this logon's session signed out, a lock only on the session's own
+/// answer that it is locked; any other failure or loss is the session ending.
+async fn share_end_reason(
+    outcome: &RelayOutcome,
+    session: (u32, Instant),
+    live: bool,
+) -> arcen_protocol::share::ShareEndReason {
     use arcen_protocol::share::ShareEndReason;
     match outcome {
+        _ if !live => ShareEndReason::SessionEnded,
         RelayOutcome::ExplicitClose | RelayOutcome::UnexpectedLoss(_) => {
             ShareEndReason::Disconnected
         }
-        RelayOutcome::NativeSessionEnded(error) => {
-            crate::share::end_reason_for_native_session(error)
-        }
-        RelayOutcome::BrokerShutdown
-        | RelayOutcome::HandedOver
-        | RelayOutcome::AgentFailure(_)
-        | RelayOutcome::ResumeAuthorityFailure(_) => ShareEndReason::SessionEnded,
+        // Heard already, whatever else was seen since (a failed probe included).
+        _ if signed_out_since(session.0, session.1) => ShareEndReason::SignedOut,
+        RelayOutcome::AgentFailure(_) if sign_out_heard(session).await => ShareEndReason::SignedOut,
+        RelayOutcome::NativeSessionEnded(_) if session_locked(session.0) => ShareEndReason::Locked,
+        _ => ShareEndReason::SessionEnded,
     }
 }
 
@@ -19126,6 +19179,8 @@ where
     CE: std::fmt::Display,
     A: AsyncRead + AsyncWrite + Unpin,
 {
+    let (since, mut signed_out) = (Instant::now(), false);
+    let mut bell = crate::windows_session::BELL.subscribe();
     let mut session_monitor = tokio::time::interval(Duration::from_secs(2));
     session_monitor.tick().await;
     let mut usbip_watch = tokio::time::interval(crate::usb_forward::broker::WATCH_INTERVAL);
@@ -19176,6 +19231,19 @@ where
     loop {
         tokio::select! {
             biased;
+            // This logon's sign-out, once, whatever the shares: they end now (agent
+            // or no) and no share starts again. First in this
+            // biased select, so a start already queued cannot win.
+            _ = async {
+                bell.wait_for(|_| signed_out_since(windows_session.session_id, since)).await.is_ok()
+            }, if !signed_out && shares.is_some() => {
+                signed_out = true;
+                if let Some(shares) = shares.as_deref().map(|shares| shares.session()) {
+                    shares.begin_end();
+                    shares.end(arcen_protocol::share::ShareEndReason::SignedOut);
+                    shares.close();
+                }
+            },
             event = async {
                 match lane_relay.as_mut() {
                     Some(relay) => relay.0.next_event().await,
@@ -19321,6 +19389,7 @@ where
                     if AgentControl::is_reserved(text.as_ref())
                         || AgentStreamingReady::is(text.as_ref())
                         || AgentHealth::decode(text.as_ref()).is_some()
+                        || crate::windows_session::is_agent_session_ending(text.as_ref())
                         || AgentAttachmentCommand::is_reserved(text.as_ref())
                         || crate::usb_forward::is_reserved(text.as_ref())
                         || client_text_is_refused(text.as_ref())
@@ -19436,6 +19505,10 @@ where
                         return RelayOutcome::AgentFailure(
                             "session agent returned an unexpected attachment status".to_string()
                         );
+                    }
+                    if crate::windows_session::is_agent_session_ending(text.as_ref()) {
+                        crate::windows_session::note_sign_out(windows_session.session_id);
+                        continue;
                     }
                     if let Some(health) = AgentHealth::decode(text.as_ref()) {
                         service_health.record(health.committed);
@@ -25847,6 +25920,127 @@ mod tests {
         );
     }
 
+    /// A sink that takes each text after `delay` (forever when `None`), noting it.
+    fn slow_sink(
+        seen: Arc<StdMutex<Vec<String>>>,
+        delay: Option<Duration>,
+    ) -> std::pin::Pin<Box<impl futures_util::Sink<Message, Error = String>>> {
+        Box::pin(futures_util::sink::unfold(
+            seen,
+            move |seen, message: Message| async move {
+                match delay {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => std::future::pending::<()>().await,
+                }
+                if let Message::Text(text) = message {
+                    seen.lock().unwrap().push(text.to_string());
+                }
+                Ok::<_, String>(seen)
+            },
+        ))
+    }
+
+    /// A writer over `sink` with eight queued control texts, and the slot its
+    /// sign-out notice goes through.
+    fn busy_writer<S>(
+        sink: S,
+    ) -> (
+        tokio::task::JoinHandle<WriterExit<S>>,
+        std::sync::Weak<crate::session_end::SignOutSlot>,
+        mpsc::Sender<WriterControl>,
+    )
+    where
+        S: futures_util::Sink<Message, Error = String> + Unpin + Send + 'static,
+    {
+        let video = Arc::new(OutboundVideoMux::new_with_capacity([0], 1).expect("mux"));
+        let audio = Arc::new(LatestQueue::new(1));
+        video.close_and_clear_all();
+        audio.close();
+        let (control_tx, control_rx) = mpsc::channel(8);
+        for _ in 0..8 {
+            control_tx
+                .try_send(WriterControl::Message(Message::Text("queued".into())))
+                .unwrap();
+        }
+        let slot = Arc::new(crate::session_end::SignOutSlot::default());
+        let weak = Arc::downgrade(&slot);
+        let writer = tokio::spawn(writer_loop(
+            sink,
+            video,
+            audio,
+            closed_clipboard_queue(),
+            control_rx,
+            Arc::new(AudioSendState::default()),
+            Arc::new(WriterVideoStats::default()),
+            Arc::default(),
+            slot,
+        ));
+        (writer, weak, control_tx)
+    }
+
+    /// The control queue is full and the writer slow: the sign-out notice does
+    /// not wait behind the queue, is written once, and is acknowledged inside
+    /// its budget.
+    #[tokio::test]
+    async fn the_sign_out_notice_is_taken_before_a_full_queue_and_acknowledged() {
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let (writer, weak, _control) = busy_writer(slow_sink(
+            Arc::clone(&seen),
+            Some(Duration::from_millis(40)),
+        ));
+        let sent = tokio::task::spawn_blocking(move || {
+            crate::session_end::send_notice(&weak, Duration::from_secs(1))
+        })
+        .await
+        .unwrap();
+        assert!(sent, "the notice was written and acknowledged");
+        let seen = seen.lock().unwrap().clone();
+        let at = seen.iter().position(|text| text.contains("session_ending"));
+        assert!(at.is_some_and(|at| at <= 1), "{seen:?}");
+        assert_eq!(
+            seen.iter()
+                .filter(|text| text.contains("session_ending"))
+                .count(),
+            1
+        );
+        writer.abort();
+    }
+
+    /// A writer that never finishes its write cannot hold a sign-out: the
+    /// notice gives up at its deadline. A writer that is gone answers at once.
+    #[tokio::test]
+    async fn a_blocked_or_dead_writer_cannot_hold_the_sign_out() {
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let (writer, weak, _control) = busy_writer(slow_sink(seen, None));
+        let started = std::time::Instant::now();
+        let blocked = weak.clone();
+        let sent = tokio::task::spawn_blocking(move || {
+            crate::session_end::send_notice(&blocked, Duration::from_millis(300))
+        })
+        .await
+        .unwrap();
+        assert!(!sent);
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "{:?}",
+            started.elapsed()
+        );
+        writer.abort();
+        let _ = writer.await;
+        let started = std::time::Instant::now();
+        let sent = tokio::task::spawn_blocking(move || {
+            crate::session_end::send_notice(&weak, Duration::from_secs(1))
+        })
+        .await
+        .unwrap();
+        assert!(!sent);
+        assert!(
+            started.elapsed() < Duration::from_millis(200),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
     #[tokio::test]
     async fn closed_queues_stop_writer_without_waiting_for_client_io() {
         let video = Arc::new(
@@ -25866,6 +26060,7 @@ mod tests {
             control_rx,
             Arc::new(AudioSendState::default()),
             Arc::new(WriterVideoStats::default()),
+            Arc::default(),
             Arc::default(),
         );
         let result = tokio::time::timeout(Duration::from_millis(50), writer)
@@ -25941,6 +26136,7 @@ mod tests {
             Arc::new(AudioSendState::default()),
             Arc::new(WriterVideoStats::default()),
             Arc::default(),
+            Arc::default(),
         );
         // The writer keeps waiting for more; what it wrote so far is what
         // matters.
@@ -25998,6 +26194,7 @@ mod tests {
             Arc::new(AudioSendState::default()),
             Arc::clone(&rejected_stats),
             Arc::default(),
+            Arc::default(),
         )
         .await
         .result
@@ -26034,6 +26231,7 @@ mod tests {
             control_rx,
             Arc::new(AudioSendState::default()),
             Arc::clone(&delivered_stats),
+            Arc::default(),
             Arc::default(),
         ));
         tokio::time::timeout(Duration::from_secs(1), async {
@@ -26108,6 +26306,7 @@ mod tests {
             audio_state,
             Arc::new(WriterVideoStats::default()),
             Arc::default(),
+            Arc::default(),
         ));
 
         tokio::time::timeout(Duration::from_millis(100), async {
@@ -26164,6 +26363,7 @@ mod tests {
             control_rx,
             Arc::clone(&audio_state),
             Arc::new(WriterVideoStats::default()),
+            Arc::default(),
             Arc::default(),
         ));
         let policy = AudioPolicy {
@@ -26322,6 +26522,7 @@ mod tests {
             Arc::new(AudioSendState::default()),
             Arc::new(WriterVideoStats::default()),
             Arc::default(),
+            Arc::default(),
         )
         .await
         .unwrap();
@@ -26353,6 +26554,7 @@ mod tests {
             control_rx,
             runtime.send_state(),
             Arc::new(WriterVideoStats::default()),
+            Arc::default(),
             Arc::default(),
         ));
 
@@ -26555,6 +26757,7 @@ mod tests {
             control_rx,
             audio_state,
             Arc::new(WriterVideoStats::default()),
+            Arc::default(),
             Arc::default(),
         ));
         tokio::time::timeout(Duration::from_secs(1), async {

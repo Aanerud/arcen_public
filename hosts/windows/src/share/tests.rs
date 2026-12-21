@@ -59,15 +59,3 @@ fn a_hello_without_multi_monitor_serves_one_stream_as_monitor_one() {
         ])
     );
 }
-
-#[test]
-fn the_native_session_ending_is_told_as_a_lock_or_a_sign_out() {
-    assert_eq!(
-        end_reason_for_native_session("Windows session is no longer connected and unlocked"),
-        ShareEndReason::Locked
-    );
-    assert_eq!(
-        end_reason_for_native_session("Windows session 7 is gone"),
-        ShareEndReason::SignedOut
-    );
-}

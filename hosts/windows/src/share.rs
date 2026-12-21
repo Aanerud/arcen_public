@@ -427,15 +427,5 @@ pub fn is_key_frame_request(text: &str) -> bool {
     session_text_type(text).as_deref() == Some(REQUEST_FULL_FRAME)
 }
 
-/// Why the shares of an attachment end with it, for a session the native
-/// observation lost: a lock, or a sign-out.
-pub fn end_reason_for_native_session(error: &str) -> ShareEndReason {
-    if error.contains("unlocked") || error.contains("locked") {
-        ShareEndReason::Locked
-    } else {
-        ShareEndReason::SignedOut
-    }
-}
-
 #[cfg(test)]
 mod tests;

@@ -5374,6 +5374,50 @@ async fn close_after_shares(
     }
 }
 
+/// Tells every share why the desktop under the attachment ended, flushed to
+/// the control lane before the terminal Close. Only native evidence is a
+/// sign-out: the launcher's logind proof (`session_ended`), waited for up to
+/// the settle bound when the desktop vanished or input was lost, since the
+/// compositor can exit before logind reports. A desktop that stayed locked is
+/// `locked`; any other end of the whole session is `session_ended`, never a
+/// guessed sign-out and never `monitor_left` (the registry says that itself).
+async fn end_shares_before_close(
+    shares: &share::ShareFeed,
+    updates: Option<&mut crate::session::launcher::ConsoleDeskUpdates>,
+    end: SessionEndReason,
+    deck_reason: &str,
+) {
+    let wait = deck_reason == DESKTOP_ENDED_REASON || end == SessionEndReason::InputLost;
+    let mut signed_out = false;
+    // With shares live they are cancelled at once, before any wait; with none
+    // the teardown is never delayed.
+    let shared = shares.live_shares() > 0 && shares.begin_end() > 0;
+    if let Some(updates) = updates {
+        if wait && shared {
+            let settle = arcen_session::console_session::wayland_attach::SIGN_OUT_SETTLE;
+            let _ = tokio::time::timeout(settle, updates.wait_for(|now| now.session_ended)).await;
+        }
+        signed_out = updates.borrow().session_ended;
+    }
+    shares
+        .finish_flushing(desktop_loss_share_reason(deck_reason, signed_out))
+        .await;
+}
+
+fn desktop_loss_share_reason(
+    deck_reason: &str,
+    signed_out: bool,
+) -> arcen_protocol::share::ShareEndReason {
+    use arcen_protocol::share::ShareEndReason;
+    if signed_out {
+        ShareEndReason::SignedOut
+    } else if deck_reason == DESKTOP_STAYED_LOCKED_REASON {
+        ShareEndReason::Locked
+    } else {
+        ShareEndReason::SessionEnded
+    }
+}
+
 /// Asks logind whether the bound desktop is locked (ADR 0037: a lock ends
 /// every share): a joined console, or a desktop Arcen created through logind,
 /// whichever session the lease binds.
@@ -5468,10 +5512,11 @@ async fn run_ws(
         })
         .map(Arc::new);
     // Records the broker a Deck names after its sign-in (ADR 0036).
-    let via_broker = paired_book
-        .clone()
-        .zip(arcen_session::auth_throttle::peer_address(&remote_host))
-        .map(|(book, source)| Arc::new(ViaBrokerNote::new(book, source)));
+    let via_broker = share::via_broker_note(
+        paired_book.clone(),
+        arcen_session::auth_throttle::peer_address(&remote_host),
+        cfg.auth_mode != AuthMode::None,
+    );
     let (authenticated, session_log_id) = if cfg.auth_mode == AuthMode::None {
         let session_log_id = match fallback_session_log_id() {
             Ok(value) => value,
@@ -12599,6 +12644,22 @@ async fn run_attachment(
     // The single capture's replacement epoch being started (a restart, the
     // Auto epoch after a Speed shortfall, or a resize), beside the loop.
     let mut epoch_replacement: Option<EpochReplacement<'_>> = None;
+    // The Deck's input stops when a share's end begins (the teardown repeats it).
+    share_feed.on_halt({
+        // The input lane worker is the first reader.
+        let (input, dispatcher, worker) = (
+            Arc::clone(&input_controller),
+            dispatcher.abort_handle(),
+            lane_readers[0].abort_handle(),
+        );
+        let parked = Mutex::new(None);
+        move || {
+            dispatcher.abort();
+            if let Some(controller) = lane_workers::halt_input(&input, &worker) {
+                *lock_recover(&parked) = Some(controller);
+            }
+        }
+    });
     let end_reason = loop {
         tokio::select! {
             changed = async {
@@ -12710,6 +12771,7 @@ async fn run_attachment(
                     ConsoleRefusal::OtherProductStarted.into()
                 };
                 let reason = notice.deck_reason();
+                end_shares_before_close(&share_feed, desk_updates.as_mut(), SessionEndReason::ConsoleTakenOver, &reason).await;
                 if ctrl_tx
                     .send_required(close_with_reason(&reason), "console_taken_over_close")
                     .await
@@ -12750,6 +12812,7 @@ async fn run_attachment(
                         // Fail safe: nothing reached another session; the
                         // desktop is handed back as on any detach.
                         warn!(target: INPUT, %reason, "joined console input could not be kept to the desktop; ending the attachment");
+                        end_shares_before_close(&share_feed, desk_updates.as_mut(), SessionEndReason::InputLost, &reason).await;
                         if ctrl_tx
                             .send_required(close_with_reason(&reason), "joined_input_lost_close")
                             .await
@@ -12770,6 +12833,7 @@ async fn run_attachment(
                     }
                     _ => "session input could not be restored",
                 };
+                end_shares_before_close(&share_feed, desk_updates.as_mut(), SessionEndReason::InputLost, reason).await;
                 if ctrl_tx
                     .send_required(close_with_reason(reason), "input_lost_close")
                     .await
@@ -12806,6 +12870,7 @@ async fn run_attachment(
                     MonitorRecoveryStep::Try(recovery) => monitor_recovery = Some(recovery),
                     MonitorRecoveryStep::Ignored => {}
                     MonitorRecoveryStep::EndAll(close) => {
+                        end_shares_before_close(&share_feed, desk_updates.as_mut(), SessionEndReason::MediaEnded, close).await;
                         if ctrl_tx
                             .send_required(close_with_reason(close), "monitor_capture_replacement_close")
                             .await
@@ -12844,6 +12909,7 @@ async fn run_attachment(
                 let mut refused_retirement = None;
                 let decision = match outcome {
                     MonitorTry::DesktopGone(close) => {
+                        end_shares_before_close(&share_feed, desk_updates.as_mut(), SessionEndReason::MediaEnded, close).await;
                         if ctrl_tx
                             .send_required(close_with_reason(close), "monitor_capture_replacement_close")
                             .await
@@ -12864,6 +12930,7 @@ async fn run_attachment(
                                         "a monitor's replacement lost its pinned recovery AU; every monitor ends together"
                                     );
                                     replacement_pump.abort();
+                                    end_shares_before_close(&share_feed, desk_updates.as_mut(), SessionEndReason::MediaEnded, MONITOR_KEEPS_FAILING).await;
                                     if ctrl_tx
                                         .send_required(close_with_reason(MONITOR_KEEPS_FAILING), "monitor_capture_replacement_close")
                                         .await
@@ -12946,6 +13013,7 @@ async fn run_attachment(
                         }
                     }
                     MonitorRecoveryStep::EndAll(close) => {
+                        end_shares_before_close(&share_feed, desk_updates.as_mut(), SessionEndReason::MediaEnded, close).await;
                         if ctrl_tx
                             .send_required(close_with_reason(close), "monitor_capture_replacement_close")
                             .await
@@ -12989,6 +13057,7 @@ async fn run_attachment(
                         // run, so its end is never stale; nothing to restart.
                         MonitorRecoveryStep::Ignored => break reason,
                         MonitorRecoveryStep::EndAll(close) => {
+                            end_shares_before_close(&share_feed, desk_updates.as_mut(), SessionEndReason::MediaEnded, close).await;
                             if ctrl_tx
                                 .send_required(close_with_reason(close), "monitor_capture_replacement_close")
                                 .await
@@ -13050,6 +13119,7 @@ async fn run_attachment(
                 match outcome {
                     EpochTry::WriterEnded => break SessionEndReason::WriterEnded,
                     EpochTry::Restart(RestartTry::Ends(reason)) => {
+                        end_shares_before_close(&share_feed, desk_updates.as_mut(), SessionEndReason::MediaEnded, reason).await;
                         if ctrl_tx
                             .send_required(close_with_reason(reason), "capture_replacement_close")
                             .await
@@ -13114,6 +13184,7 @@ async fn run_attachment(
                             Ok(epoch) => epoch,
                             Err(reason) => {
                                 warn!(target: MEDIA, reason, "Speed could not be replaced by Auto; ending the attachment");
+                                end_shares_before_close(&share_feed, desk_updates.as_mut(), SessionEndReason::MediaEnded, "video capture could not continue after Speed fell below its floor").await;
                                 if ctrl_tx
                                     .send_required(close_with_reason("video capture could not continue after Speed fell below its floor"), "speed_guard_close")
                                     .await
@@ -13183,6 +13254,7 @@ async fn run_attachment(
                         } = match outcome {
                             Ok(resized) => resized,
                             Err(reason) => {
+                                end_shares_before_close(&share_feed, desk_updates.as_mut(), SessionEndReason::MediaEnded, reason).await;
                                 if ctrl_tx
                                     .send_required(close_with_reason(reason), "wayland_resize_close")
                                     .await

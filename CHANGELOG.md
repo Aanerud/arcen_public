@@ -6,6 +6,33 @@ All notable changes to Arcen are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.25.1] — 2026-12-21
+
+A fixes release for the display share. A share now ends with the right
+reason when the desktop is signed out, locked or ended, a share is offered
+only for a signed-in desktop, and a Deck wipes the sign-in secrets it sends as
+soon as they are on their way. 0.25.1 makes no protocol change, so a 0.25.0
+Deck and a 0.25.1 Pier work together.
+
+### Windows Pier
+
+- Signing out of Windows ends a display share with "signed out", before the share closes.
+- The Pier keeps a bounded record of sign-outs, so a long-running Pier no longer grows it.
+
+### Linux Pier
+
+- When the desktop behind a display share is signed out or ended, the people watching are told why before the share closes.
+- A share that is ending while the desktop locks is ended once, with one reason.
+- A lab build that runs without sign-in never offers a display share.
+
+### macOS Pier (preview)
+
+- A display share is offered only for a signed-in desktop, never for the login window.
+
+### macOS Deck and Windows Deck
+
+- The Deck wipes the sign-in, broker and pairing secrets it sends from memory once the connection has taken them.
+
 ## [0.25.0] — 2026-12-20
 
 0.25.0 breaks compatibility. Update every Deck and Pier together. Every
@@ -3779,7 +3806,8 @@ exist.
   and SmartScreen prompts.
 - The macOS Pier, a Linux Deck and a Windows Deck do not exist yet.
 
-[Unreleased]: https://github.com/Aanerud/arcen_public/compare/v0.25.0...HEAD
+[Unreleased]: https://github.com/Aanerud/arcen_public/compare/v0.25.1...HEAD
+[0.25.1]: https://github.com/Aanerud/arcen_public/compare/v0.25.0...v0.25.1
 [0.25.0]: https://github.com/Aanerud/arcen_public/compare/v0.24.2...v0.25.0
 [0.24.2]: https://github.com/Aanerud/arcen_public/compare/v0.24.1...v0.24.2
 [0.24.1]: https://github.com/Aanerud/arcen_public/compare/v0.24.0...v0.24.1

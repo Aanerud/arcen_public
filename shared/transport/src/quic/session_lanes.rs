@@ -44,6 +44,7 @@ use arcen_telemetry::lifecycle_fields::PreauthEnd;
 use bytes::Bytes;
 use quinn::{Connection, ConnectionError, VarInt};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use zeroize::Zeroize;
 
 use super::{
     DirectQuicDialParams, Lane, LaneConnection, LaneExit, LaneOpenFailure, LaneQueueBounds,
@@ -58,6 +59,23 @@ use crate::lanes::{
 #[must_use]
 pub fn session_record_bytes(record: &SessionRecord) -> Bytes {
     Bytes::from(record.encode())
+}
+
+/// Frames a session text that carries a secret. The frame is wiped when its
+/// last holder drops it, whether it was written, refused or never sent, and
+/// the copy made to frame it is wiped here. Bytes `quinn` copies itself are
+/// out of reach.
+fn secret_record_bytes<T: AsRef<str>>(text: T) -> Bytes {
+    let mut record = SessionRecord::Text(text.as_ref().to_owned());
+    let framed = wiped_bytes(record.encode());
+    if let SessionRecord::Text(copy) = &mut record {
+        copy.zeroize();
+    }
+    framed
+}
+
+fn wiped_bytes<Z: Zeroize + AsRef<[u8]> + Send + 'static>(owner: Z) -> Bytes {
+    Bytes::from_owner(zeroize::Zeroizing::new(owner))
 }
 
 /// Reader of a session-message lane (control, input/cursor or bulk).
@@ -1423,6 +1441,32 @@ impl futures_core::Stream for SessionLaneSocket {
     }
 }
 
+impl SessionLaneSocket {
+    async fn flushed(&mut self) -> Result<(), super::LaneSendError> {
+        let poll = |cx: &mut std::task::Context<'_>, this: &mut Self| {
+            futures_sink::Sink::<SessionRecord>::poll_flush(std::pin::Pin::new(this), cx)
+        };
+        std::future::poll_fn(|cx| poll(cx, self)).await
+    }
+
+    /// Sends `text` as one text record, wiped wherever it ends (see
+    /// [`secret_record_bytes`]). Cancelling a send that was never queued
+    /// drops, and wipes, its frame at once. Bytes already queued stay guarded
+    /// and are wiped only when their last holder drops.
+    ///
+    /// # Errors
+    ///
+    /// The lane's [`super::LaneSendError`].
+    pub async fn send_secret<T: AsRef<str>>(
+        &mut self,
+        text: T,
+    ) -> Result<(), super::LaneSendError> {
+        let record = secret_record_bytes(text);
+        self.flushed().await?;
+        self.sender.send(record).await
+    }
+}
+
 impl futures_sink::Sink<SessionRecord> for SessionLaneSocket {
     type Error = super::LaneSendError;
 
@@ -1480,6 +1524,43 @@ impl futures_sink::Sink<SessionRecord> for SessionLaneSocket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Probe(Vec<u8>, Arc<AtomicBool>);
+
+    impl Zeroize for Probe {
+        fn zeroize(&mut self) {
+            self.0.zeroize();
+            self.1.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl AsRef<[u8]> for Probe {
+        fn as_ref(&self) -> &[u8] {
+            &self.0
+        }
+    }
+
+    #[test]
+    fn a_secret_frame_is_wiped_when_its_last_holder_drops_it() {
+        let wiped = Arc::new(AtomicBool::new(false));
+        let frame = wiped_bytes(Probe(vec![7; 8], Arc::clone(&wiped)));
+        let queued = frame.clone();
+        drop(frame);
+        assert!(!wiped.load(Ordering::SeqCst), "still queued");
+        drop(queued);
+        assert!(
+            wiped.load(Ordering::SeqCst),
+            "refused, cancelled or written"
+        );
+    }
+
+    #[test]
+    fn a_secret_frame_is_the_ordinary_frame() {
+        assert_eq!(
+            secret_record_bytes("{\"type\":\"x\"}"),
+            session_record_bytes(&SessionRecord::Text("{\"type\":\"x\"}".to_owned()))
+        );
+    }
 
     fn application_close(code: u32, reason: &'static [u8]) -> ConnectionError {
         ConnectionError::ApplicationClosed(quinn::ApplicationClose {

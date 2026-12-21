@@ -167,6 +167,65 @@ fn tally(live: &LiveSession) -> std::sync::MutexGuard<'_, SessionTally> {
     live.tally.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The one-shot notice that the user is signing out, which the agent's writer
+/// takes before anything else it has queued, and answers once it is written.
+#[derive(Default)]
+pub(crate) struct SignOutSlot {
+    ack: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
+    wake: tokio::sync::Notify,
+}
+
+impl SignOutSlot {
+    /// Waits for the notice and hands back its acknowledgement.
+    pub(crate) async fn next(&self) -> Option<std::sync::mpsc::SyncSender<()>> {
+        self.wake.notified().await;
+        self.ack
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
+
+/// The attachment in flight's slot; it dies with the writer that owns it.
+static NOTICE_SLOT: Mutex<std::sync::Weak<SignOutSlot>> = Mutex::new(std::sync::Weak::new());
+
+pub(crate) fn tell_broker_on_sign_out(slot: &std::sync::Arc<SignOutSlot>) {
+    *NOTICE_SLOT.lock().unwrap_or_else(PoisonError::into_inner) = std::sync::Arc::downgrade(slot);
+}
+
+/// All the time the notice has, from handing it over to its being written;
+/// Windows lets a handler seconds, a sign-out is never held longer than this.
+const NOTICE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Hands the notice to the writer and waits for it to be written, up to
+/// `deadline`; a writer that is gone answers at once.
+pub(crate) fn send_notice(
+    slot: &std::sync::Weak<SignOutSlot>,
+    deadline: std::time::Duration,
+) -> bool {
+    let (ack, done) = std::sync::mpsc::sync_channel(1);
+    let Some(slot) = slot.upgrade() else {
+        return false;
+    };
+    *slot.ack.lock().unwrap_or_else(PoisonError::into_inner) = Some(ack);
+    slot.wake.notify_one();
+    drop(slot);
+    done.recv_timeout(deadline).is_ok()
+}
+
+fn tell_broker() {
+    let slot = NOTICE_SLOT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let started = Instant::now();
+    if send_notice(&slot, NOTICE_DEADLINE) {
+        tracing::info!(target: SESSION, elapsed_ms = started.elapsed().as_millis() as u64, "the sign-out notice reached the broker");
+    } else {
+        tracing::warn!(target: SESSION, "the sign-out notice was not delivered; the broker falls back to the session ending");
+    }
+}
+
 /// Windows is ending the session: write its end now.
 fn record_ended_by(by: SessionEndedBy) {
     let Some(live) = LIVE.get() else {
@@ -237,6 +296,16 @@ const fn ended_by(lparam: u32) -> Option<SessionEndedBy> {
         Some(SessionEndedBy::SignOut)
     } else {
         Some(SessionEndedBy::HostShutdown)
+    }
+}
+
+/// How the session is ending, for a `WM_ENDSESSION` whose `wParam` says it is
+/// (`ending`): a cancelled end is not one.
+const fn ending_by(ending: bool, lparam: u32) -> Option<SessionEndedBy> {
+    if ending {
+        ended_by(lparam)
+    } else {
+        None
     }
 }
 
@@ -337,11 +406,14 @@ unsafe extern "system" fn watch_window_proc(
         // Never stand in the way of a sign-out or restart.
         WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION => {
-            if wparam.0 != 0 {
+            {
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 let flags = lparam.0 as u32;
-                if let Some(by) = ended_by(flags) {
+                if let Some(by) = ending_by(wparam.0 != 0, flags) {
                     let _ = std::panic::catch_unwind(|| record_ended_by(by));
+                    if by == SessionEndedBy::SignOut {
+                        let _ = std::panic::catch_unwind(tell_broker);
+                    }
                 }
             }
             LRESULT(0)
@@ -361,6 +433,12 @@ mod tests {
         assert_eq!(ended_by(0), Some(SessionEndedBy::HostShutdown));
         // ENDSESSION_CRITICAL alone: a forced shutdown.
         assert_eq!(ended_by(0x4000_0000), Some(SessionEndedBy::HostShutdown));
+    }
+
+    #[test]
+    fn a_cancelled_end_session_is_never_a_sign_out() {
+        assert_eq!(ending_by(false, 0x8000_0000), None);
+        assert_eq!(ending_by(true, 0x8000_0000), Some(SessionEndedBy::SignOut));
     }
 
     #[test]

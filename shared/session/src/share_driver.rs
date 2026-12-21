@@ -39,7 +39,10 @@
 //!      [`crate::native_state::NativeStateReport`] (lock, sign-out, an initial
 //!      state) or [`ShareSession::end`]. Starts are refused while the desktop
 //!      is locked or before the first native state when
-//!      [`ShareSession::require_native_state`] asked for one.
+//!      [`ShareSession::require_native_state`] asked for one. A Pier that must
+//!      wait for native proof before it knows why the session ends calls
+//!      [`ShareSession::begin_end`] first (everything stops now, the Deck is
+//!      told nothing) and then [`ShareSession::end`] with the reason.
 //!    - Dropping the owner (or [`ShareSession::close`]) ends everything.
 //! 3. **Share connections.** `hub.serve_share_connection(socket, &book,
 //!    source_ip, admitted).await`: reads the first record only (into a
@@ -621,6 +624,9 @@ struct SessionState {
     via: Option<String>,
     served: Vec<u16>,
     shares: HashMap<ShareId, LiveShare>,
+    /// `Some` once [`ShareSession::begin_end`] ran (no share starts again):
+    /// the shares it cancelled whose `share_ended` is still owed.
+    pending_ends: Option<Vec<ShareEnded>>,
 }
 
 #[derive(Default)]
@@ -740,8 +746,7 @@ impl ShareSession {
             None
         };
         if let Some(reason) = reason {
-            let ended = self.hub.inner.registry.end_session(self.key, reason);
-            self.handle_ended_locked(&mut state, ended);
+            self.end_locked(&mut state, reason);
         }
     }
 
@@ -791,6 +796,15 @@ impl ShareSession {
             self.handle_ended_locked(&mut state, vec![ended]);
             return;
         }
+        if state
+            .pending_ends
+            .iter()
+            .flatten()
+            .any(|end| end.share_id == *share_id)
+        {
+            // Its one `share_ended` is owed and goes out with the real reason.
+            return;
+        }
         // A retry for a share that is already gone is answered with what is
         // known of its end.
         let reason = locked(&self.outbox)
@@ -809,7 +823,7 @@ impl ShareSession {
         let generation;
         {
             let mut state = self.state();
-            if state.closed || state.suspended {
+            if state.closed || state.suspended || state.pending_ends.is_some() {
                 drop(state);
                 self.refuse(ShareRefusal::Unavailable, Some(request.session_monitor_id));
                 return;
@@ -899,15 +913,21 @@ impl ShareSession {
         self.handle_ended_locked(&mut state, ended);
     }
 
+    /// Closes the share's connection (dropping what is queued for it) and
+    /// stops its media. Says nothing to the Deck.
+    fn cancel_locked(&self, state: &mut SessionState, share: &ShareEnded) {
+        if let Some(live) = state.shares.remove(&share.share_id) {
+            // Persistent: a connection that attaches or checks later still
+            // sees it.
+            live.cancel.send_replace(Some(share.reason));
+            self.tap.live.fetch_sub(1, Ordering::AcqRel);
+            self.distributor.forget_share(live.monitor, &share.share_id);
+        }
+    }
+
     fn handle_ended_locked(&self, state: &mut SessionState, ended: Vec<ShareEnded>) {
         for share in ended {
-            if let Some(live) = state.shares.remove(&share.share_id) {
-                // Persistent: a connection that attaches or checks later still
-                // sees it.
-                live.cancel.send_replace(Some(share.reason));
-                self.tap.live.fetch_sub(1, Ordering::AcqRel);
-                self.distributor.forget_share(live.monitor, &share.share_id);
-            }
+            self.cancel_locked(state, &share);
             {
                 let mut outbox = locked(&self.outbox);
                 outbox
@@ -926,12 +946,51 @@ impl ShareSession {
         }
     }
 
+    /// Begins ending every live share now, before the reason is known: no
+    /// share starts again, the ids are retired (no broker attaches), each
+    /// share connection is cancelled with what was queued for it, and no
+    /// more media reaches a share. The Deck is told nothing yet: the next
+    /// [`Self::end`] (or [`Self::close`], as `session_ended`) sends exactly
+    /// one `share_ended` per share. A broker detaching meanwhile changes
+    /// nothing. Repeating it is harmless. Returns the ends owed.
+    pub fn begin_end(&self) -> usize {
+        let mut state = self.state();
+        let mut pending = state.pending_ends.take().unwrap_or_default();
+        let retired = self
+            .hub
+            .inner
+            .registry
+            .end_session(self.key, ShareEndReason::SessionEnded);
+        for share in retired {
+            self.cancel_locked(&mut state, &share);
+            pending.push(share);
+        }
+        // No share starts again: the distributor routes nothing from now on.
+        locked(&self.distributor.fanouts).clear();
+        let owed = pending.len();
+        state.pending_ends = Some(pending);
+        owed
+    }
+
     /// Ends every share of this session for `reason` (sign-out, lock,
-    /// disconnect, the session ending).
+    /// disconnect, the session ending), including those
+    /// [`Self::begin_end`] already cancelled.
     pub fn end(&self, reason: ShareEndReason) {
         let mut state = self.state();
-        let ended = self.hub.inner.registry.end_session(self.key, reason);
-        self.handle_ended_locked(&mut state, ended);
+        self.end_locked(&mut state, reason);
+    }
+
+    fn end_locked(&self, state: &mut SessionState, reason: ShareEndReason) {
+        let mut ended = state
+            .pending_ends
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        for share in &mut ended {
+            share.reason = reason;
+        }
+        ended.extend(self.hub.inner.registry.end_session(self.key, reason));
+        self.handle_ended_locked(state, ended);
     }
 
     /// The session is gone: ends its shares ([`ShareEndReason::SessionEnded`]
@@ -944,12 +1003,7 @@ impl ShareSession {
                 return;
             }
             state.closed = true;
-            let ended = self
-                .hub
-                .inner
-                .registry
-                .end_session(self.key, ShareEndReason::SessionEnded);
-            self.handle_ended_locked(&mut state, ended);
+            self.end_locked(&mut state, ShareEndReason::SessionEnded);
         }
         if let Some(lanes) = &self.lanes {
             lanes.clear_lane_tap();

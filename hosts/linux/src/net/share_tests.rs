@@ -331,11 +331,25 @@ impl Pier {
         lock_probe: Option<LockProbe>,
         lock_events: Option<LockFollow>,
     ) -> Op {
+        self.operator_leased(broker, lock_probe, lock_events, true)
+            .await
+    }
+
+    /// As [`Self::operator_following`], for an attachment with (`leased`) or
+    /// without a session lease.
+    async fn operator_leased(
+        &self,
+        broker: Option<&LoopbackBroker>,
+        lock_probe: Option<LockProbe>,
+        lock_events: Option<LockFollow>,
+        leased: bool,
+    ) -> Op {
         let pair = pair_with(LaneRoleSet::for_grant(true)).await;
-        let note = Arc::new(ViaBrokerNote::new(Arc::clone(&self.book), address(SOURCE)));
+        let note = via_broker_note(Some(Arc::clone(&self.book)), Some(address(SOURCE)), leased);
         if let Some(broker) = broker {
             let via = serde_json::to_string(&ViaBrokerMsg::new(broker.fingerprint())).unwrap();
-            assert!(note.offer(&via));
+            // The dispatcher's own use of the note.
+            assert_eq!(note.as_deref().is_some_and(|note| note.offer(&via)), leased);
         }
         let (notices, notices_rx) = mpsc::unbounded_channel();
         let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -349,7 +363,7 @@ impl Pier {
         let refusing = Arc::clone(&full);
         let feed = ShareFeed::start(FeedInit {
             owner,
-            via: Some(note),
+            via: note,
             monitors: vec![1, 2],
             send: Arc::new(move |text: &str| {
                 !refusing.load(Ordering::Relaxed) && notices.send(text.to_owned()).is_ok()
@@ -568,6 +582,49 @@ async fn the_share_button_follows_the_pairing_the_policy_and_how_the_session_cam
     assert!(pier.book.revoke_all().unwrap() > 0);
     let hidden = ShareAvailableMsg::read(&through.notice_of(SHARE_AVAILABLE).await).unwrap();
     assert!(!hidden.available && hidden.reason.is_none());
+}
+
+/// #1077: an attachment with no session lease (the no-auth lab build) is never
+/// offered a share, whatever broker is paired and named, and records no pending
+/// claim; a start is refused. The same attachment with a lease is offered one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_attachment_without_a_session_lease_is_not_offered_a_share() {
+    let pier = Pier::start();
+    let broker = pier.paired_broker().await;
+    let unknown = LoopbackBroker::new();
+    let mut op = pier.operator_leased(Some(&broker), None, None, false).await;
+    // A late announcement of another broker, as the dispatcher reads it: there
+    // is no note, so no pending claim is recorded.
+    let late = serde_json::to_string(&ViaBrokerMsg::new(unknown.fingerprint())).unwrap();
+    let note = via_broker_note(Some(Arc::clone(&pier.book)), Some(address(SOURCE)), false);
+    assert!(!note.as_deref().is_some_and(|note| note.offer(&late)));
+    assert!(pier
+        .book
+        .list_brokers(epoch_secs())
+        .unwrap()
+        .pending
+        .is_empty());
+    op.shares.via_changed();
+    op.shares.on_deck_text(&ShareStartMsg::new(1).to_text());
+    // The raw wire, over two outbox periods: a refusal, never an offer.
+    tokio::time::sleep(Duration::from_millis(2300)).await;
+    let mut wire = Vec::new();
+    while let Ok(text) = op.notices.try_recv() {
+        wire.push(session_text_type(&text).map(std::borrow::Cow::into_owned));
+    }
+    assert!(wire.contains(&Some(SHARE_REFUSED.to_owned())), "{wire:?}");
+    assert!(
+        !wire.contains(&Some(SHARE_AVAILABLE.to_owned())),
+        "{wire:?}"
+    );
+    assert_eq!(pier.hub.registry().live_count(), 0);
+
+    let mut leased = pier.operator(Some(&broker)).await;
+    assert!(
+        ShareAvailableMsg::read(&leased.notice_of(SHARE_AVAILABLE).await)
+            .unwrap()
+            .available
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -874,9 +931,13 @@ async fn every_end_condition_ends_the_share_closes_its_connection_and_tells_the_
             op.feed
                 .finish(end_reason_of(SessionEndReason::HostShutdown));
         }),
-        cond("monitor gone", ShareEndReason::MonitorLeft, |_, op, _| {
-            op.feed.finish(end_reason_of(SessionEndReason::MediaEnded));
-        }),
+        cond(
+            "whole session failed",
+            ShareEndReason::SessionEnded,
+            |_, op, _| {
+                op.feed.finish(end_reason_of(SessionEndReason::MediaEnded));
+            },
+        ),
         // Read by the Pier's own refresher from the file, not called by the test.
         cond("policy", ShareEndReason::Blocked, |pier, _, _| {
             pier.write_policy("blocked");
@@ -928,7 +989,7 @@ fn an_attachment_ends_its_shares_for_the_reason_it_ended() {
         (Ended::TransportError, ShareEndReason::Disconnected),
         (Ended::WriterEnded, ShareEndReason::Disconnected),
         (Ended::SignedOut, ShareEndReason::SignedOut),
-        (Ended::MediaEnded, ShareEndReason::MonitorLeft),
+        (Ended::MediaEnded, ShareEndReason::SessionEnded),
         (Ended::DeskPrivacyLost, ShareEndReason::Locked),
         (Ended::HostShutdown, ShareEndReason::SessionEnded),
         (Ended::ServiceStopped, ShareEndReason::SessionEnded),
@@ -1622,4 +1683,694 @@ async fn losing_event_coverage_ends_the_share_until_a_fresh_reading() {
     second.send(false).unwrap();
     op.start_when_ready(1).await;
     drop((first, second));
+}
+
+/// A feed with two live shares and a Deck's control lane reading in order:
+/// runs `end` (the attachment's terminal decision, then the Close) and
+/// returns every `share_ended` reason the Deck read before the Close, and
+/// whether the Close was read at all.
+async fn ended_before_close<F, Fut>(end: F) -> (Vec<ShareEndReason>, bool)
+where
+    F: FnOnce(Arc<ShareFeed>, super::super::ControlSender) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    ended_with_shares(&[1, 2], end).await
+}
+
+/// [`ended_before_close`] with shares started on `starts` (of monitors 1..=3).
+async fn ended_with_shares<F, Fut>(starts: &[u16], end: F) -> (Vec<ShareEndReason>, bool)
+where
+    F: FnOnce(Arc<ShareFeed>, super::super::ControlSender) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    use super::super::{close_with_reason, ControlSender, WriterControl};
+    use tokio_tungstenite::tungstenite::Message;
+    let pier = Pier::start();
+    let broker = pier.paired_broker().await;
+    let pair = pair_with(LaneRoleSet::for_grant(true)).await;
+    let (control, mut writer) = ControlSender::channel(8);
+    let note = Arc::new(ViaBrokerNote::new(Arc::clone(&pier.book), address(SOURCE)));
+    let via = serde_json::to_string(&ViaBrokerMsg::new(broker.fingerprint())).unwrap();
+    assert!(note.offer(&via));
+    let sender = control.clone();
+    let feed = Arc::new(ShareFeed::start(FeedInit {
+        owner: pier
+            .hub
+            .open_session(next_session_key(), &pair.pier, address(SOURCE)),
+        via: Some(note),
+        monitors: vec![1, 2, 3],
+        send: Arc::new(move |text: &str| {
+            sender.send_best_effort(Message::Text(text.to_owned()), "share")
+        }),
+        request_key_frame: Arc::new(|_| true),
+        lock_probe: None,
+        lock_events: None,
+    }));
+    for &monitor in starts {
+        feed.handle()
+            .on_deck_text(&ShareStartMsg::new(monitor).to_text());
+    }
+    let mut started = 0;
+    while started < starts.len() {
+        let Some(WriterControl::Message(Message::Text(text))) = writer.recv().await else {
+            panic!("a control message");
+        };
+        if session_text_type(&text).as_deref() == Some(SHARE_STARTED) {
+            started += 1;
+        }
+    }
+    let reader = tokio::spawn(async move {
+        let mut ended = Vec::new();
+        while let Some(message) = writer.recv().await {
+            match message {
+                WriterControl::Message(Message::Text(text))
+                    if session_text_type(&text).as_deref() == Some(SHARE_ENDED) =>
+                {
+                    ended.push(ShareEndedMsg::read(&text).unwrap().reason);
+                }
+                WriterControl::Message(Message::Close(_)) => return (ended, true),
+                WriterControl::Barrier(done) => {
+                    let _ = done.send(());
+                }
+                WriterControl::Message(_) => {}
+            }
+        }
+        (ended, false)
+    });
+    end(Arc::clone(&feed), control.clone()).await;
+    if control
+        .send_required(close_with_reason("the desktop ended"), "test_close")
+        .await
+    {
+        let _ = control.barrier().await;
+    }
+    tokio::time::timeout(Duration::from_secs(10), reader)
+        .await
+        .expect("the Close reached the control lane")
+        .unwrap()
+}
+
+fn desk_updates(
+    ended: bool,
+) -> (
+    tokio::sync::watch::Sender<crate::session::launcher::ConsoleDeskNow>,
+    crate::session::launcher::ConsoleDeskUpdates,
+) {
+    tokio::sync::watch::channel(crate::session::launcher::ConsoleDeskNow {
+        session_ended: ended,
+        ..Default::default()
+    })
+}
+
+/// L2 (#1064): the desktop under the attachment ends: the Deck reads one
+/// `share_ended` per share, with the reason the evidence supports, before the
+/// Close. A genuine crash or vanished agent is `session_ended`, never a guessed
+/// sign-out; native proof is `signed_out`; a desktop that stayed locked is `locked`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_desktop_that_ends_tells_each_share_why_before_the_close() {
+    use super::super::{
+        end_shares_before_close, DESKTOP_ENDED_REASON, DESKTOP_STAYED_LOCKED_REASON,
+        MONITOR_KEEPS_FAILING,
+    };
+    let two = |reason| vec![reason, reason];
+    // An agent that vanished with no logind proof available (a created desktop).
+    let (ended, closed) = ended_before_close(|feed, _| async move {
+        end_shares_before_close(
+            &feed,
+            None,
+            SessionEndReason::MediaEnded,
+            DESKTOP_ENDED_REASON,
+        )
+        .await
+    })
+    .await;
+    assert!(closed);
+    assert_eq!(ended, two(ShareEndReason::SessionEnded));
+    // Native proof already in hand.
+    let (_keep, updates) = desk_updates(true);
+    let mut updates = updates;
+    let (ended, closed) = ended_before_close(|feed, _| async move {
+        end_shares_before_close(
+            &feed,
+            Some(&mut updates),
+            SessionEndReason::MediaEnded,
+            DESKTOP_ENDED_REASON,
+        )
+        .await
+    })
+    .await;
+    assert!(closed);
+    assert_eq!(ended, two(ShareEndReason::SignedOut));
+    // The capture failed with a still-live joined session: no wait, no sign-out.
+    let (_keep, mut updates) = desk_updates(false);
+    let started = Instant::now();
+    let (ended, _) = ended_before_close(|feed, _| async move {
+        end_shares_before_close(
+            &feed,
+            Some(&mut updates),
+            SessionEndReason::MediaEnded,
+            MONITOR_KEEPS_FAILING,
+        )
+        .await
+    })
+    .await;
+    assert_eq!(ended, two(ShareEndReason::SessionEnded));
+    assert!(started.elapsed() < Duration::from_secs(2));
+    // A desktop that stayed locked while attached.
+    let (ended, _) = ended_before_close(|feed, _| async move {
+        end_shares_before_close(
+            &feed,
+            None,
+            SessionEndReason::MediaEnded,
+            DESKTOP_STAYED_LOCKED_REASON,
+        )
+        .await
+    })
+    .await;
+    assert_eq!(ended, two(ShareEndReason::Locked));
+}
+
+/// L2 (#1064): the compositor can exit before logind proves the sign-out. The
+/// proof that arrives within the settle bound wins (`signed_out`); a proof
+/// that never arrives loses to the bound (`session_ended`, once, not hanging).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sign_out_proof_racing_the_desktop_loss_wins_only_within_the_settle_bound() {
+    use super::super::{end_shares_before_close, DESKTOP_ENDED_REASON};
+    let (proof, mut updates) = desk_updates(false);
+    let late = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        proof.send_modify(|now| now.session_ended = true);
+        proof
+    });
+    let (ended, closed) = ended_before_close(|feed, _| async move {
+        end_shares_before_close(
+            &feed,
+            Some(&mut updates),
+            SessionEndReason::MediaEnded,
+            DESKTOP_ENDED_REASON,
+        )
+        .await
+    })
+    .await;
+    assert!(closed);
+    assert_eq!(ended, vec![ShareEndReason::SignedOut; 2]);
+    drop(late.await.unwrap());
+    // No proof: the wait is bounded and the answer is not a sign-out.
+    let (_proof, mut updates) = desk_updates(false);
+    let started = Instant::now();
+    let (ended, closed) = ended_before_close(|feed, _| async move {
+        end_shares_before_close(
+            &feed,
+            Some(&mut updates),
+            SessionEndReason::InputLost,
+            "session input could not be restored",
+        )
+        .await
+    })
+    .await;
+    assert!(closed);
+    assert_eq!(ended, vec![ShareEndReason::SessionEnded; 2]);
+    let waited = started.elapsed();
+    assert!(waited >= Duration::from_secs(3), "settled: {waited:?}");
+    assert!(waited < Duration::from_secs(8), "bounded: {waited:?}");
+}
+
+/// L2 (#1064): with nothing shared the sign-out settlement never delays the
+/// teardown, whatever the desk receiver says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unshared_desktop_loss_is_never_delayed_by_the_sign_out_settlement() {
+    use super::super::{end_shares_before_close, DESKTOP_ENDED_REASON};
+    for (end, reason) in [
+        (SessionEndReason::MediaEnded, DESKTOP_ENDED_REASON),
+        (
+            SessionEndReason::InputLost,
+            "session input was taken by another connection",
+        ),
+    ] {
+        let (_proof, mut updates) = desk_updates(false);
+        let started = Instant::now();
+        let (ended, closed) = ended_with_shares(&[], |feed, _| async move {
+            end_shares_before_close(&feed, Some(&mut updates), end, reason).await
+        })
+        .await;
+        assert!(closed);
+        assert!(ended.is_empty());
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+}
+
+/// L2 (#1064): while a share's reason is settled, no share may start, the
+/// attachment's media and input stop at once, and only the `share_ended` text
+/// waits for the proof.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settling_a_reason_stops_admission_media_and_input_and_delays_only_the_text() {
+    use super::super::{end_shares_before_close, DESKTOP_ENDED_REASON};
+    let (proof, mut updates) = desk_updates(false);
+    let (ended, closed) = ended_with_shares(&[1, 2], |feed, _| async move {
+        // The real halt, on a real worker task.
+        let worker = tokio::spawn(std::future::pending::<()>());
+        feed.on_halt({
+            let (abort, input) = (
+                worker.abort_handle(),
+                std::sync::Mutex::new(None::<crate::input::PierInput>),
+            );
+            move || {
+                let _ = super::super::lane_workers::halt_input(&input, &abort);
+            }
+        });
+        let settling = {
+            let feed = Arc::clone(&feed);
+            tokio::spawn(async move {
+                end_shares_before_close(
+                    &feed,
+                    Some(&mut updates),
+                    SessionEndReason::MediaEnded,
+                    DESKTOP_ENDED_REASON,
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Input stopped and every share cancelled; only their reason waits.
+        assert!(worker.await.unwrap_err().is_cancelled(), "halted at once");
+        assert_eq!(feed.live_shares(), 0);
+        assert!(!settling.is_finished(), "the reason waits for the proof");
+        // A start during the settlement is refused: monitor 3 is served.
+        feed.handle().on_deck_text(&ShareStartMsg::new(3).to_text());
+        assert_eq!(feed.live_shares(), 0);
+        proof.send_modify(|now| now.session_ended = true);
+        settling.await.unwrap();
+    })
+    .await;
+    assert!(closed);
+    assert_eq!(ended, vec![ShareEndReason::SignedOut; 2]);
+}
+
+/// L2 (#1064): from `begin_end` on no media reaches a share and its connection
+/// is closed; a broker detaching meanwhile changes nothing: the one
+/// `share_ended` is the reason that follows, not `broker_detached`, and the
+/// broker cannot attach again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_broker_detach_during_the_wait_still_ends_with_the_reason_and_media_stops() {
+    let pier = Pier::start();
+    let broker = pier.paired_broker().await;
+    let mut op = pier.operator(Some(&broker)).await;
+    op.notice_of(SHARE_AVAILABLE).await;
+    let share = op.start(1).await;
+    let connection = pier.attach(&broker, &share).await;
+    pier.wait_attached(&op, 1).await;
+    op.video(&video(1, true, 0, 4096)).await;
+    assert!(
+        connection
+            .wait_until(STEP, |recording| !recording.binaries.is_empty())
+            .await
+    );
+    assert_eq!(op.feed.begin_end(), 1);
+    closed(&connection).await;
+    let seen = connection.recording().binaries.len();
+    // Media after the cancellation, and the broker's own detach.
+    op.video(&video(1, false, 1, 4096)).await;
+    connection.detach();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(connection.recording().binaries.len(), seen);
+    let late = pier.attach(&broker, &share).await;
+    late.wait_closed(STEP).await.expect("refused");
+    assert!(!late.recording().received_anything());
+    // The Deck has been told nothing yet.
+    while let Ok(text) = op.notices.try_recv() {
+        assert_ne!(session_text_type(&text).as_deref(), Some(SHARE_ENDED));
+    }
+    op.feed.finish_flushing(ShareEndReason::SignedOut).await;
+    let ended = op.ended().await;
+    assert_eq!(
+        (ended.share_id, ended.reason),
+        (share, ShareEndReason::SignedOut)
+    );
+}
+
+/// L2 (#1064): the lock watcher cannot use up a cancelled batch: losing the
+/// follower's coverage during the settlement does not end the shares as
+/// `locked`; the proof that follows still ends each with `signed_out`, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn losing_lock_coverage_during_the_wait_cannot_take_the_sign_out() {
+    let logind = Logind::new(Some(false), false);
+    let lose = Arc::new(tokio::sync::Notify::new());
+    let follow: LockFollow = {
+        let lose = Arc::clone(&lose);
+        Arc::new(move |events| {
+            // The first reading, as the real follower sends it; the
+            // subscription then ends when told to.
+            events.send(false).unwrap();
+            let lose = Arc::clone(&lose);
+            Box::pin(async move {
+                lose.notified().await;
+                drop(events);
+            })
+        })
+    };
+    let pier = Pier::start();
+    let broker = pier.paired_broker().await;
+    let mut op = pier
+        .operator_following(Some(&broker), Some(logind.probe()), Some(follow))
+        .await;
+    let share = op.start_when_ready(1).await;
+    let connection = pier.attach(&broker, &share).await;
+    pier.wait_attached(&op, 1).await;
+    assert_eq!(op.feed.begin_end(), 1);
+    closed(&connection).await;
+    // Coverage is lost while the reason is settled.
+    lose.notify_one();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The proof arrives.
+    op.feed.finish_flushing(ShareEndReason::SignedOut).await;
+    let ended = op.ended().await;
+    assert_eq!(
+        (ended.share_id, ended.reason),
+        (share, ShareEndReason::SignedOut)
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    while let Ok(text) = op.notices.try_recv() {
+        assert_ne!(session_text_type(&text).as_deref(), Some(SHARE_ENDED));
+    }
+}
+
+/// Waits, within [`STEP`], until `begin_end` has closed the gate.
+fn wait_for_gate_closed(gate: &LockGate) {
+    let deadline = Instant::now() + STEP;
+    while !gate.closed.load(Ordering::Acquire) {
+        assert!(Instant::now() < deadline, "begin_end closed the gate");
+        std::thread::yield_now();
+    }
+}
+
+/// A report of the lock watcher that is already inside the gate (the real
+/// `LockGate::report` and `LockState`, on a thread of its own) when
+/// `begin_end` is called. It waits, within [`STEP`], for `begin_end` to close
+/// the gate, runs `during`, then reports `locked` and leaves. Returns once the
+/// report is inside.
+fn report_inside_the_gate(
+    op: &Op,
+    locked: bool,
+    during: impl FnOnce() + Send + 'static,
+) -> std::thread::JoinHandle<()> {
+    let (gate, session) = (Arc::clone(&op.feed.gate), Arc::clone(&op.session));
+    let (inside_tx, inside_rx) = std::sync::mpsc::channel();
+    let report = std::thread::spawn(move || {
+        gate.report(|| {
+            inside_tx.send(()).unwrap();
+            wait_for_gate_closed(&gate);
+            during();
+            LockState {
+                previous: Some(false),
+                epoch: 0,
+            }
+            .event(&session, LockEvent::Locked(locked), &mut false);
+        });
+    });
+    inside_rx.recv_timeout(STEP).expect("the report is inside");
+    report
+}
+
+/// The `share_ended` notices the Deck was sent so far; anything that starts or
+/// offers a share other than the notices a live share always gets fails.
+fn ended_notices(op: &mut Op) -> Vec<ShareEndedMsg> {
+    let mut ended = Vec::new();
+    while let Ok(text) = op.notices.try_recv() {
+        match session_text_type(&text).as_deref() {
+            Some(SHARE_ENDED) => ended.push(ShareEndedMsg::read(&text).unwrap()),
+            Some(SHARE_STATS | SHARE_AVAILABLE | SHARE_REFUSED) => {}
+            other => panic!("unexpected notice {other:?}"),
+        }
+    }
+    ended
+}
+
+/// L2 (#1080): a coverage loss the watcher is already reporting when
+/// `begin_end` runs cannot finish across it as `locked`: the proof that follows
+/// still ends the share with `signed_out`, once. Limit: the test cannot observe
+/// whether the watcher reached the gate before the abort, so it can pass
+/// without that contention.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_coverage_loss_in_flight_during_begin_end_cannot_take_the_sign_out() {
+    let logind = Logind::new(Some(false), false);
+    let lose = Arc::new(tokio::sync::Notify::new());
+    let (lost_tx, mut lost_rx) = mpsc::unbounded_channel();
+    let follow: LockFollow = {
+        let lose = Arc::clone(&lose);
+        Arc::new(move |events| {
+            events.send(false).unwrap();
+            let (lose, lost_tx) = (Arc::clone(&lose), lost_tx.clone());
+            Box::pin(async move {
+                lose.notified().await;
+                drop(events);
+                // The subscription is over: the follower now reports the loss.
+                let _ = lost_tx.send(());
+            })
+        })
+    };
+    let pier = Pier::start();
+    let broker = pier.paired_broker().await;
+    let mut op = pier
+        .operator_following(Some(&broker), Some(logind.probe()), Some(follow))
+        .await;
+    let share = op.start_when_ready(1).await;
+    let connection = pier.attach(&broker, &share).await;
+    pier.wait_attached(&op, 1).await;
+    // The report is held at the doorway while the coverage is lost.
+    let gate = Arc::clone(&op.feed.gate);
+    let held = gate.section.lock().unwrap();
+    lose.notify_one();
+    tokio::time::timeout(STEP, lost_rx.recv())
+        .await
+        .expect("the subscription ended in time");
+    let owed = std::thread::scope(|scope| {
+        let ending = scope.spawn(|| op.feed.begin_end());
+        wait_for_gate_closed(&gate);
+        drop(held);
+        ending.join().unwrap()
+    });
+    assert_eq!(owed, 1);
+    closed(&connection).await;
+    op.feed.finish_flushing(ShareEndReason::SignedOut).await;
+    let ended = op.ended().await;
+    assert_eq!(
+        (ended.share_id, ended.reason),
+        (share, ShareEndReason::SignedOut)
+    );
+    assert!(ended_notices(&mut op).is_empty(), "one notice only");
+}
+
+/// L2 (#1085): a lock report already inside the gate when `begin_end` is called
+/// finishes first, as `locked`. `begin_end` then owes nothing for those shares,
+/// so the settlement is skipped, and the earlier end is neither duplicated nor
+/// overridden by the sign-out that follows: the Deck reads one `share_ended`
+/// (`locked`) per share and no `signed_out`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lock_report_already_inside_the_gate_keeps_its_end_and_skips_the_settlement() {
+    use super::super::{end_shares_before_close, DESKTOP_ENDED_REASON};
+    use arcen_session::console_session::wayland_attach::SIGN_OUT_SETTLE;
+    let pier = Pier::start();
+    let broker = pier.paired_broker().await;
+    let mut op = pier.operator(Some(&broker)).await;
+    let first = op.start(1).await;
+    let second = op.start(2).await;
+    let report = report_inside_the_gate(&op, true, || {});
+    let (proof, mut updates) = desk_updates(false);
+    // The settlement would wait for the proof; skipped, it returns at once.
+    tokio::time::timeout(
+        SIGN_OUT_SETTLE / 2,
+        end_shares_before_close(
+            &op.feed,
+            Some(&mut updates),
+            SessionEndReason::MediaEnded,
+            DESKTOP_ENDED_REASON,
+        ),
+    )
+    .await
+    .expect("nothing to settle: the shares had ended");
+    report.join().unwrap();
+    assert_eq!(op.feed.begin_end(), 0);
+    // The sign-out proof that follows cannot override it either.
+    proof.send_modify(|now| now.session_ended = true);
+    end_shares_before_close(
+        &op.feed,
+        Some(&mut updates),
+        SessionEndReason::MediaEnded,
+        DESKTOP_ENDED_REASON,
+    )
+    .await;
+    let mut ended: Vec<_> = ended_notices(&mut op)
+        .into_iter()
+        .map(|ended| (ended.share_id, ended.reason))
+        .collect();
+    ended.sort_by_key(|(id, _)| id.as_str().to_owned());
+    let mut expected = vec![
+        (first, ShareEndReason::Locked),
+        (second, ShareEndReason::Locked),
+    ];
+    expected.sort_by_key(|(id, _)| id.as_str().to_owned());
+    assert_eq!(ended, expected);
+}
+
+/// L2 (#1079): a native lock or sign-out event arriving while the attachment
+/// settles a sign-out gives each share one notice, `signed_out`, before the
+/// Close the caller sends next, and no share starts meanwhile. The notices are
+/// read when `end_shares_before_close` returns; this test does not see a wire
+/// Close: `the_final_share_texts_reach_the_control_lane_before_the_terminal_close`
+/// and `a_desktop_that_ends_tells_each_share_why_before_the_close` cover that.
+/// Cases:
+/// (a) `InsideBeginEnd`: a report already admitted, with the proof landing
+/// while `begin_end` waits for it;
+/// (b) `ProofThenLock`: the proof, then the lock, in one poll;
+/// (c) `LockThenProof` and `LockCheckedThenProof`: the lock, then the proof, in
+/// one poll. They are the same schedule; the second only adds an assertion
+/// between the two, so they are not independent interleavings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_native_event_during_the_settlement_leaves_one_signed_out_notice_and_no_start() {
+    use super::super::{end_shares_before_close, DESKTOP_ENDED_REASON};
+    #[derive(Clone, Copy, Debug)]
+    enum When {
+        InsideBeginEnd,
+        LockCheckedThenProof,
+        ProofThenLock,
+        LockThenProof,
+    }
+    for when in [
+        When::InsideBeginEnd,
+        When::LockCheckedThenProof,
+        When::ProofThenLock,
+        When::LockThenProof,
+    ] {
+        let logind = Logind::new(Some(false), false);
+        let held = HeldFollower::new();
+        let pier = Pier::start();
+        let broker = pier.paired_broker().await;
+        let mut op = pier
+            .operator_following(
+                Some(&broker),
+                Some(logind.probe()),
+                Some(held.follow.clone()),
+            )
+            .await;
+        let events = tokio::time::timeout(STEP, held.subscribed())
+            .await
+            .expect("the follower subscribed");
+        events.send(false).unwrap();
+        let share = op.start_when_ready(1).await;
+        let (proof, mut updates) = desk_updates(false);
+        let proof = Arc::new(proof);
+        // A native lock reading, reported as the watcher does: through the gate.
+        let lock = |op: &Op| {
+            let (gate, session) = (Arc::clone(&op.feed.gate), Arc::clone(&op.session));
+            move || {
+                gate.report(|| {
+                    LockState {
+                        previous: Some(false),
+                        epoch: 0,
+                    }
+                    .event(&session, LockEvent::Locked(true), &mut false);
+                });
+            }
+        };
+        let sign_out = {
+            let proof = Arc::clone(&proof);
+            move || proof.send_modify(|now| now.session_ended = true)
+        };
+        let report = matches!(when, When::InsideBeginEnd).then(|| {
+            // An unlocked reading, admitted before `begin_end`; the proof
+            // lands while `begin_end` waits for it.
+            report_inside_the_gate(&op, false, sign_out.clone())
+        });
+        let ending = end_shares_before_close(
+            &op.feed,
+            Some(&mut updates),
+            SessionEndReason::MediaEnded,
+            DESKTOP_ENDED_REASON,
+        );
+        let events_during = async {
+            // `begin_end` has run: the shares are cancelled and nothing starts.
+            assert_eq!(op.feed.live_shares(), 0, "{when:?}");
+            op.shares.on_deck_text(&ShareStartMsg::new(2).to_text());
+            assert_eq!(op.feed.live_shares(), 0, "{when:?}");
+            let lock = lock(&op);
+            match when {
+                When::InsideBeginEnd => {}
+                When::LockCheckedThenProof => {
+                    lock();
+                    assert_eq!(op.feed.live_shares(), 0);
+                    sign_out();
+                }
+                When::ProofThenLock => {
+                    sign_out();
+                    lock();
+                }
+                When::LockThenProof => {
+                    lock();
+                    sign_out();
+                }
+            }
+            let _ = events.send(true);
+        };
+        tokio::join!(ending, events_during);
+        if let Some(report) = report {
+            report.join().unwrap();
+        }
+        let ended = ended_notices(&mut op);
+        assert_eq!(
+            ended.len(),
+            1,
+            "{when:?}: one notice, before the Close: {ended:?}"
+        );
+        assert_eq!(
+            (ended[0].share_id.clone(), ended[0].reason),
+            (share, ShareEndReason::SignedOut),
+            "{when:?}"
+        );
+        assert_eq!(op.feed.live_shares(), 0);
+    }
+}
+
+/// L2 (#1064): a control lane nobody reads does not hold the teardown past
+/// the flush bound, and every share still ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_full_control_lane_bounds_the_share_flush_before_the_close() {
+    use super::super::ControlSender;
+    use tokio_tungstenite::tungstenite::Message;
+    let pier = Pier::start();
+    let broker = pier.paired_broker().await;
+    let pair = pair_with(LaneRoleSet::for_grant(true)).await;
+    // One slot, never read.
+    let (control, _unread) = ControlSender::channel(1);
+    let note = Arc::new(ViaBrokerNote::new(Arc::clone(&pier.book), address(SOURCE)));
+    let via = serde_json::to_string(&ViaBrokerMsg::new(broker.fingerprint())).unwrap();
+    assert!(note.offer(&via));
+    let sender = control.clone();
+    let feed = ShareFeed::start(FeedInit {
+        owner: pier
+            .hub
+            .open_session(next_session_key(), &pair.pier, address(SOURCE)),
+        via: Some(note),
+        monitors: vec![1, 2],
+        send: Arc::new(move |text: &str| {
+            sender.send_best_effort(Message::Text(text.to_owned()), "share")
+        }),
+        request_key_frame: Arc::new(|_| true),
+        lock_probe: None,
+        lock_events: None,
+    });
+    for monitor in [1, 2] {
+        feed.handle()
+            .on_deck_text(&ShareStartMsg::new(monitor).to_text());
+    }
+    assert_eq!(pier.hub.registry().live_count(), 2);
+    let started = Instant::now();
+    feed.finish_flushing(ShareEndReason::SessionEnded).await;
+    let took = started.elapsed();
+    assert!(took >= FLUSH_BOUND, "notices still pending: {took:?}");
+    assert!(took < FLUSH_BOUND + Duration::from_secs(2), "{took:?}");
+    assert_eq!(pier.hub.registry().live_count(), 0);
 }

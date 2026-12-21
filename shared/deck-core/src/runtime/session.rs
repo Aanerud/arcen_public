@@ -154,6 +154,13 @@ impl DirectSessionSocket {
     }
 }
 
+impl crate::runtime::lanes::SecretSink for DirectSessionSocket {
+    async fn send_secret(&mut self, text: Zeroizing<String>) -> Result<(), WebSocketError> {
+        let Self::Quic(socket) = self;
+        socket.send_secret(text).await
+    }
+}
+
 impl Sink<Message> for DirectSessionSocket {
     type Error = WebSocketError;
 
@@ -1612,6 +1619,27 @@ where
             .send(message)
             .await
             .map_err(|error| ConnectSmokeError::WebSocket(error.into())),
+        _ => Err(ConnectSmokeError::SessionClosed),
+    }
+}
+
+/// [`send_setup_message`] for a frame that carries a secret.
+async fn send_secret_setup(
+    ws: &mut impl crate::runtime::lanes::SecretSink,
+    text: Zeroizing<String>,
+    cancellation: Option<&SessionCancellation>,
+    close_receiver: Option<&mut watch::Receiver<bool>>,
+) -> Result<(), ConnectSmokeError> {
+    let send = ws.send_secret(text);
+    match (cancellation, close_receiver) {
+        (Some(cancellation), Some(close_receiver)) => tokio::select! {
+            biased;
+            () = cancellation.cancelled(close_receiver) => Err(ConnectSmokeError::SessionClosed),
+            result = timeout(OUTBOUND_WRITE_TIMEOUT, send) => result
+                .map_err(|_| ConnectSmokeError::Timeout)?
+                .map_err(ConnectSmokeError::WebSocket),
+        },
+        (None, None) => send.await.map_err(ConnectSmokeError::WebSocket),
         _ => Err(ConnectSmokeError::SessionClosed),
     }
 }
@@ -5067,6 +5095,7 @@ async fn send_auth<S>(
 ) -> Result<Option<LayoutRequest>, ConnectSmokeError>
 where
     S: Sink<Message> + Unpin,
+    S: crate::runtime::lanes::SecretSink,
     S::Error: Into<tokio_tungstenite::tungstenite::Error>,
 {
     let mode = auth_request.auth_mode.as_deref().unwrap_or("local");
@@ -5107,8 +5136,8 @@ where
         );
     }
 
-    let json = serde_json::to_string(&response)?;
-    send_setup_message(ws, Message::Text(json), cancellation, close_receiver).await?;
+    let json = Zeroizing::new(serde_json::to_string(&response)?);
+    send_secret_setup(ws, json, cancellation, close_receiver).await?;
     Ok(layout)
 }
 
@@ -5174,6 +5203,7 @@ async fn send_resume_auth<S>(
 ) -> Result<Option<LayoutRequest>, ConnectSmokeError>
 where
     S: Sink<Message> + Unpin,
+    S: crate::runtime::lanes::SecretSink,
     S::Error: Into<tokio_tungstenite::tungstenite::Error>,
 {
     let SessionAuth::Resume(attempt) = session_auth else {
@@ -5194,13 +5224,8 @@ where
         previous_sid = %attempt.previous_sid,
         "attempting credential-free session resume",
     );
-    send_setup_message(
-        ws,
-        Message::Text(serde_json::to_string(&response)?),
-        cancellation,
-        close_receiver,
-    )
-    .await?;
+    let json = Zeroizing::new(serde_json::to_string(&response)?);
+    send_secret_setup(ws, json, cancellation, close_receiver).await?;
     Ok(requested_layout.or_else(|| LayoutRequest::from_auth_response(&response)))
 }
 
@@ -7745,6 +7770,17 @@ mod tests {
             })
             .collect();
         arcen_media::RequestedMonitorTopology::new(monitors).expect("valid topology")
+    }
+
+    impl crate::runtime::lanes::SecretSink
+        for Pin<Box<dyn Sink<Message, Error = tokio_tungstenite::tungstenite::Error>>>
+    {
+        async fn send_secret(
+            &mut self,
+            text: Zeroizing<String>,
+        ) -> Result<(), tokio_tungstenite::tungstenite::Error> {
+            futures_util::SinkExt::send(self, Message::Text(String::clone(&text))).await
+        }
     }
 
     /// Collects every message written through a mock `Sink<Message>` so
@@ -12023,6 +12059,11 @@ mod tests {
             .unwrap();
         let hello = next_session_event(&mut handle).await;
         assert!(matches!(hello, SessionEvent::ServerHello(_)));
+        assert_eq!(
+            crate::runtime::lanes::SECRET_SENDS.with(std::cell::Cell::get),
+            1,
+            "the sign-in leaves through the wiped secret frame"
+        );
         server.await.unwrap();
     }
 
