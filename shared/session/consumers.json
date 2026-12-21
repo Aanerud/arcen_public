@@ -138,6 +138,11 @@
       ],
       "production_uses": [
         {
+          "id": "linux-share-begin-end",
+          "symbol": "begin_end",
+          "reason": "When the desktop under an attachment ends with shares live, the Pier cancels every share at once (ShareSession::begin_end: starts refused, ids retired, share connections cancelled, no more media) before it waits for the sign-out proof, then publishes the one reason with end(); a broker detaching meanwhile changes nothing."
+        },
+        {
           "id": "login-cgroup-proof",
           "symbol": "LoginCgroup",
           "reason": "Console process discovery, the joined input's reader classification and the launcher's agent and logind checks place a process in a session by the shared LoginCgroup, the session's own levels read from the cgroup root, never by a suffix a cgroup elsewhere can end with (#713 R3-08)."
@@ -907,6 +912,11 @@
           "id": "windows-share-driver",
           "symbol": "ShareHub",
           "reason": "Every rule of sharing a display through the paired broker (ADR 0037), its tap on the operator's own lanes, its sender and its notices are the shared driver's. The Pier reads its config and paired-broker file off the relay into the driver's snapshot, notices lock and sign-out, and hands the driver its sockets."
+        },
+        {
+          "id": "windows-share-begin-end",
+          "symbol": "begin_end",
+          "reason": "When an attachment with a live share ends, the Pier stops every share at once (no media, no attach, no broker_detached) before it waits for what ended the session, then ends them with one reason and a single share_ended each."
         },
         {
           "id": "windows-preauth-output-offer",

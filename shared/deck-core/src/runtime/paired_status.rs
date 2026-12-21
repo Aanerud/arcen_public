@@ -26,14 +26,14 @@ use arcen_protocol::paired_status::{
 };
 use arcen_session::connection_diagnostics::{DiagnosticTarget, HandshakeOutcome};
 use arcen_transport::tls::TlsPin;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::Message;
 use zeroize::Zeroizing;
 
 use crate::runtime::diagnose::{DiagnoseRequest, PinOrigin, dial_for};
-use crate::runtime::lanes::DeckLaneSocket;
+use crate::runtime::lanes::{DeckLaneSocket, SecretSink};
 use crate::runtime::session::recv_json;
 
 /// How long the connection may take to complete its handshake.
@@ -110,8 +110,8 @@ async fn recv_guarded(
     }
 }
 
-/// Sends `message` serialized into storage that is wiped when dropped. The
-/// copy that moves into the lane cannot be wiped from here.
+/// Sends `message` serialized into storage that is wiped when dropped, and
+/// stays wiped-on-drop until the bytes are handed to QUIC.
 pub(crate) async fn send_guarded<M: serde::Serialize>(
     socket: &mut DeckLaneSocket,
     message: &M,
@@ -119,10 +119,8 @@ pub(crate) async fn send_guarded<M: serde::Serialize>(
     let text = serde_json::to_string(message)
         .map(Zeroizing::new)
         .map_err(|_| PairError::Protocol)?;
-    let outgoing = Message::Text(String::clone(&text));
-    drop(text);
     socket
-        .send(outgoing)
+        .send_secret(text)
         .await
         .map_err(|_| PairError::Unreachable)
 }
@@ -340,6 +338,7 @@ mod tests {
         DIRECT_QUIC_ALPN_PROTOCOL, LaneRuntimeConfig, SessionLaneSocket, accept_session_lanes,
         lane_transport_config_arc,
     };
+    use futures_util::SinkExt;
     use futures_util::StreamExt;
     use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, KeyPair};
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};

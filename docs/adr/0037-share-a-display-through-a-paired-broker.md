@@ -58,10 +58,14 @@ What Arcen has today:
      the pairing came from;
    - the Pier's administrator has not blocked sharing
      (`sharing = "allowed" | "blocked"`, default `allowed`).
-2. **Without a paired broker the button is hidden.** That covers a direct
+2. **Only a signed-in desktop session.** A share is offered only in a session
+   served by a signed-in user's desktop; never a login or pre-sign-in screen
+   (the login window, a greeter, the logon screen). There the Pier sends no
+   `share_available` at all.
+3. **Without a paired broker the button is hidden.** That covers a direct
    session, a session through an unpaired broker, and every Pier earlier than
    this change (which never sends `share_available`).
-3. **When the administrator has blocked it,** the Deck shows the button
+4. **When the administrator has blocked it,** the Deck shows the button
    disabled and says why in words: "This computer's administrator has turned
    sharing off." (ADR 0031 decision 3: never hide a refusal)
 

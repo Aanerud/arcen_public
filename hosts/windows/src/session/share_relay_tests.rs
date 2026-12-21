@@ -601,45 +601,523 @@ async fn the_operators_stream_is_identical_with_no_share_a_live_share_and_a_stal
 /// connection ends.
 #[tokio::test]
 async fn the_deck_is_told_why_a_share_ended_when_the_agent_or_the_session_ends() {
-    for (name, agent_goes) in [("end-agent", true), ("end-session", false)] {
+    // A failed agent, a confirmed lock, and a monitor that merely failed.
+    for (name, reason, outcome_starts) in [
+        ("end-agent", "\"session_ended\"", "agent failure"),
+        ("end-session", "\"locked\"", "native"),
+        ("end-monitor", "\"session_ended\"", "native"),
+    ] {
         let rig = Rig::new(name);
         let mut op = operator(&rig, true).await;
         let share_id = op.share(1).await;
         let connection = rig.attach(&share_id).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
-        if agent_goes {
-            op.agent.take();
-        } else {
-            // A controlled transition: the Windows session is locked.
-            crate::windows_session::test_probe::set(
+        match name {
+            "end-agent" => {
+                op.agent().send(Message::Close(None)).await.unwrap();
+            }
+            "end-session" => {
+                crate::windows_session::test_probe::set_locked(op.session_id);
+                crate::windows_session::test_probe::set(
+                    op.session_id,
+                    Err(
+                        "Windows session locked; secure-desktop capture and input are unsupported"
+                            .to_owned(),
+                    ),
+                );
+            }
+            _ => crate::windows_session::test_probe::set(
                 op.session_id,
-                Err("Windows session is no longer connected and unlocked".to_owned()),
-            );
+                Err("Windows session monitor task failed".to_owned()),
+            ),
         }
-        let told = op.collect_until("share_ended").await;
-        let ended = told.last().unwrap();
-        assert!(
-            ended.contains(if agent_goes {
-                "\"session_ended\""
-            } else {
-                "\"locked\""
-            }),
-            "{name}: {ended}"
-        );
+        let (texts, close) = op.records_until_close().await;
+        let ended = texts
+            .iter()
+            .position(|text| text.contains("share_ended"))
+            .expect("told");
+        assert!(texts[ended].contains(reason), "{name}: {texts:?}");
+        if name == "end-agent" {
+            assert!(close.is_some_and(|at| ended < at), "{name}: {texts:?}");
+        }
         assert!(
             connection.wait_closed(STEP).await.is_some(),
             "{name}: the share connection ends"
         );
         let outcome = op.relay.await.unwrap();
+        assert!(outcome.starts_with(outcome_starts), "{name}: {outcome}");
+    }
+}
+
+/// The service hears the sign-out as the agent goes, in either order: inside
+/// the grace the Deck is told `signed_out`, then the Close; after it the end
+/// stays `session_ended` (a real agent failure).
+#[tokio::test]
+async fn a_sign_out_is_told_to_the_deck_before_the_close_only_within_the_grace() {
+    for (name, reason) in [
+        ("signout-first", "\"signed_out\""),
+        ("signout-late", "\"signed_out\""),
+        ("signout-too-late", "\"session_ended\""),
+    ] {
+        let rig = Rig::new(name);
+        let mut op = operator(&rig, true).await;
+        let share_id = op.share(1).await;
+        let connection = rig.attach(&share_id).await;
+        let session_id = op.session_id;
+        if name == "signout-first" {
+            crate::windows_session::note_sign_out(session_id);
+        }
+        op.agent().send(Message::Close(None)).await.unwrap();
+        let mut told = Vec::new();
+        match name {
+            // The share connection is cancelled as the wait begins: the
+            // notice comes inside the grace.
+            "signout-late" => {
+                assert!(connection.wait_closed(STEP).await.is_some(), "{name}");
+                crate::windows_session::note_sign_out(session_id);
+            }
+            // The Deck is told once the grace is over: a notice after that
+            // is not one.
+            "signout-too-late" => {
+                told = tokio::time::timeout(STEP, op.collect_until("share_ended"))
+                    .await
+                    .expect("told at the deadline");
+                crate::windows_session::note_sign_out(session_id);
+            }
+            _ => {}
+        }
+        let (mut texts, mut close) = op.records_until_close().await;
+        if !told.is_empty() {
+            let at = told.len();
+            told.append(&mut texts);
+            (texts, close) = (told, close.map(|close| close + at));
+        }
+        let ended = texts
+            .iter()
+            .position(|text| text.contains("share_ended"))
+            .expect("told");
+        assert!(texts[ended].contains(reason), "{name}: {texts:?}");
+        assert!(close.is_some_and(|at| ended < at), "{name}: {texts:?}");
+        assert!(connection.wait_closed(STEP).await.is_some(), "{name}");
+        let outcome = op.relay.await.unwrap();
+        assert!(outcome.starts_with("agent failure"), "{name}: {outcome}");
+    }
+}
+
+/// The shares stop the moment the attachment ends, before anyone knows why:
+/// the share connection is cancelled with the agent still running and no
+/// LOGOFF yet, a broker detaching meanwhile changes nothing, and the one
+/// notice is `signed_out` when the proof arrives inside the grace.
+#[tokio::test]
+async fn shares_stop_at_once_and_a_detach_during_the_wait_still_ends_as_a_sign_out() {
+    let rig = Rig::new("stop-at-once");
+    let mut op = operator(&rig, true).await;
+    let share_id = op.share(1).await;
+    let connection = rig.attach(&share_id).await;
+    // The agent stays connected: only its Close ends the attachment.
+    op.agent().send(Message::Close(None)).await.unwrap();
+    assert!(
+        connection.wait_closed(STEP).await.is_some(),
+        "the share connection is cancelled before the wait is over"
+    );
+    assert_eq!(rig.hub.registry().live_count(), 0, "the share is retired");
+    assert!(!op.relay.is_finished(), "the wait for the notice is on");
+    drop(connection);
+    crate::windows_session::note_sign_out(op.session_id);
+    let (texts, close) = op.records_until_close().await;
+    let ended: Vec<_> = texts.iter().filter(|t| t.contains("share_ended")).collect();
+    assert_eq!(ended.len(), 1, "{texts:?}");
+    assert!(ended[0].contains("\"signed_out\""), "{texts:?}");
+    assert!(
+        !texts.iter().any(|t| t.contains("broker_detached")),
+        "{texts:?}"
+    );
+    assert!(close.is_some(), "{texts:?}");
+}
+
+/// A sign-out heard while the agent and the monitor are both live ends the
+/// shares at once: one `signed_out`, the share connection cancelled, and no
+/// Close sent first; the later end of the attachment says nothing more.
+#[tokio::test]
+async fn a_sign_out_heard_while_the_agent_runs_ends_the_shares_at_once() {
+    let rig = Rig::new("signout-live");
+    let mut op = operator(&rig, true).await;
+    let share_id = op.share(1).await;
+    let connection = rig.attach(&share_id).await;
+    crate::windows_session::note_sign_out(op.session_id);
+    // The Deck's `share_stats` keep coming, so an end that never comes must
+    // fail the wait, not loop in it.
+    let told = tokio::time::timeout(STEP, op.collect_until("share_ended"))
+        .await
+        .expect("told at once");
+    assert!(told.last().unwrap().contains("\"signed_out\""), "{told:?}");
+    assert!(
+        connection.wait_closed(STEP).await.is_some(),
+        "media stopped"
+    );
+    assert!(!op.relay.is_finished(), "nothing ended the attachment");
+    op.agent().send(Message::Close(None)).await.unwrap();
+    let (texts, close) = op.records_until_close().await;
+    assert!(close.is_some(), "{texts:?}");
+    assert!(
+        !texts.iter().any(|t| t.contains("share_ended")),
+        "{texts:?}"
+    );
+}
+
+/// The Deck is told on the wire that the Share button is gone.
+fn is_withdrawn(text: &str) -> bool {
+    text.contains("share_available") && text.contains("\"available\":false")
+}
+
+/// Once the session is signing out no share starts, with or without one
+/// before it, and the attachment is still running when the start is refused.
+#[tokio::test]
+async fn after_a_sign_out_no_share_starts_with_or_without_one_before() {
+    for (name, shared) in [("refuse-none", false), ("refuse-one", true)] {
+        let rig = Rig::new(name);
+        let mut op = operator(&rig, true).await;
+        if shared {
+            op.share(1).await;
+        } else {
+            op.text_with("\"available\":true").await;
+        }
+        crate::windows_session::note_sign_out(op.session_id);
+        let mut told = Vec::new();
+        if shared {
+            told = tokio::time::timeout(STEP, op.collect_until("share_ended"))
+                .await
+                .unwrap_or_else(|_| panic!("{name}: the share ends"));
+        }
+        send_control(&op.control, ShareStartMsg::new(1).to_text()).await;
+        told.extend(
+            tokio::time::timeout(STEP, op.collect_until("share_refused"))
+                .await
+                .expect("the start is refused"),
+        );
+        if !told.iter().any(|t| is_withdrawn(t)) {
+            told.extend(
+                tokio::time::timeout(STEP, op.collect_until("\"available\":false"))
+                    .await
+                    .expect("the Share button is withdrawn"),
+            );
+        }
+        assert!(told.iter().any(|t| is_withdrawn(t)), "{name}: {told:?}");
         assert!(
-            outcome.starts_with(if agent_goes {
-                "agent failure"
-            } else {
-                "native"
-            }),
-            "{name}: {outcome}"
+            !told.iter().any(|t| ShareStartedMsg::read(t).is_some()),
+            "{name}: {told:?}"
+        );
+        assert!(!op.relay.is_finished(), "{name}: the attachment runs on");
+    }
+}
+
+/// A recorded sign-out and a queued `share_start` both ready when the relay
+/// next polls (it was busy in the monitor's held probe): the sign-out goes
+/// first, so no share starts, the availability is withdrawn on the wire, and
+/// the start is refused.
+#[tokio::test]
+async fn a_queued_share_start_never_beats_a_recorded_sign_out() {
+    let rig = Rig::new("start-vs-signout");
+    let mut op = operator(&rig, true).await;
+    op.text_with("\"available\":true").await;
+    let id = op.session_id;
+    crate::windows_session::test_probe::hold(id, true);
+    // The monitor's first look is at 2 s; the relay then waits in it.
+    crate::windows_session::test_probe::held_entered(id).await;
+    crate::windows_session::note_sign_out(id);
+    send_control(&op.control, ShareStartMsg::new(1).to_text()).await;
+    crate::windows_session::test_probe::hold(id, false);
+    let (told, _) = op.records_until_close().await;
+    assert!(told.iter().any(|t| t.contains("share_refused")), "{told:?}");
+    assert!(told.iter().any(|t| is_withdrawn(t)), "{told:?}");
+    assert!(
+        !told.iter().any(|t| ShareStartedMsg::read(t).is_some()),
+        "{told:?}"
+    );
+    assert_eq!(rig.hub.registry().live_count(), 0, "no share exists");
+}
+
+/// The monitor's probe is held in the relay when the logon's sign-out is
+/// recorded, and fails once released: the relay never heard the bell, yet the
+/// Deck is told `signed_out` once (not `session_ended`); a native end has no
+/// Close of its own to send, so none may come first.
+#[tokio::test]
+async fn a_sign_out_recorded_during_a_held_probe_is_told_as_one() {
+    let rig = Rig::new("held-probe-signout");
+    let mut op = operator(&rig, true).await;
+    let share_id = op.share(1).await;
+    let connection = rig.attach(&share_id).await;
+    let id = op.session_id;
+    crate::windows_session::test_probe::hold(id, true);
+    crate::windows_session::test_probe::held_entered(id).await;
+    crate::windows_session::note_sign_out(id);
+    crate::windows_session::test_probe::set(id, Err("Windows session is gone".to_owned()));
+    crate::windows_session::test_probe::hold(id, false);
+    let (texts, close) = op.records_until_close().await;
+    let ended: Vec<_> = texts
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.contains("share_ended"))
+        .collect();
+    assert_eq!(ended.len(), 1, "{texts:?}");
+    assert!(ended[0].1.contains("\"signed_out\""), "{texts:?}");
+    assert!(close.is_none_or(|at| ended[0].0 < at), "{texts:?}");
+    assert!(connection.wait_closed(STEP).await.is_some());
+    let outcome = op.relay.await.unwrap();
+    assert!(outcome.starts_with("native"), "{outcome}");
+}
+
+/// A sign-out that comes while the wait is on is heard: the wait is polled
+/// once, so it is known to be waiting, and the notice comes then.
+#[tokio::test]
+async fn a_sign_out_during_the_wait_is_heard_without_waiting_out_the_grace() {
+    let id = NEXT_SESSION_ID.fetch_add(1, Ordering::SeqCst);
+    let started = Instant::now();
+    let mut wait = std::pin::pin!(sign_out_heard((id, started)));
+    let waiting = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(wait.as_mut(), cx).is_pending())
+    });
+    assert!(waiting.await, "nothing is heard yet");
+    crate::windows_session::note_sign_out(id);
+    assert!(wait.await);
+    assert!(started.elapsed() < SIGN_OUT_GRACE / 2, "not waited out");
+}
+
+/// What Windows does on a real sign-out (measured on the lab host): the agent
+/// is told first and says so, its pipe closes some 50 ms later, and the
+/// service hears nothing for seconds. The agent's word alone ends the share as
+/// a sign-out, with the agent gone or still running.
+#[tokio::test]
+async fn the_agents_own_sign_out_notice_ends_the_share_as_a_sign_out() {
+    let notice = || {
+        format!(
+            "{{\"type\":\"{}\"}}",
+            crate::windows_session::AGENT_SESSION_ENDING
+        )
+    };
+    for (name, agent_goes) in [("notice-then-exit", true), ("notice-agent-stays", false)] {
+        let rig = Rig::new(name);
+        let mut op = operator(&rig, true).await;
+        op.share(1).await;
+        op.agent()
+            .send(Message::Text(notice().into()))
+            .await
+            .unwrap();
+        if agent_goes {
+            op.agent.take();
+        }
+        let told = tokio::time::timeout(STEP, op.collect_until("share_ended"))
+            .await
+            .expect("told at once");
+        assert!(
+            told.last().unwrap().contains("\"signed_out\""),
+            "{name}: {told:?}"
+        );
+        if !agent_goes {
+            assert!(!op.relay.is_finished(), "{name}: the attachment runs on");
+        }
+    }
+}
+
+/// A Deck may not send the agent's sign-out notice: it is refused as reserved
+/// and never reaches the shares as a sign-out.
+#[tokio::test]
+async fn a_deck_cannot_send_the_agents_sign_out_notice() {
+    let rig = Rig::new("deck-notice");
+    let mut op = operator(&rig, true).await;
+    op.share(1).await;
+    let notice = format!(
+        "{{\"type\":\"{}\"}}",
+        crate::windows_session::AGENT_SESSION_ENDING
+    );
+    send_control(&op.control, notice).await;
+    let outcome = tokio::time::timeout(STEP, &mut op.relay)
+        .await
+        .expect("refused at once")
+        .unwrap();
+    assert!(outcome.starts_with("agent failure"), "{outcome}");
+}
+
+/// Only a sign-out of this logon counts: not an earlier one (an id the next
+/// logon reuses), not another session's, not one that ends nothing.
+#[tokio::test]
+async fn only_this_logons_sign_out_ends_a_share_as_a_sign_out() {
+    use arcen_protocol::share::ShareEndReason as Why;
+    let id = NEXT_SESSION_ID.fetch_add(8, Ordering::SeqCst);
+    let other = id + 1;
+    crate::windows_session::note_sign_out(id);
+    std::thread::sleep(Duration::from_millis(5));
+    let mark = Instant::now();
+    let failed = || RelayOutcome::AgentFailure("session agent closed".to_owned());
+    // The earlier logon's sign-out, and an unrelated id's: neither is this one's.
+    assert_eq!(
+        share_end_reason(&failed(), (id, mark), true).await,
+        Why::SessionEnded
+    );
+    crate::windows_session::note_sign_out(other);
+    assert_eq!(
+        share_end_reason(&failed(), (id, mark), true).await,
+        Why::SessionEnded
+    );
+    // This logon's sign-out, also when a logon follows at once.
+    crate::windows_session::note_sign_out(id);
+    assert_eq!(
+        share_end_reason(&failed(), (id, mark), true).await,
+        Why::SignedOut
+    );
+    // A sign-out heard while the Deck leaves is the Deck leaving.
+    assert_eq!(
+        share_end_reason(&RelayOutcome::ExplicitClose, (id, mark), true).await,
+        Why::Disconnected
+    );
+    // A sign-out heard before a failed probe is a sign-out, not the failure.
+    let probe_failed = RelayOutcome::NativeSessionEnded("probe failed".to_owned());
+    assert_eq!(
+        share_end_reason(&probe_failed, (id, mark), true).await,
+        Why::SignedOut
+    );
+    // A failed monitor is not a sign-out; a confirmed lock is a lock.
+    let lost = || RelayOutcome::NativeSessionEnded("monitor failed".to_owned());
+    assert_eq!(
+        share_end_reason(&lost(), (id + 2, mark), true).await,
+        Why::SessionEnded
+    );
+    crate::windows_session::test_probe::set_locked(id + 3);
+    assert_eq!(
+        share_end_reason(&lost(), (id + 3, mark), true).await,
+        Why::Locked
+    );
+}
+
+/// A late notice does not win after the deadline, and an early one is not
+/// waited out. The two sides are well apart: a notice while the wait is
+/// known to be on, and one far past the grace.
+#[tokio::test]
+async fn the_wait_for_a_sign_out_is_strictly_bounded() {
+    use arcen_protocol::share::ShareEndReason as Why;
+    let failed = RelayOutcome::AgentFailure("session agent closed".to_owned());
+    // Early: the wait is polled once (so it is on), then the notice comes.
+    let id = NEXT_SESSION_ID.fetch_add(1, Ordering::SeqCst);
+    let mark = Instant::now();
+    let mut wait = std::pin::pin!(share_end_reason(&failed, (id, mark), true));
+    let waiting = std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::future::Future::poll(wait.as_mut(), cx).is_pending())
+    });
+    assert!(waiting.await, "the wait is on");
+    crate::windows_session::note_sign_out(id);
+    assert_eq!(wait.await, Why::SignedOut);
+    assert!(mark.elapsed() < SIGN_OUT_GRACE / 2, "not waited out");
+    // Late: the notice is due long after the deadline, so the deadline ends
+    // the wait first.
+    let id = NEXT_SESSION_ID.fetch_add(1, Ordering::SeqCst);
+    let mark = Instant::now();
+    let late = tokio::spawn(async move {
+        tokio::time::sleep(SIGN_OUT_GRACE * 3).await;
+        crate::windows_session::note_sign_out(id);
+    });
+    assert_eq!(
+        share_end_reason(&failed, (id, mark), true).await,
+        Why::SessionEnded
+    );
+    assert!(!late.is_finished(), "the notice was still to come");
+    assert!(
+        mark.elapsed() >= SIGN_OUT_GRACE * 9 / 10,
+        "the grace was paid"
+    );
+    late.abort();
+}
+
+/// Without a live share nothing waits; with one, only the notice does: the
+/// devices are released at once, and the Deck is told after the grace, then
+/// the Close arrives.
+#[tokio::test]
+async fn the_wait_never_delays_a_release_and_no_live_share_waits_for_nothing() {
+    let rig = Rig::new("no-delay");
+    let outcome = RelayOutcome::AgentFailure("session agent closed".to_owned());
+    for live in [false, true] {
+        let (pier_lanes, _deck, _deck_control, _held) = lane_pair().await;
+        let key = 9100 + u64::from(live);
+        let mut observer =
+            crate::share::ShareObserver::new(rig.hub.open_session(key, &pier_lanes, loopback()));
+        observer.note_via(Some(rig.lab.fingerprint()));
+        observer.session().set_served_monitors(&[1]);
+        if live {
+            assert!(observer.on_deck_text(&ShareStartMsg::new(1).to_text()));
+        }
+        let (deck_end, client_end) = tokio::io::duplex(64 * 1024);
+        let mut deck = WebSocketStream::from_raw_socket(deck_end, Role::Client, None).await;
+        let mut client = WebSocketStream::from_raw_socket(client_end, Role::Server, None).await;
+        let id = NEXT_SESSION_ID.fetch_add(1, Ordering::SeqCst);
+        let started = Instant::now();
+        let released = std::sync::Mutex::new(None);
+        end_attachment(
+            &mut client,
+            Some(observer),
+            &outcome,
+            (id, Instant::now()),
+            Some(Message::Close(None)),
+            async { *released.lock().unwrap() = Some(started.elapsed()) },
+        )
+        .await;
+        let total = started.elapsed();
+        let released = released.lock().unwrap().expect("the devices were released");
+        assert!(
+            released < Duration::from_millis(200),
+            "live {live}: {released:?}"
+        );
+        if live {
+            assert!(total >= Duration::from_millis(900), "{total:?}");
+            let first = deck.next().await.unwrap().unwrap();
+            assert!(
+                first.to_text().unwrap().contains("share_started"),
+                "{first:?}"
+            );
+            let ended = deck.next().await.unwrap().unwrap();
+            assert!(
+                ended.to_text().unwrap().contains("\"session_ended\""),
+                "{ended:?}"
+            );
+        } else {
+            assert!(total < Duration::from_millis(500), "{total:?}");
+        }
+        assert!(
+            matches!(deck.next().await, Some(Ok(Message::Close(_)))),
+            "live {live}"
         );
     }
+}
+
+/// A Deck whose control lane is full costs the end of the attachment no more
+/// than the bound: the share has ended, and the end returns.
+#[tokio::test]
+async fn a_full_control_lane_bounds_the_end_of_a_signed_out_share() {
+    let rig = Rig::new("signout-full");
+    let (pier_lanes, _deck, _deck_control, _held) = lane_pair().await;
+    let mut observer =
+        crate::share::ShareObserver::new(rig.hub.open_session(9002, &pier_lanes, loopback()));
+    observer.note_via(Some(rig.lab.fingerprint()));
+    observer.session().set_served_monitors(&[1]);
+    assert!(observer.on_deck_text(&ShareStartMsg::new(1).to_text()));
+    let (_deck_end, client_end) = tokio::io::duplex(8);
+    let mut client = WebSocketStream::from_raw_socket(client_end, Role::Server, None).await;
+    let outcome = RelayOutcome::NativeSessionEnded("monitor failed".to_owned());
+    let started = Instant::now();
+    let session = (7, Instant::now());
+    end_attachment(
+        &mut client,
+        Some(observer),
+        &outcome,
+        session,
+        None,
+        async {},
+    )
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(rig.hub.registry().live_count(), 0, "the share ended");
 }
 
 /// An administrator's block, applied through the snapshot the refresher
@@ -862,14 +1340,14 @@ async fn a_held_usb_release_does_not_keep_a_share_alive() {
             ended
         }
     };
-    let outcome = RelayOutcome::NativeSessionEnded(
-        "Windows session is no longer connected and unlocked".to_owned(),
-    );
+    let outcome = RelayOutcome::NativeSessionEnded("monitor failed".to_owned());
+    let session = (7, Instant::now());
     let (_, ended_before_release) = tokio::join!(
         end_attachment(
             &mut client,
             Some(observer),
             &outcome,
+            session,
             Some(Message::Close(None)),
             release
         ),
@@ -897,6 +1375,7 @@ async fn a_held_usb_release_does_not_keep_a_share_alive() {
     let started = position("share_started").expect("the start is owed first");
     let ended = position("share_ended").expect("the end is told");
     assert!(started < ended, "{texts:?}");
+    assert!(texts[ended].contains("\"session_ended\""), "{texts:?}");
 }
 
 /// R2-02: a sink that fails has not taken the text: it stays owed rather than

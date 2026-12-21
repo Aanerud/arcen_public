@@ -762,6 +762,21 @@ impl CanvasInputForward {
     }
 }
 
+/// Stops the input injector at once, for an attachment whose end is still
+/// being settled: the lane worker is aborted and the controller taken under
+/// its lock, so an injection already in flight finishes first and no later
+/// record can reach it; what it held is then released. The controller is
+/// returned so that it outlives the release.
+pub(super) fn halt_input(
+    input: &Mutex<Option<PierInput>>,
+    worker: &tokio::task::AbortHandle,
+) -> Option<PierInput> {
+    worker.abort();
+    let mut controller = lock_recover(input).take()?;
+    let _ = controller.reset_held();
+    Some(controller)
+}
+
 pub(super) async fn input_lane_worker(
     lanes: LaneConnection,
     input: Arc<Mutex<Option<PierInput>>>,
@@ -2065,6 +2080,110 @@ pub(super) mod tests {
             .await;
         assert!(pair.pier.ended().is_none());
         input_worker.abort();
+        agent.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// L2 (#1064): the halt stops the real input worker: a key sent after it,
+    /// before any proof, injects nothing, and what was held is released.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_halt_stops_the_input_worker_and_releases_what_was_held() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::input::wayland::{WaylandInjector, WaylandInputTarget};
+        use crate::session::wayland::input::InputService;
+        use crate::session::wayland::{
+            InputBackendKind, InputCommand, InputSessionFacts, ReadyStream, INPUT_SOCKET_NAME,
+        };
+
+        let dir = std::env::current_exe()
+            .expect("test binary")
+            .with_file_name(format!("arcen-wayland-halt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).expect("runtime dir");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("mode");
+        let socket = dir.join(INPUT_SOCKET_NAME);
+        let uid = nix::unistd::Uid::effective().as_raw();
+        let stream = ReadyStream {
+            connector: "Meta-0".into(),
+            node_id: 44,
+            width: 1920,
+            height: 1080,
+            x: 0,
+            y: 0,
+        };
+        let facts = InputSessionFacts {
+            generation: 1,
+            streams: vec![stream.clone()],
+            device_types: 7,
+            remote_desktop_started: true,
+            backend: InputBackendKind::RemoteDesktopDbus,
+            eis_offered: Some(false),
+            stylus: None,
+            connection: 0,
+            text: None,
+        };
+        let service = Arc::new(InputService::bind(&socket, uid).expect("bind"));
+        let compositor = Arc::new(RecordingCompositor(Mutex::new(Vec::new())));
+        let agent = tokio::spawn({
+            let service = Arc::clone(&service);
+            let compositor = Arc::clone(&compositor);
+            async move { service.serve(&*compositor, &facts.into()).await }
+        });
+        let target =
+            WaylandInputTarget::for_tests(socket, uid, Some(std::process::id()), 1, vec![stream]);
+        let (injector, _stats) = WaylandInjector::connect(target).await.expect("injector");
+        let input = Arc::new(Mutex::new(Some(PierInput::Wayland(injector))));
+        let pair = pair().await;
+        let input_worker = tokio::spawn(input_lane_worker(
+            pair.pier.clone(),
+            Arc::clone(&input),
+            None,
+            None,
+            LaneSenderSlot::new(LaneRole::InputCursor),
+            None,
+        ));
+        let deck_input = SessionLane::split(
+            tokio::time::timeout(STEP, pair.deck.open_lane(LaneRole::InputCursor))
+                .await
+                .expect("open in time")
+                .expect("input lane"),
+        )
+        .expect("session lane");
+        let key = |scan_code: u32, sequence: u32| {
+            session_record_bytes(&SessionRecord::Text(format!(
+                "{{\"type\":\"key_event\",\"scan_code\":{scan_code},\"pressed\":true,\"sequence\":{sequence}}}"
+            )))
+        };
+        deck_input.sender.try_send(key(65, 1)).expect("queued");
+        compositor
+            .wait_for(&InputCommand::Key {
+                keycode: 30,
+                pressed: true,
+            })
+            .await;
+
+        // The halt: the key held is released, the controller is taken.
+        let parked = halt_input(&input, &input_worker.abort_handle());
+        assert!(parked.is_some() && lock_recover(&input).is_none());
+        compositor
+            .wait_for(&InputCommand::Key {
+                keycode: 30,
+                pressed: false,
+            })
+            .await;
+        let injected = lock_recover(&compositor.0).len();
+
+        // Before the proof: another key reaches the lane and is never injected.
+        deck_input.sender.try_send(key(66, 2)).expect("queued");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!(
+            lock_recover(&compositor.0).len(),
+            injected,
+            "nothing injected after the halt: {:?}",
+            lock_recover(&compositor.0)
+        );
+        assert!(input_worker.await.unwrap_err().is_cancelled());
         agent.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }

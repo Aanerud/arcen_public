@@ -977,3 +977,96 @@ fn an_inline_seed_counts_as_held_so_a_later_reference_keeps_its_bytes() {
     let next = receiver.next_blocking(Duration::from_secs(2)).unwrap();
     assert_eq!(&*next.bytes, &reference[..]);
 }
+
+fn ended_texts(session: &ShareSession) -> Vec<ShareEndedMsg> {
+    texts(session)
+        .iter()
+        .filter_map(|text| ShareEndedMsg::read(text))
+        .collect()
+}
+
+#[test]
+fn begin_end_cancels_now_and_says_nothing_until_the_reason_is_known() {
+    let (hub, _cell, session) = open(offered());
+    let one = start(&session, 1);
+    let two = start(&session, 2);
+    let receiver = attach(&session, &one);
+    let (mut cancel, ..) = session.live_share(&one).unwrap();
+    assert_eq!(session.begin_end(), 2);
+    assert!(cancel.borrow_and_update().is_some());
+    assert!(!hub.registry().is_live(&one) && !hub.registry().is_live(&two));
+    assert!(session.live_share(&one).is_none());
+    assert_eq!(session.live_shares(), 0);
+    tap(&session).enqueued(LaneRole::Video, &Bytes::from(video(true, 1, 1)));
+    assert!(receiver.next_blocking(Duration::from_millis(100)).is_none());
+    assert!(session.on_deck_text(&ShareStartMsg::new(1).to_text()));
+    let said = texts(&session);
+    assert!(said.iter().any(|text| text.contains("share_refused")));
+    assert!(said.iter().all(|text| ShareEndedMsg::read(text).is_none()));
+    // A Stop for a share whose end is owed is not answered early.
+    assert!(session.on_deck_text(&ShareStopMsg::new(one.clone()).to_text()));
+    assert!(ended_texts(&session).is_empty());
+    // Again: harmless, still owed.
+    assert_eq!(session.begin_end(), 2);
+    // A broker detaching meanwhile (`ShareAttachment::detach`) finds nothing.
+    let detached = hub.registry().end(&one, ShareEndReason::BrokerDetached);
+    assert!(detached.is_none());
+    session.handle_ended(detached.into_iter().collect());
+    assert!(ended_texts(&session).is_empty());
+
+    session.end(ShareEndReason::SignedOut);
+    let mut ended: Vec<(ShareId, ShareEndReason)> = ended_texts(&session)
+        .into_iter()
+        .map(|msg| (msg.share_id, msg.reason))
+        .collect();
+    ended.sort_by(|left, right| left.0.as_str().cmp(right.0.as_str()));
+    let mut expected = vec![
+        (one, ShareEndReason::SignedOut),
+        (two, ShareEndReason::SignedOut),
+    ];
+    expected.sort_by(|left, right| left.0.as_str().cmp(right.0.as_str()));
+    assert_eq!(ended, expected);
+    session.end(ShareEndReason::SignedOut);
+    session.close();
+    assert!(ended_texts(&session).is_empty());
+}
+
+#[test]
+fn close_with_ends_owed_says_session_ended_exactly_once() {
+    let (_hub, _cell, session) = open(offered());
+    let share_id = start(&session, 1);
+    assert_eq!(session.begin_end(), 1);
+    session.close();
+    session.close();
+    let ended = ended_texts(&session);
+    assert_eq!(ended.len(), 1);
+    assert_eq!(
+        (&ended[0].share_id, ended[0].reason),
+        (&share_id, ShareEndReason::SessionEnded)
+    );
+    assert_eq!(session.begin_end(), 0);
+}
+
+#[test]
+fn without_begin_end_a_detach_ends_the_share_as_broker_detached_and_starts_go_on() {
+    let (hub, _cell, session) = open(offered());
+    let share_id = start(&session, 1);
+    session.handle_ended(
+        hub.registry()
+            .end(&share_id, ShareEndReason::BrokerDetached)
+            .into_iter()
+            .collect(),
+    );
+    let ended = ended_texts(&session);
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].reason, ShareEndReason::BrokerDetached);
+    let again = start(&session, 1);
+    session.end(ShareEndReason::SignedOut);
+    session.close();
+    let ended = ended_texts(&session);
+    assert_eq!(ended.len(), 1);
+    assert_eq!(
+        (&ended[0].share_id, ended[0].reason),
+        (&again, ShareEndReason::SignedOut)
+    );
+}

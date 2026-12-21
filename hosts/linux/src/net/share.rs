@@ -234,6 +234,38 @@ pub(crate) struct ShareFeed {
     /// slow logind never delays a text, a key-frame request or the operator's
     /// lanes. Aborted when the feed drops.
     tasks: Mutex<Vec<ScopedTask>>,
+    /// What stops the attachment's media and input for a share ending late
+    /// (set by the attachment, run by [`Self::begin_end`]).
+    halt: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    gate: Arc<LockGate>,
+}
+
+/// Orders the lock watcher's reports against [`ShareFeed::begin_end`] (abort is not join).
+#[derive(Default)]
+struct LockGate {
+    closed: std::sync::atomic::AtomicBool,
+    section: Mutex<()>,
+}
+
+impl LockGate {
+    fn report(&self, report: impl FnOnce()) {
+        let _section = self.section.lock().unwrap_or_else(PoisonError::into_inner);
+        if !self.closed.load(Ordering::Acquire) {
+            report();
+        }
+    }
+}
+
+/// The note of the broker a Deck names, only for an attachment that holds a
+/// session lease: a share is offered only within a signed-in session (ADR 0037),
+/// so one without a lease (the no-auth lab build) has no note to offer from.
+pub(crate) fn via_broker_note(
+    book: Option<Arc<PairedBook>>,
+    source: Option<IpAddr>,
+    leased: bool,
+) -> Option<Arc<ViaBrokerNote>> {
+    let (book, source) = book.zip(source).filter(|_| leased)?;
+    Some(Arc::new(ViaBrokerNote::new(book, source)))
 }
 
 /// What a task that only uses the session holds: it cannot keep the shares
@@ -289,6 +321,7 @@ impl ShareFeed {
             via,
         };
         handle.via_changed();
+        let gate = Arc::<LockGate>::default();
         let mut tasks = vec![ScopedTask::spawn(timers(
             Arc::clone(&session),
             monitors,
@@ -302,7 +335,11 @@ impl ShareFeed {
                 tasks.push(ScopedTask::spawn(follow_lock(follow, events_tx)));
             }
             tasks.push(ScopedTask::spawn(watch_lock(
-                session, probe, events_rx, follows,
+                session,
+                probe,
+                events_rx,
+                follows,
+                gate.clone(),
             )));
         }
         Self {
@@ -310,6 +347,8 @@ impl ShareFeed {
             handle,
             send,
             tasks: Mutex::new(tasks),
+            halt: Mutex::new(None),
+            gate,
         }
     }
 
@@ -325,6 +364,42 @@ impl ShareFeed {
         self.end_shares(reason);
         let send = &self.send;
         let _ = self.handle.session.deliver(|text| send(text));
+    }
+
+    /// Live shares of this attachment.
+    pub(crate) fn live_shares(&self) -> usize {
+        self.handle.session.live_shares()
+    }
+
+    /// Sets what [`Self::begin_end`] stops besides the shares: the Deck's input.
+    pub(crate) fn on_halt(&self, halt: impl Fn() + Send + Sync + 'static) {
+        *self.halt.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(halt));
+    }
+
+    /// The attachment is ending but a share's final reason is still being
+    /// settled: the lock watch and timers stop (nothing may finalise the
+    /// cancelled batch meanwhile), every share is cancelled now (nothing
+    /// starts, attaches or streams again; the Deck is told nothing yet) and
+    /// the registered input stops. The reason follows with
+    /// [`Self::finish_flushing`]. Returns the shares cancelled.
+    pub(crate) fn begin_end(&self) -> usize {
+        self.stop_tasks();
+        self.gate.closed.store(true, Ordering::Release);
+        drop(
+            self.gate
+                .section
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        if let Some(halt) = self
+            .halt
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            halt();
+        }
+        self.handle.session.begin_end()
     }
 
     /// The attachment is about to send the terminal Close: every share ends
@@ -394,6 +469,7 @@ async fn watch_lock(
     probe: LockProbe,
     mut events: mpsc::UnboundedReceiver<LockEvent>,
     follows: bool,
+    gate: Arc<LockGate>,
 ) {
     // Polls run on a task of their own, so a slow answer never holds up an
     // event. Each carries the number of events seen when it began: an answer
@@ -427,7 +503,7 @@ async fn watch_lock(
             event = events.recv(), if events_open => match event {
                 Some(event) => {
                     seen.fetch_add(1, Ordering::AcqRel);
-                    state.event(&session, event, &mut gated);
+                    gate.report(|| state.event(&session, event, &mut gated));
                 }
                 None => events_open = false,
             },
@@ -436,10 +512,10 @@ async fn watch_lock(
                 // Events already queued come first, in order.
                 while let Ok(event) = events.try_recv() {
                     seen.fetch_add(1, Ordering::AcqRel);
-                    state.event(&session, event, &mut gated);
+                    gate.report(|| state.event(&session, event, &mut gated));
                 }
                 if !gated && began == seen.load(Ordering::Acquire) {
-                    state.apply(&session, locked);
+                    gate.report(|| state.apply(&session, locked));
                 }
             }
         }
@@ -678,7 +754,6 @@ pub(super) fn end_reason_of(reason: super::SessionEndReason) -> ShareEndReason {
         | Ended::TransportError
         | Ended::WriterEnded => ShareEndReason::Disconnected,
         Ended::SignedOut => ShareEndReason::SignedOut,
-        Ended::MediaEnded => ShareEndReason::MonitorLeft,
         Ended::DeskPrivacyLost => ShareEndReason::Locked,
         _ => ShareEndReason::SessionEnded,
     }

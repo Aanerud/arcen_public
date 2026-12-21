@@ -19,6 +19,7 @@ use windows::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FI
 use windows::Win32::System::Console::{
     GetStdHandle, SetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
 };
+use windows::Win32::System::RemoteDesktop::WTSSESSION_NOTIFICATION;
 use windows::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
     RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
@@ -753,8 +754,8 @@ const fn decode_service_control(control: u32) -> Option<ServiceControlRequest> {
 
 unsafe extern "system" fn control_handler(
     control: u32,
-    _event_type: u32,
-    _event_data: *mut core::ffi::c_void,
+    event_type: u32,
+    event_data: *mut core::ffi::c_void,
     _context: *mut core::ffi::c_void,
 ) -> u32 {
     if let Some(cause) = stop_control_cause(control) {
@@ -767,6 +768,12 @@ unsafe extern "system" fn control_handler(
             stop.request(cause);
         }
     } else if let Some(request) = decode_service_control(control) {
+        // Event 6 is WTS_SESSION_LOGOFF.
+        if control == SERVICE_CONTROL_SESSIONCHANGE && event_type == 6 && !event_data.is_null() {
+            // SAFETY: a session change carries a WTSSESSION_NOTIFICATION.
+            let session_id = unsafe { (*event_data.cast::<WTSSESSION_NOTIFICATION>()).dwSessionId };
+            crate::windows_session::note_sign_out(session_id);
+        }
         CONTROL_REQUEST.fetch_or(request.encoded(), Ordering::AcqRel);
         CONTROL_NOTIFY.get_or_init(Notify::new).notify_one();
     }

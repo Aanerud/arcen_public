@@ -21,6 +21,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use crate::runtime::lanes::SecretSink;
 use arcen_protocol::broker::{
     BROKER_MACHINES, BROKER_REFUSED, BrokerMachinesMsg, BrokerRefusedMsg, BrokerSignInMsg,
     server_hello_is_broker,
@@ -30,10 +31,8 @@ use arcen_protocol::share::{
     BROKER_SHARE_END, BROKER_SHARE_OFFER, BROKER_SHARE_WATCHER, BROKER_SHARE_WATCHER_DECISION,
     BROKER_SHARE_WATCHER_REMOVE, BrokerShareWatcherMsg,
 };
-use futures_util::SinkExt;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio_tungstenite::tungstenite::Message;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::broker::{BrokerNews, BrokerSessions};
@@ -440,15 +439,11 @@ async fn converse(
     let Ok(sign_in) = BrokerSignInMsg::new(username, password) else {
         return LinkEnd::Failed("Enter a username and a password.".to_owned());
     };
-    // The copy that moves into the lane cannot be wiped from here; every
-    // other copy (the message, the text before it moves) is.
     let Ok(text) = serde_json::to_string(&sign_in).map(Zeroizing::new) else {
         return LinkEnd::Failed("The sign-in could not be written.".to_owned());
     };
     drop(sign_in);
-    let outgoing = Message::Text(String::clone(&text));
-    drop(text);
-    if let Err(error) = ws.send(outgoing).await {
+    if let Err(error) = ws.send_secret(text).await {
         return end_of(ConnectSmokeError::WebSocket(error));
     }
     let mut asked = true;
@@ -458,7 +453,7 @@ async fn converse(
                 let Some(text) = queued else {
                     return LinkEnd::Lost(String::new());
                 };
-                if let Err(error) = ws.send(Message::Text(text)).await {
+                if let Err(error) = ws.send_secret(Zeroizing::new(text)).await {
                     return end_of(ConnectSmokeError::WebSocket(error));
                 }
                 continue;
@@ -518,6 +513,7 @@ async fn converse(
 
 #[cfg(test)]
 mod tests {
+    use futures_util::SinkExt;
     use std::sync::{Arc, Mutex};
 
     use arcen_protocol::broker::{BrokerMachine, BrokerMachineStatus, broker_server_hello};
@@ -843,6 +839,11 @@ mod tests {
             sessions.listing("office").is_some()
         })
         .await;
+        assert_eq!(
+            crate::runtime::lanes::SECRET_SENDS.with(std::cell::Cell::get),
+            1,
+            "the broker sign-in leaves through the wiped secret frame"
+        );
         let (machines, offline) = controller.sessions().listing("office").unwrap();
         assert_eq!(machines, [machine(BrokerMachineStatus::Ready)]);
         assert!(!offline);

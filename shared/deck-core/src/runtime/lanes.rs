@@ -68,6 +68,7 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Error as WebSocketError, Message};
+use zeroize::Zeroizing;
 
 use super::session::SessionEvent;
 use super::session_events::{PeerEventSender, PeerSource};
@@ -443,6 +444,30 @@ pub struct DeckLaneSocket {
     socket: SessionLaneSocket,
     // Keeps the client endpoint (and its UDP socket) alive with the session.
     _endpoint: quinn::Endpoint,
+}
+
+/// A control socket that sends a frame carrying a secret (a password, token,
+/// grant or pairing proof) in storage that is wiped wherever it ends. The
+/// frame is guarded until final release, which may come after the send future
+/// ends.
+pub(crate) trait SecretSink {
+    /// Sends `text` as one text record. Cancelling a send that was never
+    /// queued drops, and wipes, its frame at once. Bytes already queued stay
+    /// guarded and are wiped only when their last holder drops.
+    async fn send_secret(&mut self, text: Zeroizing<String>) -> Result<(), WebSocketError>;
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SECRET_SENDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl SecretSink for DeckLaneSocket {
+    async fn send_secret(&mut self, text: Zeroizing<String>) -> Result<(), WebSocketError> {
+        #[cfg(test)]
+        SECRET_SENDS.with(|sends| sends.set(sends.get() + 1));
+        self.socket.send_secret(text).await.map_err(send_error)
+    }
 }
 
 impl DeckLaneSocket {

@@ -775,6 +775,90 @@ async fn video_writer_reopens_with_a_keyframe_while_the_audio_reader_keeps_its_l
 }
 
 #[tokio::test]
+async fn a_cancelled_secret_send_is_never_queued_later_and_a_finished_one_arrives() {
+    use std::future::poll_fn;
+    use std::pin::Pin;
+
+    use arcen_transport::quic::SessionLaneSocket;
+    use futures_core::Stream;
+    use futures_sink::Sink;
+
+    let Session {
+        _endpoints,
+        pier,
+        deck,
+        pier_control,
+        deck_control,
+    } = session().await;
+    let mut pier_socket = SessionLaneSocket::new(pier, pier_control);
+    let mut deck_socket = SessionLaneSocket::new(deck, deck_control);
+    let brief = Duration::from_millis(100);
+    let filler = "x".repeat(60_000);
+    // The deck reads nothing yet, so the queue fills and a send waits; that
+    // send is cancelled, and its frame must go with it.
+    let mut cancelled = None;
+    for number in 0..2_000 {
+        let frame = format!("{number:05}{filler}");
+        if tokio::time::timeout(brief, pier_socket.send_secret(&frame))
+            .await
+            .is_err()
+        {
+            cancelled = Some(format!("{number:05}"));
+            break;
+        }
+    }
+    let cancelled = cancelled.expect("the control queue never filled");
+
+    // Flushing and closing, then reading everything: the cancelled frame is
+    // not among it.
+    let reader = tokio::spawn(async move {
+        let mut texts = Vec::new();
+        while let Some(Ok(record)) = poll_fn(|cx| Pin::new(&mut deck_socket).poll_next(cx)).await {
+            if let SessionRecord::Text(text) = record {
+                texts.push(text);
+            }
+        }
+        texts
+    });
+    timed(poll_fn(|cx| Pin::new(&mut pier_socket).poll_flush(cx)))
+        .await
+        .unwrap();
+    timed(pier_socket.send_secret("arrives")).await.unwrap();
+    timed(poll_fn(|cx| Pin::new(&mut pier_socket).poll_close(cx)))
+        .await
+        .unwrap();
+    let texts = timed(reader).await.unwrap();
+    assert!(!texts.iter().any(|text| text.starts_with(&cancelled)));
+    assert_eq!(texts.last().map(String::as_str), Some("arrives"));
+}
+
+#[tokio::test]
+async fn a_secret_send_on_an_ended_lane_is_refused() {
+    use arcen_transport::quic::SessionLaneSocket;
+
+    let Session {
+        _endpoints,
+        pier,
+        deck,
+        pier_control,
+        deck_control,
+    } = session().await;
+    let mut pier_socket = SessionLaneSocket::new(pier, pier_control);
+    let _deck_socket = SessionLaneSocket::new(deck.clone(), deck_control);
+    deck.connection().close(0_u32.into(), b"test");
+    let refused = tokio::time::timeout(STEP, async {
+        loop {
+            if pier_socket.send_secret("late").await.is_err() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(refused.is_ok(), "an ended lane must refuse the frame");
+}
+
+#[tokio::test]
 async fn the_session_socket_carries_control_records_as_a_sink_and_stream() {
     use std::future::poll_fn;
     use std::pin::Pin;
