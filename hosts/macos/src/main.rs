@@ -1127,6 +1127,19 @@ async fn serve_desktop(
     streamed
 }
 
+/// A stream not started because nobody read where the displays are: the Deck
+/// is told the capture did not start (shared `StreamEnd`).
+fn unread_places() -> Box<arcen_pier_macos::stream::StreamEnded> {
+    Box::new(arcen_pier_macos::stream::StreamEnded {
+        stats: arcen_pier_macos::stream::StreamStats::default(),
+        error: arcen_pier_macos::stream::StreamError::Capture(
+            arcen_pier_macos::capture::CaptureError::StartFailed(
+                "the displays' places could not be read for input".to_owned(),
+            ),
+        ),
+    })
+}
+
 /// The agent log's line for a single-display stream that ended. Its counts
 /// are the stream's own `StreamStats`, which the `SESSION_END` summary
 /// (`session_summary`) reads too. The audio packet count stays here, not in
@@ -4399,7 +4412,8 @@ async fn serve_one(
             // dies gives a person's own mirror sets back from beside it
             // (shared `ATTACH_STEPS`, A1-03). A shown desk has no desk
             // privacy to come before (F-01 is a private desk's).
-            if let (Some(cover), Some(mut desk)) = (
+            let mut places_unread = false;
+            if let (Some(cover), Some(desk)) = (
                 lock_guard
                     .as_ref()
                     .map(arcen_pier_macos::lock_guard::LockGuard::cover),
@@ -4410,36 +4424,42 @@ async fn serve_one(
                         .and_then(|m| m.desk.take())
                 }),
             ) {
-                // A copy, so a thread that cannot start loses none of it.
+                // A copy, so a step that panics loses none of it.
                 let mut plan = handshake.multi_monitor.clone();
                 let arranged = off_executor("desk-arrange", move || {
-                    desk.arrange(cover)
-                        .and_then(|()| {
-                            // Match My Layout's input takes every display's
-                            // new place or none: dropped here, the desk is
-                            // given back to the places the handshake proved.
-                            plan.as_mut()
-                                .is_none_or(|plan| {
-                                    plan.take_arranged_origins(
-                                        arcen_pier_macos::displays::point_bounds,
-                                    )
-                                })
-                                .then_some((desk, plan))
-                                .ok_or_else(|| "a display's new place did not read back".to_owned())
+                    // Match My Layout's input takes every display's new place
+                    // or none.
+                    let (desk, unread) = desk.arrange_and_place(cover, || {
+                        plan.as_mut().is_none_or(|plan| {
+                            plan.take_arranged_origins(arcen_pier_macos::displays::point_bounds)
                         })
-                        .inspect_err(|reason| {
-                            tracing::warn!(
-                                target: arcen_telemetry::names::target::MEDIA,
-                                %reason,
-                                "the desk is left as it was"
-                            );
-                        })
+                    });
+                    (desk, unread, plan)
                 });
-                if let Some(Ok((desk, plan))) = arranged.await {
-                    handshake.desk_arrangement = Some(desk);
+                if let Some((desk, unread, plan)) = arranged.await {
+                    // Still owed after a failure too: the hand-back gives it
+                    // to the guard's recovery.
+                    places_unread = unread;
+                    handshake.desk_arrangement = desk;
                     handshake.multi_monitor = plan;
                 }
             }
+            // The Deck is told when the host kept its own main display: a
+            // private desk, or an arrangement that failed.
+            arcen_pier_macos::attached_desk::note_main_display(
+                handshake
+                    .arranged_display
+                    .as_ref()
+                    .map(arcen_pier_macos::virtual_display::VirtualDisplay::display_id)
+                    .or_else(|| {
+                        handshake.multi_monitor.as_ref().and_then(|plan| {
+                            plan.monitors
+                                .iter()
+                                .find(|monitor| monitor.is_primary)
+                                .map(|monitor| monitor.display.display_id)
+                        })
+                    }),
+            );
 
             // A Mirror chosen, or reapplied by macOS, while the Deck is
             // attached is undone; it never ends the session (#842). Started
@@ -4499,30 +4519,40 @@ async fn serve_one(
             // (`DeskPrivacy::lost`); the hand-back below locks it first.
             let outcome = serve_watched(
                 |sent_frames| {
-                    serve_desktop(
-                        socket,
-                        &handshake,
-                        stream_frames,
-                        telemetry.clone(),
-                        session_id.clone(),
-                        session_microphone.as_mut(),
-                        // The capture this session negotiated, not `None`. The lease
-                        // was started, announced to the Deck as enabled, and released
-                        // at the end — and never handed to the streamer, so nothing
-                        // ever drained it. The host promised audio and then held the
-                        // only thing that could produce it.
-                        if session_audio.delivers {
-                            match session_audio.lease.as_mut() {
-                                Some(SessionAudioLease::Capture(session)) => Some(session),
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        },
-                        audio_channel,
-                        desk_updates,
-                        sent_frames,
-                    )
+                    // Unread places start no stream, and so no input: the
+                    // hand-back below locks and gives the desk to recovery.
+                    let serving = (!places_unread).then(|| {
+                        serve_desktop(
+                            socket,
+                            &handshake,
+                            stream_frames,
+                            telemetry.clone(),
+                            session_id.clone(),
+                            session_microphone.as_mut(),
+                            // The capture this session negotiated, not `None`. The lease
+                            // was started, announced to the Deck as enabled, and released
+                            // at the end — and never handed to the streamer, so nothing
+                            // ever drained it. The host promised audio and then held the
+                            // only thing that could produce it.
+                            if session_audio.delivers {
+                                match session_audio.lease.as_mut() {
+                                    Some(SessionAudioLease::Capture(session)) => Some(session),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            },
+                            audio_channel,
+                            desk_updates,
+                            sent_frames,
+                        )
+                    });
+                    async move {
+                        match serving {
+                            Some(serving) => serving.await,
+                            None => Err(unread_places()),
+                        }
+                    }
                 },
                 privacy_lost.as_deref(),
                 handshake.lock_screen.then(session_unlocked),
@@ -5837,23 +5867,27 @@ use tests::replace_for_stuck_hand_back;
 /// the agent (R3-02), with its lock guard still armed: the guard locks the
 /// session and gives the desk back once the agent is gone (ADR 0025). A
 /// process nothing restarts (`serve`, which arms no guard) keeps waiting.
-/// `None` when the thread could not start (the job, and what it owned,
-/// dropped here) or the step panicked.
+/// A step whose thread cannot start runs on the executor instead: what it
+/// owes is never dropped. `None` only when the step panicked.
 async fn off_executor<T, F>(name: &str, job: F) -> Option<T>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    let worker = match std::thread::Builder::new().name(name.to_owned()).spawn(job) {
+    // Shared, so a thread that cannot start does not take the job with it.
+    let job = std::sync::Arc::new(std::sync::Mutex::new(Some(job)));
+    let threaded = std::sync::Arc::clone(&job);
+    let worker = match spawn_step(name, move || take_step(&threaded).map(|job| job())) {
         Ok(worker) => worker,
         Err(error) => {
             tracing::error!(
                 target: arcen_telemetry::names::target::SESSION,
                 %error,
                 step = name,
-                "a hand-back step could not start its own thread; what it held was given back on the agent's executor"
+                "a hand-back step could not start its own thread; it ran on the agent's executor"
             );
-            return None;
+            let job = take_step(&job)?;
+            return std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).ok();
         }
     };
     let started = tokio::time::Instant::now();
@@ -5875,14 +5909,30 @@ where
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
-    worker.join().ok()
+    worker.join().ok().flatten()
 }
+
+fn take_step<F>(job: &std::sync::Mutex<Option<F>>) -> Option<F> {
+    job.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+}
+
+#[cfg(not(test))]
+fn spawn_step<T: Send + 'static>(
+    name: &str,
+    job: impl FnOnce() -> T + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<T>> {
+    std::thread::Builder::new().name(name.to_owned()).spawn(job)
+}
+#[cfg(test)]
+use tests::spawn_step;
 
 /// Removes the session's displays on their own thread ([`off_executor`]),
 /// and gives back the session's admission only once they are gone, so no
 /// next Deck's displays are arranged before this one's are given back
 /// (F-02). A removal that never ends replaces the agent with its lock guard
-/// armed; a thread that cannot start drops the job, admission included.
+/// armed.
 async fn tear_down_displays<A: Send + 'static>(
     tear_down: impl FnOnce() + Send + 'static,
     admission: Option<A>,
@@ -5976,7 +6026,13 @@ impl AttachmentEnd for MacAttachmentEnd<'_> {
         // Joining the watch waits out a display transaction it is in, so it
         // is that thread's too.
         let admission = self.handshake.admission.take();
-        let owed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Owed until a give-back returns `Ok`, a step that panics included.
+        let owed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
+            displays
+                .0
+                .as_ref()
+                .is_some_and(arcen_pier_macos::attached_desk::DeskArrangement::owes_desk),
+        ));
         let owing = std::sync::Arc::clone(&owed);
         self.handshake.admission = tear_down_displays(
             move || {
@@ -7666,7 +7722,7 @@ mod tests {
                 .find(needle)
                 .unwrap_or_else(|| panic!("{needle} in serve_one"))
         };
-        let arranged = at("desk.arrange(cover)");
+        let arranged = at(".arrange_and_place(cover,");
         for refusal in [
             "arm_lock_guard(",
             "arm_desk_privacy(",
@@ -7681,7 +7737,19 @@ mod tests {
             .expect("refusals before the stream");
         assert!(last_return < arranged, "a return after the arrangement");
         assert!(arranged < at("MirrorWatch::start(") && arranged < at("takeover.commit("));
-        assert_eq!(serve_one.matches(".arrange(").count(), 1);
+        assert_eq!(serve_one.matches(".arrange_and_place(").count(), 1);
+        // #1107: unread places start no stream; the hand-back ends it.
+        assert!(arranged < at("(!places_unread).then("));
+        assert!(at("(!places_unread).then(") < at("serve_desktop("));
+        let unread = super::unread_places();
+        assert_eq!(
+            arcen_session::console_session::stream_end::StreamEnd::classify(
+                unread.error.end_cause(),
+                unread.stats.frames_sent,
+            )
+            .deck_reason(),
+            Some(arcen_session::session_setup::DECK_REASON_CAPTURE_START_FAILED),
+        );
     }
 
     #[tokio::test]
@@ -8431,6 +8499,44 @@ mod tests {
             support_args,
             vec!["--out".to_owned(), "/tmp/support".to_owned()]
         );
+    }
+
+    thread_local! {
+        /// Whether this thread's next hand-back steps cannot start a thread.
+        static REFUSE_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(super) fn spawn_step<T: Send + 'static>(
+        name: &str,
+        job: impl FnOnce() -> T + Send + 'static,
+    ) -> std::io::Result<std::thread::JoinHandle<T>> {
+        if REFUSE_SPAWN.get() {
+            return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+        }
+        std::thread::Builder::new().name(name.to_owned()).spawn(job)
+    }
+
+    #[tokio::test]
+    async fn a_step_whose_thread_cannot_start_still_runs() {
+        REFUSE_SPAWN.set(true);
+        let here = std::thread::current().id();
+        let ran = super::off_executor("refused", move || std::thread::current().id()).await;
+        REFUSE_SPAWN.set(false);
+        assert_eq!(ran, Some(here));
+    }
+
+    #[tokio::test]
+    async fn a_tear_down_without_a_thread_keeps_the_admission() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let torn_down = Arc::new(AtomicBool::new(false));
+        let done = Arc::clone(&torn_down);
+        REFUSE_SPAWN.set(true);
+        let admission =
+            super::tear_down_displays(move || done.store(true, Ordering::SeqCst), Some(7)).await;
+        REFUSE_SPAWN.set(false);
+        assert!(torn_down.load(Ordering::SeqCst));
+        assert_eq!(admission, Some(7));
     }
 
     thread_local! {

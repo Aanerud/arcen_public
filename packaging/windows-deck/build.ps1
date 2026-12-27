@@ -171,7 +171,7 @@ if ($Thumbprint) {
     $Signing = $true
     $SigningState = "authenticode"
 } else {
-    $SigningState = "unsigned"
+    $SigningState = if ($env:ARCEN_WINDOWS_SIGN_CMD) { "authenticode" } else { "unsigned" }
 }
 
 Step "Arcen Windows Deck packages $Version, build $BuildId, revision $SourceRevision ($SigningState)"
@@ -500,6 +500,8 @@ foreach ($legal in $LegalFiles) {
 Invoke-Sign (Join-Path $DeckStage "arcen-deck.exe") "Arcen Deck"
 Invoke-Sign (Join-Path $DeckStage "arcen-usb-service.exe") "Arcen USB component"
 Invoke-Sign (Join-Path $DeckStage "arcen-usb-prepare.exe") "Arcen USB component"
+# Optional inner signing (ARCEN_WINDOWS_SIGN_CMD); a no-op when unset.
+Invoke-Checked "powershell.exe" (@("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "$Repo\packaging\windows\sign-hook.ps1") + (Get-ChildItem "$DeckStage\*.exe").FullName)
 
 # --- MSI ----------------------------------------------------------------------
 Get-ChildItem $OutputDirectory -File | Remove-Item -Force

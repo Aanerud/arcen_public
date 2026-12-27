@@ -1002,6 +1002,22 @@ impl Config {
         }
     }
 
+    /// The size a single-display session's desktop is asked to be. A joined
+    /// console takes the Deck's layout before capture starts, so it is fitted
+    /// to what this session can capture and encode.
+    pub fn session_display_size(&self, joins_console: bool, width: u32, height: u32) -> (u32, u32) {
+        if joins_console {
+            crate::media::capenc::fit_to_capture_limits(
+                self.encoder,
+                self.capture_bit_depth(),
+                width,
+                height,
+            )
+        } else {
+            self.wayland_session_size(width, height)
+        }
+    }
+
     /// Whether the host's qualification record proves capenc's GPU import
     /// (a `gpu-convert` route whose frames matched the host-copy reference
     /// and were encoded). capenc ignores it outside a Wayland session.
@@ -3271,6 +3287,31 @@ mod tests {
         };
         assert!(!native.wayland_software_sessions());
         assert_eq!(native.session_encoder(), EncoderSelection::Auto);
+    }
+
+    #[test]
+    fn a_console_is_asked_for_a_size_this_session_can_capture() {
+        let eight = Config::default();
+        let ten = Config {
+            bit_depth: arcen_media::BitDepth::Ten,
+            color_policy: ColorPolicy::AlwaysOn,
+            ..Config::default()
+        };
+        let software = Config {
+            encoder: EncoderSelection::SoftwareH264,
+            ..Config::default()
+        };
+        assert_eq!(ten.session_display_size(true, 5120, 2880), (3840, 2160));
+        let (width, height) = software.session_display_size(true, 5120, 2880);
+        assert!(width <= 3840 && height <= 2160, "{width}x{height}");
+        assert_eq!(eight.session_display_size(true, 5120, 2880), (5120, 2880));
+        for config in [&eight, &ten, &software] {
+            assert_eq!(config.session_display_size(true, 1800, 1130), (1800, 1130));
+            assert_eq!(
+                config.session_display_size(false, 5120, 2880),
+                config.wayland_session_size(5120, 2880)
+            );
+        }
     }
 
     #[test]

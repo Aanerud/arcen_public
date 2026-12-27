@@ -573,6 +573,7 @@ mod backend_choice_tests {
             native_seat: None,
             console: false,
             console_guest: false,
+            console_layout_kept: None,
             console_shown_outputs: None,
             console_desk_privacy: None,
             wayland: wayland.then(|| WaylandAgentReady {

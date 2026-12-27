@@ -493,6 +493,7 @@ mod tests {
             restore_backend: "fake",
             device_name: device_name.to_string(),
             capture_output_index: 0,
+            adapter_output_index: 0,
             desktop_rect: DesktopRect {
                 left: 0,
                 top: 0,
@@ -500,6 +501,8 @@ mod tests {
                 height: 1_080,
             },
             effective_scale_reports: Vec::new(),
+            only_display: false,
+            host_displays_left_on: Vec::new(),
         }
     }
 

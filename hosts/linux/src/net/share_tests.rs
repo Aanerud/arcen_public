@@ -1315,6 +1315,7 @@ fn the_lock_of_every_bound_logind_desktop_is_followed() {
         native_seat: None,
         console,
         console_guest: false,
+        console_layout_kept: None,
         console_shown_outputs: None,
         console_desk_privacy: None,
     };

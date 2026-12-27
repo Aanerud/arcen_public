@@ -191,6 +191,20 @@ class BudgetTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(budget.main(["--base", "main"]), 0)
 
+    def test_a_merged_product_change_must_be_in_the_ledger(self) -> None:
+        self.write("docs/b.md", "doc\n")
+        self.commit("main", "docs only (#6)")
+        self.write("shared/x/src/lib.rs", BASE_RS.replace("x + 1", "x + 2"))
+        self.commit("main", "a fix (Refs #1) (#7)")
+        self.assertEqual(budget.unlogged(self.repo), [], "no ledger in a published tree")
+        self.write(budget.LEDGER.replace("*", "maintainers"), "| 2026-12-26 | #70 | Fix |\n")
+        missing = budget.unlogged(self.repo)
+        self.assertEqual(len(missing), 1)
+        self.assertTrue(missing[0].startswith("#7 is merged"))
+        self.assertEqual(self.check("main"), 1)
+        self.write(budget.LEDGER.replace("*", "maintainers"), "| 2026-12-26 | #7 | Fix |\n")
+        self.assertEqual(budget.unlogged(self.repo), [])
+
     def test_release_branch_is_exempt(self) -> None:
         self.write("shared/x/src/lib.rs", BASE_RS.replace("x + 1", "x + 2"))
         self.commit("release/0.24.0")

@@ -1586,7 +1586,6 @@ mod tests {
         };
         use crate::display::topology::LinuxTopologyBackend;
         use arcen_outputs::console_layout::{console_monitor_capacity, plan_console_layout};
-        use arcen_session::console_session::ConsoleOrigin;
         let session_dir = Path::new("/run/arcen/sessions/7");
         for (shape, monitors) in SHAPES {
             let sizes: Vec<(u32, u32)> = monitors.iter().map(|m| (m.2, m.3)).collect();
@@ -1659,16 +1658,10 @@ mod tests {
             assert!(config.contains("\"DontZap\" \"true\""));
 
             // Reconnect: the session's X server offers what it has, and the
-            // same Deck's layout is laid on it; one display keeps the
-            // console's layout and is served the whole screen (§6).
+            // same Deck's layout is laid on it (§6).
             let outputs = outputs_of(&head_edids, &sizes);
             assert!(console_monitor_capacity(&outputs) >= monitors.len());
-            let requests = deck_console_layout(
-                launch.multi_head.as_ref(),
-                launch.display.as_ref(),
-                true,
-                ConsoleOrigin::Arcen,
-            );
+            let requests = deck_console_layout(launch.multi_head.as_ref(), launch.display.as_ref());
             match (monitors.len(), requests) {
                 // One display: Arcen's login session runs on heads Arcen
                 // forced, so the Deck's display is laid at its own size.
@@ -1701,7 +1694,7 @@ mod tests {
             }
         }
 
-        // A one-display Deck joining the two-head session keeps its layout;
+        // A one-display Deck joining the two-head session gets one head;
         // a Deck with more monitors than the session has is refused by the
         // offer and told to use Primary Display Only.
         let two = deck_plan(SHAPES[2].1, LinuxTopologyBackend::ConsoleOutputs).expect("plan");
@@ -1711,12 +1704,11 @@ mod tests {
             console_layout_ask, ConsoleLayoutAsk, DeckLayout,
         };
         assert_eq!(
-            console_layout_ask(ConsoleOrigin::Arcen, DeckLayout::MatchOneDisplay, false),
+            console_layout_ask(DeckLayout::OneDisplay),
             ConsoleLayoutAsk::OneDisplay
         );
         let one = launch(None);
-        let requests = deck_console_layout(None, one.display.as_ref(), true, ConsoleOrigin::Arcen)
-            .expect("one display");
+        let requests = deck_console_layout(None, one.display.as_ref()).expect("one display");
         assert_eq!(
             plan_console_layout(&requests, &outputs)
                 .expect("layout")

@@ -48,6 +48,16 @@ body:
       label: What you expected, and what happened instead
     validations:
       required: true
+  - type: dropdown
+    id: at-host
+    attributes:
+      label: Does it also happen at the host itself, without Arcen?
+      options:
+        - "No, only through Arcen"
+        - "Yes, at the host too"
+        - "I have not tried"
+    validations:
+      required: true
   - type: textarea
     id: logs
     attributes:

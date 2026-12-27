@@ -345,8 +345,8 @@ mod platform {
         TH32CS_SNAPPROCESS,
     };
     use windows::Win32::System::Memory::{
-        CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
-        MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
+        CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, VirtualAlloc, FILE_MAP_ALL_ACCESS,
+        MEMORY_MAPPED_VIEW_ADDRESS, MEM_COMMIT, PAGE_READWRITE, SEC_RESERVE,
     };
     use windows::Win32::System::Pipes::{
         ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
@@ -381,9 +381,6 @@ mod platform {
     /// How often the bridge copies the secure desktop: a prompt is a still
     /// dialog, and the capture engine re-sends the last picture anyway.
     const CAPTURE_PERIOD: Duration = Duration::from_millis(66);
-    /// Room for the virtual screen beyond its size at start (a monitor
-    /// added later), in pixel bytes.
-    const FEED_HEADROOM: u64 = 64 * 1024 * 1024;
     /// `LLMHF_INJECTED`.
     const MOUSE_INJECTED: u32 = 0x0000_0001;
 
@@ -640,7 +637,7 @@ mod platform {
                 CreateFileMappingW(
                     INVALID_HANDLE_VALUE,
                     Some(&attributes),
-                    PAGE_READWRITE,
+                    PAGE_READWRITE | SEC_RESERVE,
                     (size >> 32) as u32,
                     size as u32,
                     PCWSTR(name.as_ptr()),
@@ -675,8 +672,20 @@ mod platform {
                     frame: None,
                 },
             };
+            writer.commit(FEED_HEADER_BYTES)?;
             writer.write_body();
             Ok(writer)
+        }
+
+        /// Commits the first `bytes` of the reserved section for every process
+        /// that maps it, for the section's life.
+        fn commit(&self, bytes: usize) -> Result<(), &'static str> {
+            // SAFETY: the range lies in the view of the reserved section.
+            let at =
+                unsafe { VirtualAlloc(Some(self.view.Value), bytes, MEM_COMMIT, PAGE_READWRITE) };
+            (!at.is_null())
+                .then_some(())
+                .ok_or("no memory for the feed")
         }
 
         fn base(&self) -> *mut u8 {
@@ -739,8 +748,12 @@ mod platform {
 
         fn write_frame(&mut self, frame: FeedFrame, pixels: &[u8]) {
             assert!(pixels.len() as u64 <= self.capacity);
+            if let Err(error) = self.commit(FEED_HEADER_BYTES + pixels.len()) {
+                tracing::warn!(target: SESSION, error, "secure-desktop bridge: the Deck keeps its last picture");
+                return;
+            }
             self.begin();
-            // SAFETY: the pixels fit the capacity mapped after the header.
+            // SAFETY: the pixels fit the range committed after the header.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     pixels.as_ptr(),
@@ -889,8 +902,8 @@ mod platform {
         .map_err(|error| format!("OpenProcess(agent {agent_pid}): {error}"))?;
         let agent = own(agent);
         let user_sid = crate::auth::process_user_sid(raw(&agent))?;
-        let (_, _, width, height) = virtual_screen();
-        let capacity = secure_prompt::frame_bytes(width, height) + FEED_HEADROOM;
+        // Reserved, not committed: the Deck's layout is applied later.
+        let capacity = secure_prompt::FEED_CAPACITY;
         let feed = FeedWriter::create(
             &secure_prompt::feed_object_name(agent_pid),
             &user_sid,

@@ -3,7 +3,7 @@
 
 [package]
 name = "arcen-usb-helper"
-version = "0.25.1"
+version = "0.25.2"
 edition = "2021"
 publish = false
 license.workspace = true

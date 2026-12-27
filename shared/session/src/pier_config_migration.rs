@@ -14,7 +14,14 @@ const TLS12_CIPHER_SUITES: &[&str] = &[
     "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
 ];
 
-pub(crate) fn migrate_quic_product_config(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
+/// Rewrites an older `pier.json` to the QUIC product port and TLS 1.3 floor.
+/// `Ok(None)` means the document needs no change.
+///
+/// # Errors
+///
+/// The text is not a JSON object, or a known `listen` or `tls` field is
+/// malformed; nothing is rewritten in that case.
+pub fn migrate_quic_product_config(bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
     let mut document: Value = serde_json::from_slice(bytes)
         .map_err(|error| format!("parse existing pier.json: {error}"))?;
     let root = document

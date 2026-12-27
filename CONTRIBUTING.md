@@ -16,6 +16,8 @@ everyone else to have the fix. All of that is welcome here.
   building something that does not fit the architecture. For device work, say
   which hardware you can test on.
 - **A bug fix.** Include how to reproduce the bug and how you proved the fix.
+  Fix only that bug: how a report becomes a fix is in [`AGENTS.md`](AGENTS.md),
+  "When a user reports a problem".
 - **Documentation.** Corrections and clearer explanations are as valuable as
   code.
 - **Measurements.** Latency, colour accuracy and pen behaviour are measured,

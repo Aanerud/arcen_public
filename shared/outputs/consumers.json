@@ -323,6 +323,7 @@
         "applied_topology",
         "atomic_start",
         "composed_desktop",
+        "deck_desktop",
         "display_authority",
         "display_lease",
         "display_truth",
@@ -342,6 +343,11 @@
         "windows_topology"
       ],
       "production_uses": [
+        {
+          "id": "windows-deck-desktop",
+          "symbol": "made_outputs_ready",
+          "reason": "The outputs made for a Deck are ready by identity, never by how many the host has, so a display of the host's own neither delays nor refuses a sign-in (#1100, ED-0020)."
+        },
         {
           "id": "windows-privileged-journal-replay",
           "gate": 4,

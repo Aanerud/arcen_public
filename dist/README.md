@@ -24,7 +24,8 @@ identity, and is never mixed with another version. Earlier versions are not
 kept here: once a version is published on GitHub, its release directory is
 deleted, and a superseded unpublished build is deleted outright. Nothing else
 belongs here: signing profiles and keys live outside the repository (see
-[`docs/operations/macos-signing.md`](../docs/operations/macos-signing.md)).
+[`docs/operations/macos-signing.md`](../docs/operations/macos-signing.md) and
+[`docs/operations/windows-signing.md`](../docs/operations/windows-signing.md)).
 
 There is one Pier installer per host OS (a single-file installer for Linux and
 Windows, an installer package for macOS) and one Deck archive per Mac
@@ -73,9 +74,10 @@ they got.
 
 ## Signing
 
-The Linux and Windows installers and the Windows Deck MSIs are **not
-signed**. Windows SmartScreen will warn; that is expected for an unsigned binary from a project with no
-code-signing certificate, and the checksum is how you verify it instead.
+The Windows installers, and the programs inside them, are signed by TUTTIFRUTTI
+AS (`docs/operations/windows-signing.md`). SmartScreen can still warn about a
+new release until it has seen enough downloads. The Linux installer is **not
+signed**: the checksum is how you verify it.
 
 The macOS Deck **must** be signed with a Developer ID identity, notarised and
 stapled before it is given to anyone. An unsigned or un-notarised bundle opens
@@ -93,9 +95,19 @@ outright. Check it before attaching it:
 `pkgutil --check-signature dist/releases/<version>/ArcenPier-<version>.pkg` and
 `spctl --assess --type install -v dist/releases/<version>/ArcenPier-<version>.pkg`.
 
+The Windows Pier installer and the Windows Deck MSI **must** be Authenticode-signed
+by TUTTIFRUTTI AS and timestamped. Sign the inner binaries before they are
+packaged, and the installer and MSI after; see
+[`docs/operations/windows-signing.md`](../docs/operations/windows-signing.md).
+Check on Windows before attaching:
+`Get-AuthenticodeSignature <file>` must report `Valid`, signer `CN=TUTTIFRUTTI AS…`,
+and a timestamp.
+
 ## Before attaching anything to a release
 
 - `scripts/ci/check-publication-hygiene.sh` passes.
+- Every macOS artefact is signed, notarised and stapled, and every Windows `.exe` and `.msi`
+  is Authenticode-signed and timestamped. `SHA256SUMS.txt` was written **after** signing.
 - Every artefact was rebuilt from the tagged commit — not carried over from a
   previous build. A binary that predates a fix silently ships the bug.
 - The embedded build identity matches across all artifacts and truthfully

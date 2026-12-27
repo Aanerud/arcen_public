@@ -776,12 +776,36 @@ where they differ:
   the macOS Pier the desk's displays mirror the Deck's primary while the
   Deck is attached (§6) when `visible` or `off`: they are lit mirrors, so
   "shown" means the desk shows the session itself, never a desktop of its
-  own. Private, the desk is left as it is, the main display and kept dark,
-  as in the public release: the arrangement is made before desk privacy is
-  armed, so a mirror would show the session on a lit desk (F-01), and an
-  unmirrored desk at the origin keeps the main display (LF-M01).
+  own. Private, the desk is not mirrored, so a display that fails to stay
+  dark never shows the Deck's display (F-01): it sits beside the Deck's
+  displays, kept dark (§6, #1106).
 
 ### 6. Displays and layout
+
+*Amended 2026-12-25 (ED-0020, #1100): **the Deck's displays are the
+desktop**, on every Pier, for one display as much as for several, in every
+Displays mode.* What the host has plugged in, a virtual machine's basic
+display, and what an earlier connection left never decide what a Deck gets:
+
+1. On every connection the desktop is rebuilt as the Deck's displays, and
+   every other display of the host is off (Windows, Xorg) or a mirror of the
+   Deck's primary (macOS, a shown desk; point 2 below) while the Deck is
+   attached. The host's own
+   displays and layout come back when it leaves, after the lock, and after a
+   crash. Where this section says below that a console keeps its layout for
+   one display, that is superseded.
+2. The displays made for a Deck are found by identity, never by how many
+   the host has (shared `arcen_outputs::deck_desktop::made_outputs_ready`).
+3. What cannot be done costs the closest result, not the session: the
+   nearest size, or a host display left on, and the Deck is told which
+   (`host_displays_left_on`, `host_layout_kept`). Still refused: a layout of
+   several displays the host cannot show (point 5 below), a display that
+   never appears, and a desk whose deskside protection or required privacy
+   cannot be proved.
+4. Unchanged: another product's desktop while its client is attached or
+   with the operator's `keep` setting (§8), the lock screen and login window
+   on macOS (§15), and a joined GNOME Wayland console, which is not laid out
+   to a Deck yet (GAP-042).
 
 *Amended 2026-11-17: per-monitor streams and the Deck's layout replace
 "one picture of the whole X screen" for a Deck that matches its layout.*
@@ -789,9 +813,9 @@ where they differ:
 **A single-display Deck** (or Primary display only, or a windowed Deck) is
 served the whole X screen as one picture at the console's own size, and the
 Deck scales it (`capenc_stream::fit_whole_screen` above the encoder's limit:
-NVENC H.264 takes 4096 pixels a side, H.265 and AV1 8192). The console keeps
-its layout, except on a host with the installer's forced virtual outputs
-(below), whose first output takes the Deck display's size.
+NVENC H.264 takes 4096 pixels a side, H.265 and AV1 8192). *Superseded
+2026-12-25:* the console takes the Deck's one display like any layout, and
+this whole-screen picture is what a console that cannot take it is served.
 
 **A Deck that matches a layout of several displays** gets one stream per
 monitor, one window per monitor, presented in step on one timeline
@@ -822,7 +846,10 @@ authority while it is attached:
    (`/run/arcen/console-layout.json`: MetaMode, RandR primary, outputs it
    hid). The hand-back (§4) restores exactly that after the session is
    locked and while the monitors are still blank, then the ramps, then the
-   input. A resume lays the Deck's layout again. A launcher or Pier that is
+   input. A resume lays the Deck's layout again; a one-display Deck whose
+   layout cannot be laid again is shown the desktop as it is and told why
+   (`host_layout_kept`, #1105), once the desk is proved private again. A
+   launcher or Pier that is
    killed leaves the journal; the Pier's console recovery locks the
    session and restores the layout, then the monitors.
 5. A console that cannot take the layout (fewer connected outputs than
@@ -873,14 +900,10 @@ while its client is attached, and the Windows Pier still puts the desk's
 own layout back when the Deck leaves (PD-043).
 
 Which layout a console is asked to take is shared
-(`console_session::connect_layout::console_layout_ask`): several monitors
-always; one display on the installer's forced heads (above) and on
-Arcen's own login session (§10, whose X server forces its heads) and, for a
-Deck that matches its layout, on another product's desktop, which an
-earlier client or Deck left in its own layout. Before, a one-display Deck
-there was shown the output its primary mapped to, at the earlier layout's
-size. A console at a desk keeps its own layout for one display, as it has
-after every earlier Deck.
+(`console_session::connect_layout::console_layout_ask`): the Deck's, several
+monitors or one, on every console. *Amended 2026-12-25 (ED-0020):* before, a
+console at a desk kept its own layout for one display, and another product's
+desktop for a Deck in Primary display only.
 
 Nothing an earlier connection left decides it. A sign-in never reattaches
 a console held for an earlier Deck: the same account's sign-in takes the
@@ -916,13 +939,21 @@ while a Deck's displays are attached (shared
    arrangement macOS does not take is logged and given back, and the
    session is served as before it.
 2. **What the desk shows follows desk privacy (§5).** Private (the
-   default): the desk is not arranged; it stays the main display, as in
-   the public release, and is kept dark by the existing transfer-table
-   blanking. The arrangement is made before desk privacy is armed, so a
-   mirror would show the session on a lit desk (F-01), and an unmirrored
-   desk at the origin keeps the main display (LF-M01). Shown (the Deck's user or the
+   default): the desk is never mirrored, so a display that fails to stay
+   dark does not show the Deck's display (F-01). *Amended 2026-12-26
+   (#1106):* the handshake moves it beside the Deck's displays, off the
+   origin a desk left there keeps (LF-M01), and takes out any mirror of a
+   Pier display. It does so before desk privacy darkens the desk, because a
+   display transaction resets the transfer tables: measured on two real
+   monitors, one made afterwards lights them until they are darkened again.
+   A desk already dark, as after a sign-in at the lock screen, is not moved.
+   Nothing is kept to give back: macOS puts the desk's displays back when the
+   Deck's are gone, also after a killed process (measured), and the restore
+   proof checks it. Shown (the Deck's user or the
    administrator turned desk privacy off): they mirror the session and
-   stay lit, so people at the desk can follow it.
+   stay lit, so people at the desk can follow it. *Amended 2026-12-25
+   (ED-0020):* a Deck whose display is not the main one, as when the desk
+   could not be arranged, is told (`host_display_main`).
 3. **For the attachment only.** It is completed for the login session
    (`kCGConfigureForSession`), never saved, so macOS keeps no mirror set or
    main display against the Pier's display identity. Every ending gives
@@ -1559,8 +1590,8 @@ The installer's forced outputs (§6) never reached this X server: its own
 A later Deck joins the session as it is, like any existing session, and
 is laid out to its own layout on the heads the session has (whoever
 connects gets their own layout, §6): several monitors on that many heads,
-and one display at its own size, because the session's heads are Arcen's
-forced heads (`connect_layout::console_layout_ask`; before, a one-display
+and one display at its own size (`connect_layout::console_layout_ask`;
+before, a one-display
 Deck was handed the whole X screen, the template's `Virtual` 3840x2160 for
 a session started for one display). The session, kept private when the
 Deck leaves (above), keeps that Deck's layout until the next Deck lays its

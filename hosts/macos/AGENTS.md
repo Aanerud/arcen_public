@@ -8,6 +8,8 @@
 > meaning, ordering, timeout, spawn, `Drop`), with evidence, a test and the
 > platform build run. Anything larger stops until the maintainers agree. Rules:
 > root `AGENTS.md`, "Earned differences"; check: `scripts/ci/check-fix-budget.py`.
+> A user's report is handled as root `AGENTS.md`, "When a user reports a
+> problem", says.
 
 Own only irreducible macOS host integration here: LoginWindow/Aqua session
 activation, ScreenCaptureKit/VideoToolbox, CoreGraphics/AppKit input, native
@@ -735,11 +737,17 @@ answered while somebody is logged in.
   places the Deck's primary at the origin and makes every non-Pier display
   a lit mirror of it when the desk is shown, in one transaction
   completed `kCGConfigureForSession` (never `Permanently`: nothing is saved
-  against the panel identity), and reads it back. A private desk is left as
-  it is, as in the public release: the arrangement comes before desk
-  privacy is armed (F-01), and an unmirrored desk at the origin keeps the
-  main display (LF-M01); it stays main and dark through `desk_privacy`'s
-  tables. The handshake only plans it (`DeskArrangement::apply`, held in
+  against the panel identity), and reads it back. A private desk is never
+  mirrored (F-01): `lead_private_desk` moves it beside the Deck's displays in
+  the handshake (#1106), before `desk_privacy` darkens it. Keep that order: a
+  display transaction resets the transfer tables and lights a dark desk
+  (measured). A Deck whose display is not main is told
+  (`HostNotice::HostDisplayMain`, ED-0020).
+  `DeskArrangement::arrange_and_place` keeps the desk while its give-back is
+  owed and reads the places again after a failure. When it is owed and that
+  reading fails too, no stream and so no input starts: the Deck is told
+  `capture_start_failed` and the hand-back locks and gives the desk to the
+  guard's recovery (#1107). The handshake only plans it (`DeskArrangement::apply`, held in
   `Handshake::desk_arrangement` or Match My Layout's `MacOsVirtualDisplays`)
   and changes nothing at the desk; it is applied once the lock guard is
   armed and the attachment recorded (`DeskArrangement::arrange`, shared `ATTACH_STEPS`,

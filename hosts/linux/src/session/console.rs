@@ -4932,8 +4932,13 @@ pub(crate) struct LiveDesk<'a> {
     pub(crate) session_id: &'a str,
     /// The Deck's layout, laid out (or proved) before the session opens.
     pub(crate) layout: Option<(&'a [arcen_outputs::console_layout::ConsoleHeadRequest], u32)>,
-    /// Set when the layout could not be laid out again: the session was
-    /// not unlocked and the console is handed back.
+    /// The Deck has one display: a layout that cannot be laid again leaves
+    /// the desktop as it is, as at a sign-in.
+    pub(crate) one_display: bool,
+    /// Why the desktop is shown as it is.
+    pub(crate) layout_kept: Option<&'static str>,
+    /// Set when the Deck cannot be served: the session was not unlocked and
+    /// the console is handed back.
     pub(crate) layout_failed: bool,
 }
 
@@ -4972,11 +4977,17 @@ impl ConsoleDesk for LiveDesk<'_> {
                     target: target::SESSION,
                     reason_class = failure.token,
                     detail = %failure.detail,
-                    "the console could not take the returning Deck's layout again; it is handed back"
+                    one_display = self.one_display,
+                    "the console could not take the returning Deck's layout again"
                 );
-                self.layout_failed = true;
-                hand_back(self.privacy, session_id).await;
-                return;
+                // The restore may have lit a monitor: the desk is proved
+                // private once more before the session may open.
+                if !self.one_display || self.admit_before_exposure(false).is_err() {
+                    self.layout_failed = true;
+                    hand_back(self.privacy, session_id).await;
+                    return;
+                }
+                self.layout_kept = Some(failure.token);
             }
         }
         if let Err(error) = super::launcher::unlock_logind_session_id(session_id).await {

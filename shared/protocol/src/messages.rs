@@ -5767,6 +5767,8 @@ pub struct KeyEventMsg {
     /// evdev scan code. Deployed Python hosts either consume it directly
     /// (XTest) or translate it to the platform-native code before injection.
     pub scan_code: u32,
+    /// `true` for a key already held is its automatic repeat, sent only to a
+    /// Windows host; a host that repeats keys itself ignores it.
     pub pressed: bool,
     /// Compact wire modifier mask after destination policy is applied:
     /// Shift=0x01, Ctrl=0x02, Alt=0x04, Meta=0x08, Keypad=0x10.

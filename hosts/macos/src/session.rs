@@ -731,6 +731,7 @@ pub fn arrange_requested_display(
                      the deadline; capture reports what it finds"
                 );
             }
+            crate::attached_desk::lead_private_desk(desk, display_id);
             let desk_arrangement =
                 crate::attached_desk::DeskArrangement::apply(desk, display_id, &[display_id])
                     .unwrap_or_else(|reason| {

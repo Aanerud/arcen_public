@@ -98,10 +98,8 @@ in [`docs/architecture/platform-differences.md`](docs/architecture/platform-diff
 
 | Path | Is | Owner |
 | --- | --- | --- |
-| `linux/` | Linux Pier (`arcen-pier-linux`): QUIC control plane, PAM, X11 and Wayland desktops, capture supervision. | Linux Host |
+| `linux/` | Linux Pier (`arcen-pier-linux`): QUIC control plane, PAM, X11 and Wayland desktops, capture supervision, plus `audiocap/` (audio capture helper: PulseAudio/PipeWire monitor to 48 kHz stereo PCM) and `input-helper/` (input helper; its library is linked into the single `arcen-pier` binary as a subcommand). | Linux Host |
 | `capenc/` | Capture-and-encode process spawned by the Linux and Windows Piers: NvFBC/XShm/DXGI/WGC capture, explicit conversion, NVENC/Media Foundation/OpenH264 encode. | Linux Host |
-| `audiocap/` | Linux audio capture helper: PulseAudio/PipeWire monitor to 48 kHz stereo PCM. | Linux Host |
-| `input-helper/` | Linux input helper; its library is linked into the single `arcen-pier` binary as a subcommand. | Linux Host |
 | `windows/` | Windows Pier (`arcen-pier-windows`) plus `credential-provider/`, `cp-ipc/` (its sealed pipe contract), `iddcx-provider/` (virtual display planning), `driver/` (virtual display and microphone drivers), `data/` and `scripts/`. | Windows Host |
 | `macos/` | macOS Pier (`arcen-pier-macos`, preview) plus `microphone-driver/` (virtual microphone AudioServerPlugIn). | macOS Pier (see `hosts/macos/AGENTS.md`) |
 
@@ -121,7 +119,6 @@ in [`docs/architecture/platform-differences.md`](docs/architecture/platform-diff
 | `macos/` | Deck and Pier app/package build scripts, entitlements, Info.plist, PAM file, icon, release-input validation and tests. | macOS Client, Release/Security |
 | `windows/` | Windows installer crate, default `pier.json`, event-log source, package and driver-source checks, MSVC wrapper; `client/` is a dormant legacy scaffold; the Windows Deck is packaged by `windows-deck/`. | Windows Host, Release/Security |
 | `windows-deck/` | Windows Deck packaging: `build.ps1` builds the Deck MSI, with USB support as an optional feature (WiX 5.0.2, unsigned), `verify-msi.ps1`, icon and tests. | Windows Client, Release/Security |
-| `quic_config_migration.rs` | Shared installer code that migrates older Pier configuration to the QUIC product port, included by the Linux installer. | Release/Security |
 
 ### `docs/` — documentation (Shared/Architecture and Release/Security)
 

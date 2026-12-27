@@ -14,6 +14,40 @@ pub const DISPLAY_RESTORE_PENDING: &str = "display_restore_pending";
 pub const RESTORE_PENDING_NOTE: &str =
     "The displays could not be put back after an earlier session.";
 
+/// The host's notice that its desktop could not take this Deck's display and
+/// is shown as it is (shared `display_truth::DisplayTruthReason::HostLayoutKept`).
+pub const HOST_LAYOUT_KEPT: &str = "host_layout_kept";
+
+/// What the Deck shows for [`HOST_LAYOUT_KEPT`], with the host's reason
+/// (`why`: a guest-layout policy token or a console-layout one).
+fn host_layout_kept_note(why: Option<&str>) -> String {
+    let because = match why {
+        Some("guest_layout_keep") => ": the host is set to keep it",
+        Some("foreign_client_attached" | "foreign_client_leaving" | "foreign_client_unknown") => {
+            ": another remote access product may still be using it"
+        }
+        Some("console_outputs_insufficient" | "console_output_without_modes") => {
+            ": the host has no connected display it can use"
+        }
+        Some("console_layout_no_native_mode") => ": the host\u{2019}s display cannot use that size",
+        Some("console_screen_too_large") => {
+            ": your display is larger than the host\u{2019}s desktop can be"
+        }
+        Some("console_display_unreachable" | "console_randr_failed") => {
+            ": the host could not read its displays"
+        }
+        Some("console_layout_unavailable") => ": the host could not save its own layout first",
+        Some("console_screen_resize_refused") => ": the host\u{2019}s desktop could not be resized",
+        Some("console_layout_refused") => {
+            ": the host\u{2019}s graphics driver did not take the change"
+        }
+        Some("console_layout_unproven") => ": the change could not be confirmed",
+        // A reason this Deck does not know is not guessed at.
+        _ => "",
+    };
+    format!("The host\u{2019}s desktop layout was not changed to match your display{because}.")
+}
+
 /// Report what the host actually did with the requested display size and
 /// UI scale.
 ///
@@ -37,6 +71,20 @@ pub fn display_negotiation_note(
         == Some(DISPLAY_RESTORE_PENDING)
     {
         notes.push(RESTORE_PENDING_NOTE.to_owned());
+    }
+
+    if display
+        .get("layout_notice")
+        .and_then(serde_json::Value::as_str)
+        == Some(HOST_LAYOUT_KEPT)
+    {
+        notes.push(host_layout_kept_note(
+            display.get("why").and_then(serde_json::Value::as_str),
+        ));
+    }
+
+    if let Some(left_on) = host_displays_left_on(display) {
+        notes.push(left_on);
     }
 
     if let (Some(rw), Some(rh), Some(aw), Some(ah)) = (
@@ -71,6 +119,24 @@ pub fn display_negotiation_note(
     notes.extend(display_scale_notes(display));
 
     (!notes.is_empty()).then(|| notes.join(" "))
+}
+
+/// The host's own displays it could not turn off (`host_displays_left_on`):
+/// they are still part of the desktop, so a window may open where this Deck
+/// does not show it.
+fn host_displays_left_on(display: &serde_json::Value) -> Option<String> {
+    let names = display
+        .get("host_displays_left_on")?
+        .as_array()?
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect::<Vec<_>>();
+    (!names.is_empty()).then(|| {
+        format!(
+            "The host could not turn off {}; a window may open there.",
+            names.join(", ")
+        )
+    })
 }
 
 /// The display line a Deck shows for an attachment: the host's own account
@@ -303,6 +369,112 @@ mod tests {
             "restore_notice": null,
         }));
         assert_eq!(display_negotiation_note(&quiet), None);
+    }
+
+    #[test]
+    fn display_note_names_what_the_host_could_not_change() {
+        let left_on = display_capabilities(serde_json::json!({
+            "requested": {"width": 1800, "height": 1130},
+            "applied": {"width": 1800, "height": 1130, "refresh_hz": 60},
+            "host_displays_left_on": ["QEMU Monitor", "DISPLAY2"],
+        }));
+        assert_eq!(
+            display_negotiation_note(&left_on).as_deref(),
+            Some("The host could not turn off QEMU Monitor, DISPLAY2; a window may open there.")
+        );
+    }
+
+    const PLAIN_KEPT: &str =
+        "The host\u{2019}s desktop layout was not changed to match your display.";
+
+    fn kept_note(why: Option<&str>) -> String {
+        let kept = display_capabilities(serde_json::json!({
+            "layout_notice": "host_layout_kept",
+            "why": why,
+        }));
+        display_negotiation_note(&kept).expect("said")
+    }
+
+    #[test]
+    fn a_kept_host_layout_names_its_real_reason() {
+        use arcen_session::console_session::guest_layout::ShownBecause;
+        for (why, because) in [
+            (
+                ShownBecause::SettingKeep.token(),
+                "the host is set to keep it",
+            ),
+            (
+                ShownBecause::ClientAttached.token(),
+                "another remote access product may still be using it",
+            ),
+            (
+                ShownBecause::ClientLeaving.token(),
+                "another remote access product may still be using it",
+            ),
+            (
+                ShownBecause::ClientUnknown.token(),
+                "another remote access product may still be using it",
+            ),
+            (
+                "console_outputs_insufficient",
+                "the host has no connected display it can use",
+            ),
+            (
+                "console_output_without_modes",
+                "the host has no connected display it can use",
+            ),
+            (
+                "console_layout_no_native_mode",
+                "the host\u{2019}s display cannot use that size",
+            ),
+            (
+                "console_screen_too_large",
+                "your display is larger than the host\u{2019}s desktop can be",
+            ),
+            (
+                "console_display_unreachable",
+                "the host could not read its displays",
+            ),
+            (
+                "console_randr_failed",
+                "the host could not read its displays",
+            ),
+            (
+                "console_layout_unavailable",
+                "the host could not save its own layout first",
+            ),
+            (
+                "console_screen_resize_refused",
+                "the host\u{2019}s desktop could not be resized",
+            ),
+            (
+                "console_layout_refused",
+                "the host\u{2019}s graphics driver did not take the change",
+            ),
+            (
+                "console_layout_unproven",
+                "the change could not be confirmed",
+            ),
+        ] {
+            assert_eq!(
+                kept_note(Some(why)),
+                format!(
+                    "The host\u{2019}s desktop layout was not changed to match your display: {because}."
+                ),
+                "{why}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_layout_reason_blames_nothing() {
+        for why in [
+            Some("console_something_new"),
+            Some("console_layout_differs"),
+            None,
+        ] {
+            assert_eq!(kept_note(why), PLAIN_KEPT, "{why:?}");
+        }
     }
 
     #[test]

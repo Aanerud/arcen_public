@@ -78,6 +78,12 @@ class FileChange:
         return self.added + self.removed
 
 
+# The maintainers' record of every change (AGENTS.md, "Keep the record").
+LEDGER = "docs/*/earned-differences.md"
+LEDGER_SINCE = "2026-12-10T00:00:00Z"
+MERGED_PR = re.compile(r"^Merge pull request #(\d+)|\(#(\d+)\)$")
+
+
 def git(*args: str, check: bool = True) -> str:
     result = subprocess.run(
         ["git", *args], capture_output=True, text=True, check=False
@@ -372,6 +378,31 @@ def verdict(
     return problems
 
 
+def unlogged(repo: Path) -> list[str]:
+    """Product changes merged since LEDGER_SINCE that the ledger does not name.
+
+    The ledger is the maintainers' own and is not published: without it there
+    is nothing to check. Its copy on main counts too, for a branch cut earlier.
+    """
+    ledger = next(repo.glob(LEDGER), None)
+    if ledger is None:
+        return []
+    path = ledger.relative_to(repo).as_posix()
+    main_ref = "origin/main" if git("rev-parse", "-q", "--verify", "origin/main", check=False).strip() else "main"
+    text = ledger.read_text(encoding="utf-8") + git("show", f"{main_ref}:{path}", check=False)
+    log = git("log", "--first-parent", f"--since={LEDGER_SINCE}", "--format=%H %s", main_ref, check=False)
+    missing = []
+    for entry in log.splitlines():
+        sha, _, subject = entry.partition(" ")
+        merged = MERGED_PR.search(subject)
+        if merged is None or subject.startswith("chore(release)"):
+            continue
+        number = merged[1] or merged[2]
+        if f"| #{number} |" not in text and analyse(f"{sha}^1", sha):
+            missing.append(f"#{number} is merged but has no line in {path}: {subject}")
+    return missing
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--base", help="base ref (default: merge-base with origin/main or main)")
@@ -423,7 +454,7 @@ def main(argv: list[str] | None = None) -> int:
         for f in c.flags:
             print(f"    contract: {f}")
 
-    problems = verdict(cls, changes, found, branch, args.head is None, repo)
+    problems = verdict(cls, changes, found, branch, args.head is None, repo) + unlogged(repo)
     if not problems:
         return 0
     for p in problems:

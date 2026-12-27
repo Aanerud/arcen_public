@@ -8,6 +8,8 @@
 > meaning, ordering, timeout, spawn, `Drop`), with evidence, a test and the
 > platform build run. Anything larger stops until the maintainers agree. Rules:
 > root `AGENTS.md`, "Earned differences"; check: `scripts/ci/check-fix-budget.py`.
+> A user's report is handled as root `AGENTS.md`, "When a user reports a
+> problem", says.
 
 Shared/Architecture owns architecture and ADR accuracy. Release/Security owns
 operations, security, legal cross-references, and release claims.

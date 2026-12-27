@@ -84,6 +84,9 @@ pub struct SessionMetadata {
     /// (ADR 0025 §8): its outputs are never changed, and its own client
     /// connecting ends the attachment.
     pub console_guest: bool,
+    /// Why a joined console is shown as it is instead of as the Deck's
+    /// layout; the Deck is told (`host_layout_kept`).
+    pub console_layout_kept: Option<String>,
     /// The RandR outputs such a console's monitors are captured from, in
     /// the committed plan's order; `None` when outputs follow the plan.
     pub console_shown_outputs: Option<Vec<String>>,
@@ -340,6 +343,7 @@ impl DesktopSession {
             native_seat: self.native_seat(),
             console: self.launcher.is_console(),
             console_guest: self.launcher.is_console_guest(),
+            console_layout_kept: self.launcher.console_layout_kept(),
             console_shown_outputs: self.launcher.console_shown_outputs(),
             console_desk_privacy: self.launcher.console_desk_privacy(),
         }
@@ -839,9 +843,12 @@ impl SessionRegistry {
                             )
                         });
                         // This Deck's hello says what its own attachment
-                        // kept private.
-                        if let Ok(status) = outcome {
-                            metadata.console_desk_privacy = Some(status);
+                        // kept private, and whether it changed the desktop.
+                        if let Ok(attached) = &outcome {
+                            metadata.console_desk_privacy = Some(attached.desk);
+                            metadata
+                                .console_layout_kept
+                                .clone_from(&attached.layout_kept);
                         }
                         if let Err(notice) = outcome {
                             tracing::warn!(
@@ -2271,30 +2278,24 @@ mod tests {
         use super::super::launcher::ConsoleDisplayRequest;
         let held = AttachRequest {
             plan: None,
-            console: Some(ConsoleDisplayRequest::new(Some((3024, 1964, 120)), false)),
+            console: Some(ConsoleDisplayRequest::new(Some((3024, 1964, 120)))),
         };
         let same = AttachRequest {
             plan: None,
-            console: Some(ConsoleDisplayRequest::new(Some((3024, 1964, 120)), false)),
+            console: Some(ConsoleDisplayRequest::new(Some((3024, 1964, 120)))),
         };
         let other = AttachRequest {
             plan: None,
-            console: Some(ConsoleDisplayRequest::new(Some((2560, 1440, 60)), false)),
-        };
-        let matched = AttachRequest {
-            plan: None,
-            console: Some(ConsoleDisplayRequest::new(Some((3024, 1964, 120)), true)),
+            console: Some(ConsoleDisplayRequest::new(Some((2560, 1440, 60)))),
         };
         assert_eq!(
             reattach_displays(HeldDesktop::JoinedConsole, &held, &same, true),
             ReattachDisplays::Reattach
         );
-        for current in [&other, &matched] {
-            assert_eq!(
-                reattach_displays(HeldDesktop::JoinedConsole, &held, current, true),
-                ReattachDisplays::FreshAttachment
-            );
-        }
+        assert_eq!(
+            reattach_displays(HeldDesktop::JoinedConsole, &held, &other, true),
+            ReattachDisplays::FreshAttachment
+        );
         // A desktop of the Pier's own resizes its one display at every
         // attachment: only its committed plan is compared.
         let own = AttachRequest {

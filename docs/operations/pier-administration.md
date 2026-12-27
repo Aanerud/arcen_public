@@ -316,7 +316,7 @@ session) when it cleans up and at its next start.
 | --- | --- |
 | Two or more connected outputs (desk monitors, or `--console-outputs`) | two outputs, two streams, two windows |
 | One connected output (a headless host without `--console-outputs`) | the sign-in ends with "its console cannot take this layout", and the Deck offers Primary Display Only (one picture); the Pier logs `console_outputs_insufficient` |
-| A single-display Deck (or Primary display only) | one picture of the whole screen; the console keeps its layout, except on a `--console-outputs` host, where its first output takes the Deck display's size |
+| A single-display Deck (or Primary display only) | one output at the Deck display's size, the others off, and the console's own layout back when the Deck leaves; a console that cannot take it is shown as one picture and the Deck says so (`host_layout_kept`) |
 
 The Pier reads the console's outputs from the console's own X server each
 time a Deck connects (the login screen's, the user's, or another product's
@@ -1744,9 +1744,10 @@ dark, and what it reports when it cannot:
   When desk privacy is off, while the Deck is attached its primary display
   is the Mac's main display for that login session only, and the desk's own
   displays mirror it and stay lit, so people at the desk see the session
-  itself. A private desk is left as it is: still the main display, and kept
-  dark. The displays get their own arrangement back when the
-  Deck leaves. At the lock screen and the login window nothing is
+  itself. A private desk is not mirrored: the Deck's primary display is the
+  main display, and the desk's own displays sit beside it, kept dark, with
+  the windows already on them. The displays get their own arrangement back
+  when the Deck leaves. At the lock screen and the login window nothing is
   rearranged.
 
 On Windows a resumed session keeps the choice its sign-in made, and a
@@ -1913,7 +1914,8 @@ over the link its HDR EDID declares (550 MHz). Large Retina sizes do not fit
 at 60 Hz, so the Pier creates them at a lower refresh that is a multiple of
 the HDR stream's 30 fps — 3600×2260 runs at 30 Hz — and logs `HDR10 display
 refresh lowered to fit the 10-bit link`. The stream rate does not change.
-A multi-monitor HDR request at such a size is refused with that reason.
+With Match my layout this applies to each display on its own. A size that no
+such refresh carries (5120×2880, for example) is refused with that reason.
 
 Operators should diagnose the capture backend from capenc READY
 (`capture=nvfbc|xshm|dda|wgc`) and `capture_zero_copy`, not infer it from the

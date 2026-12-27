@@ -15,7 +15,7 @@ name = "install-arcen-pier"
 path = "src/main.rs"
 
 [dependencies]
-arcen-session.workspace = true
+arcen-session = { workspace = true, features = ["pier-config-migration"] }
 # The Pier's own log-name rules: `--purge` takes from a shared `logs` folder
 # only what the Pier's log maintenance recognises. Already in the graph
 # through arcen-session.

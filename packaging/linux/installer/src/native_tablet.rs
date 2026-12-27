@@ -511,8 +511,9 @@ fn usb_section(text: &str) -> Option<serde_json::Value> {
 /// The policy cannot be read ([`policy`]) or the edit fails.
 pub fn prospect(text: &str, choice: Option<Choice>) -> Result<Prospect, String> {
     check_document(text)?;
-    let migrated = crate::quic_config_migration::migrate_quic_product_config(text.as_bytes())
-        .map_err(|_| format!("{CONFIG_PATH}: invalid legacy listen or TLS configuration"))?;
+    let migrated =
+        arcen_session::pier_config_migration::migrate_quic_product_config(text.as_bytes())
+            .map_err(|_| format!("{CONFIG_PATH}: invalid legacy listen or TLS configuration"))?;
     let prospective = match migrated.as_deref() {
         Some(bytes) => std::str::from_utf8(bytes)
             .map_err(|_| format!("{CONFIG_PATH}: migrated configuration is not UTF-8"))?,

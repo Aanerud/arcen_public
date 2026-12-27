@@ -57,7 +57,8 @@ Each distributable release must record:
 - build workflow identity and provenance reference
 - generated software bill of materials
 - reviewed third-party notices
-- signing or notarization status for each platform
+- signing or notarization status for each platform (macOS:
+  [macos-signing.md](macos-signing.md); Windows: [windows-signing.md](windows-signing.md))
 - known compatibility and migration notes
 
 Native-codec releases must also record the supplied upstream source commit,

@@ -187,6 +187,11 @@ pub struct KeyboardPolicy {
     /// A Mac keyboard's F13, F14 and F15 are Print Screen, Scroll Lock and
     /// Pause on the host ([`mac_key_on_host`]): a PC host.
     pub pc_print_keys: bool,
+    /// The Deck sends a held key's repeats: a Windows host does not repeat
+    /// an injected key, where Linux and Mac hosts repeat a held one
+    /// themselves. The Deck's repeats end with the hold or the connection,
+    /// so a lost release never leaves Backspace deleting.
+    pub deck_repeats_keys: bool,
 }
 
 impl KeyboardPolicy {
@@ -199,6 +204,7 @@ impl KeyboardPolicy {
         intl_backslash: false,
         host_masks_meta_release: false,
         pc_print_keys: false,
+        deck_repeats_keys: false,
     };
 
     /// This policy, for a host that does (or does not) mask a pointer-only
@@ -251,6 +257,7 @@ pub fn resolve_keyboard_policy(
         intl_backslash: extended_keys,
         host_masks_meta_release: false,
         pc_print_keys: matches!(platform, HostPlatform::Windows | HostPlatform::Linux),
+        deck_repeats_keys: matches!(platform, HostPlatform::Windows),
     }
 }
 

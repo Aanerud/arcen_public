@@ -849,16 +849,24 @@ pub enum DisplayTruthReason {
     /// mirror after the Pier took it out of the mirror set
     /// ([`crate::display_mirror`]): it has no picture of its own to serve.
     DisplayMirrored,
+    /// A display of the host's own could not be turned off, so it is still
+    /// part of the desktop beside the Deck's ([`crate::deck_desktop`]).
+    HostDisplaysLeftOn,
+    /// The joined desktop could not take the Deck's one display, so it is
+    /// shown as it is.
+    HostLayoutKept,
 }
 
 impl DisplayTruthReason {
     /// Every reason, for references and tests.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::RestorePending,
         Self::RestoreIncomplete,
         Self::ModeUnavailable,
         Self::DisplayNotCreated,
         Self::DisplayMirrored,
+        Self::HostDisplaysLeftOn,
+        Self::HostLayoutKept,
     ];
 
     /// Stable token.
@@ -870,6 +878,8 @@ impl DisplayTruthReason {
             Self::ModeUnavailable => "display_mode_unavailable",
             Self::DisplayNotCreated => "display_not_created",
             Self::DisplayMirrored => "display_mirrored",
+            Self::HostDisplaysLeftOn => "host_displays_left_on",
+            Self::HostLayoutKept => "host_layout_kept",
         }
     }
 

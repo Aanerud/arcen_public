@@ -43,12 +43,13 @@ FAILED=0
 
 # --- Guard 1: content-loss check -------------------------------------------
 # Compare every documentation file that exists in the base ref. A newly added
-# file cannot lose content, so only base-ref files are checked.
+# file cannot lose content, so only base-ref files are checked. Archived copies
+# in folders under docs/ are not governing documents and are not guarded.
 
 BASE_DOCS=()
 while IFS= read -r line; do
   [ -n "$line" ] && BASE_DOCS+=("$line")
-done < <(git ls-tree -r --name-only "$BASE_REF" | grep -E '(^|/)(ARCHITECTURE|AGENTS)\.md$' || true)
+done < <(git ls-tree -r --name-only "$BASE_REF" | grep -E '(^|/)(ARCHITECTURE|AGENTS)\.md$' | grep -v '^docs/.*/' || true)
 
 for doc in "${BASE_DOCS[@]}"; do
   before=$(git show "$BASE_REF:$doc" 2>/dev/null | wc -l | tr -d ' ')

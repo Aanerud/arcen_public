@@ -2064,11 +2064,13 @@ impl HealthStatsReporter {
         if self.displays.is_some() {
             message.monitors = monitors;
         }
-        message.host_notice = crate::audio::permission_prompt_pending().then(|| {
-            arcen_session::console_session::secure_prompt::HostNotice::AudioPermissionPrompt
-                .token()
-                .to_owned()
-        });
+        message.host_notice =
+            arcen_session::console_session::secure_prompt::HostNotice::for_session(
+                elapsed,
+                crate::audio::permission_prompt_pending(),
+                crate::attached_desk::host_display_is_main(),
+            )
+            .map(|notice| notice.token().to_owned());
         HealthReport {
             message,
             transition: observation.transition,

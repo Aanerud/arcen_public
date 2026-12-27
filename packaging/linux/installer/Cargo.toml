@@ -3,7 +3,7 @@
 
 [package]
 name = "arcen-pier-linux-installer"
-version = "0.25.1"
+version = "0.25.2"
 edition.workspace = true
 rust-version.workspace = true
 description = "Single-file Linux installer for Arcen Pier."
@@ -18,7 +18,7 @@ path = "src/main.rs"
 [dependencies]
 arcen-input.workspace = true
 arcen-outputs.workspace = true
-arcen-session.workspace = true
+arcen-session = { workspace = true, features = ["pier-config-migration"] }
 arcen-usb-bridge.workspace = true
 # `issuer`: the shared certificate issuer.
 arcen-transport = { workspace = true, default-features = false, features = ["issuer"] }

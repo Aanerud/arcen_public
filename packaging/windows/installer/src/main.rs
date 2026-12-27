@@ -105,10 +105,6 @@ mod portable_tests {
 }
 
 #[cfg(windows)]
-#[path = "../../../quic_config_migration.rs"]
-mod quic_config_migration;
-
-#[cfg(windows)]
 fn main() {
     if let Err(error) = windows_main() {
         eprintln!("install-arcen-pier failed: {error}");
@@ -1117,7 +1113,8 @@ mod imp {
     fn migrate_existing_config(opts: &Options, path: &Path) -> Result<(), String> {
         let original =
             fs::read(path).map_err(|error| format!("read {}: {error}", path.display()))?;
-        let Some(migrated) = crate::quic_config_migration::migrate_quic_product_config(&original)?
+        let Some(migrated) =
+            arcen_session::pier_config_migration::migrate_quic_product_config(&original)?
         else {
             return Ok(());
         };

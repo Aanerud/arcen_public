@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only WITH LicenseRef-Arcen-Store-Exception
 // Copyright (C) 2026 TUTTIFRUTTI AS
 //! Whoever connects gets their own Deck's layout (ADR 0025 §6, amended
-//! 2026-11-25).
+//! 2026-12-25, ED-0020).
 //!
-//! A Deck that matches its layout (Match My Layout) is laid out to its own
-//! monitors on every connection, whatever an earlier connection left: a
-//! fresh sign-in, a sign-in that finds the console held for an earlier
-//! Deck, the sign-in hand-over, a console Arcen owns and one another
-//! product owns. Native modes only on another product's desktop (§8), and
-//! never while that product's client is attached.
+//! The Deck's displays replace the console's layout on every connection,
+//! one display as much as several, in every Displays mode, whatever is
+//! plugged into the host and whatever an earlier connection left: a fresh
+//! sign-in, a sign-in that finds the console held for an earlier Deck, the
+//! sign-in hand-over, a console Arcen owns, one at a desk and one another
+//! product owns. The console's own layout comes back when the Deck leaves.
+//! Native modes only on another product's desktop (§8), and never while
+//! that product's client is attached.
 //!
 //! [`console_layout_ask`] decides which layout a joined console is asked
 //! to take for the connecting Deck. Nothing an earlier connection left
@@ -30,13 +32,9 @@ use super::ConsoleOrigin;
 /// What the connecting Deck asks of the console's layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeckLayout {
-    /// Match My Layout with several monitors: a committed plan of the
-    /// console's own outputs.
+    /// Several monitors: a committed plan of the console's own outputs.
     Monitors,
-    /// Match My Layout with one display.
-    MatchOneDisplay,
-    /// One display that does not match a layout (Primary Display Only,
-    /// windowed, an older Deck).
+    /// One display, in any Displays mode.
     OneDisplay,
     /// Nothing the console could take (no display facts, or a plan for
     /// outputs that are not the console's).
@@ -50,8 +48,8 @@ pub enum ConsoleLayoutAsk {
     Monitors,
     /// The one served Deck display, at its size.
     OneDisplay,
-    /// None: the console is served as one picture at its own size (§6),
-    /// or another product's desktop as it shows it (§8).
+    /// None: the Deck named no display the console could take, so the
+    /// console is served as one picture at its own size.
     Keep,
 }
 
@@ -67,41 +65,19 @@ impl ConsoleLayoutAsk {
     }
 }
 
-/// What a joined console started by `origin` is asked to take for `deck`.
-/// `forced_outputs`: the console runs the installer's forced virtual
-/// outputs (a headless console whose heads are Arcen's own).
+/// What a joined console is asked to take for `deck`, whoever started it.
 ///
-/// A plan of several monitors is always asked for. One display is asked
-/// for where the console is laid out for one display at all: Arcen's
-/// forced heads (any one-display Deck, §6), which Arcen's own login
-/// session (§10) always runs on (its X server forces the heads it was
-/// created with; nobody at the desk uses them), and another product's desktop
-/// for a Deck that matches its layout, whose previous client left that
-/// product's layout (or an earlier Deck's) behind (§8). A console at a
-/// desk otherwise keeps its own layout for a one-display Deck, as it has
-/// after every earlier Deck.
+/// The Deck's layout is always asked for: what the host has plugged in, who
+/// owns the console and what an earlier connection left never decide it. A
+/// console that cannot take one display is shown as it is and the Deck is
+/// told; another product's desktop is judged once more by
+/// [`super::guest_layout`] before anything changes (§8).
 #[must_use]
-pub const fn console_layout_ask(
-    origin: ConsoleOrigin,
-    deck: DeckLayout,
-    forced_outputs: bool,
-) -> ConsoleLayoutAsk {
-    match (deck, origin) {
-        (DeckLayout::Monitors, _) => ConsoleLayoutAsk::Monitors,
-        (DeckLayout::MatchOneDisplay, ConsoleOrigin::OtherProduct) => ConsoleLayoutAsk::OneDisplay,
-        (DeckLayout::OneDisplay, ConsoleOrigin::OtherProduct) | (DeckLayout::Nothing, _) => {
-            ConsoleLayoutAsk::Keep
-        }
-        (DeckLayout::MatchOneDisplay | DeckLayout::OneDisplay, ConsoleOrigin::Arcen) => {
-            ConsoleLayoutAsk::OneDisplay
-        }
-        (DeckLayout::MatchOneDisplay | DeckLayout::OneDisplay, ConsoleOrigin::DisplayManager) => {
-            if forced_outputs {
-                ConsoleLayoutAsk::OneDisplay
-            } else {
-                ConsoleLayoutAsk::Keep
-            }
-        }
+pub const fn console_layout_ask(deck: DeckLayout) -> ConsoleLayoutAsk {
+    match deck {
+        DeckLayout::Monitors => ConsoleLayoutAsk::Monitors,
+        DeckLayout::OneDisplay => ConsoleLayoutAsk::OneDisplay,
+        DeckLayout::Nothing => ConsoleLayoutAsk::Keep,
     }
 }
 
@@ -275,67 +251,23 @@ mod tests {
         assert!(!resizes_screen(ConsoleOrigin::OtherProduct));
     }
 
+    // ED-0020: before, a console at a desk kept its own layout for a
+    // one-display Deck, and another product's desktop kept it for a Deck in
+    // Primary Display Only.
     #[test]
-    fn several_monitors_are_always_laid_out_on_every_console() {
-        for origin in [
-            ConsoleOrigin::DisplayManager,
-            ConsoleOrigin::Arcen,
-            ConsoleOrigin::OtherProduct,
-        ] {
-            for forced in [false, true] {
-                assert_eq!(
-                    console_layout_ask(origin, DeckLayout::Monitors, forced),
-                    ConsoleLayoutAsk::Monitors
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn another_products_desktop_takes_a_one_display_decks_layout_only_when_it_matches_its_layout() {
-        for forced in [false, true] {
-            assert_eq!(
-                console_layout_ask(
-                    ConsoleOrigin::OtherProduct,
-                    DeckLayout::MatchOneDisplay,
-                    forced
-                ),
-                ConsoleLayoutAsk::OneDisplay
-            );
-            assert_eq!(
-                console_layout_ask(ConsoleOrigin::OtherProduct, DeckLayout::OneDisplay, forced),
-                ConsoleLayoutAsk::Keep
-            );
-        }
-    }
-
-    #[test]
-    fn a_desk_console_keeps_its_own_layout_for_one_display_unless_its_heads_are_arcens() {
-        for deck in [DeckLayout::MatchOneDisplay, DeckLayout::OneDisplay] {
-            assert_eq!(
-                console_layout_ask(ConsoleOrigin::DisplayManager, deck, false),
-                ConsoleLayoutAsk::Keep
-            );
-            for forced in [false, true] {
-                assert_eq!(
-                    console_layout_ask(ConsoleOrigin::DisplayManager, deck, true),
-                    ConsoleLayoutAsk::OneDisplay
-                );
-                // Arcen's own login session runs on heads Arcen forced: a
-                // one-display Deck is laid out at its size, never handed
-                // the whole screen the session was created with.
-                assert_eq!(
-                    console_layout_ask(ConsoleOrigin::Arcen, deck, forced),
-                    ConsoleLayoutAsk::OneDisplay
-                );
-            }
-        }
-        for origin in [ConsoleOrigin::DisplayManager, ConsoleOrigin::Arcen] {
-            assert_eq!(
-                console_layout_ask(origin, DeckLayout::Nothing, true),
-                ConsoleLayoutAsk::Keep
-            );
-        }
+    fn the_decks_layout_always_replaces_the_hosts() {
+        assert_eq!(
+            console_layout_ask(DeckLayout::Monitors),
+            ConsoleLayoutAsk::Monitors
+        );
+        assert_eq!(
+            console_layout_ask(DeckLayout::OneDisplay),
+            ConsoleLayoutAsk::OneDisplay
+        );
+        assert_eq!(
+            console_layout_ask(DeckLayout::Nothing),
+            ConsoleLayoutAsk::Keep
+        );
     }
 
     #[test]

@@ -18,9 +18,8 @@
 //! `kCGConfigureForSession`, never `kCGConfigurePermanently`, so macOS saves
 //! no mirror set or main display against the Pier's display identity, and
 //! read back (the primary is main, each desk display mirrors it). A private
-//! desk is left as it is (shared `DeskDisplays::arranges`, F-01, LF-M01):
-//! the arrangement precedes desk privacy (`desk_privacy`), which keeps
-//! blanking every display that is not the Pier's.
+//! desk is never mirrored (F-01): the handshake moves it beside the Deck's
+//! displays before `desk_privacy` darkens it ([`lead_private_desk`]).
 //!
 //! Given back on every ending: dropping [`DeskArrangement`] (the clean
 //! hand-back, before the Pier's displays go) gives each desk display the
@@ -36,11 +35,92 @@ use std::time::{Duration, Instant};
 
 use arcen_session::console_session::attached_desk::{
     DeskDisplay, DeskDisplays, DeskMirror, MirrorMaster, give_back, left_behind, mirrors_text,
-    parse_mirrors, plan_desk, restored_master,
+    parse_mirrors, plan_desk, plan_private_desk, restored_master,
 };
 use arcen_session::console_session::owner_death::OwnerDeathCover;
 
 const MEDIA: &str = arcen_telemetry::names::target::MEDIA;
+
+/// Whether the Deck being served does not have the desktop's main display
+/// (the health statistics' `HostNotice::HostDisplayMain`).
+static HOST_DISPLAY_MAIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Notes, once the desk is arranged or left as it was, whether `primary`,
+/// the Deck's primary, is the main display; `None` when no display of the
+/// Pier's own serves the Deck.
+pub fn note_main_display(primary: Option<u32>) {
+    HOST_DISPLAY_MAIN.store(
+        primary.is_some_and(|primary| !is_main(primary)),
+        std::sync::atomic::Ordering::Release,
+    );
+}
+
+/// Whether the Deck is to be told that the host kept its own main display.
+#[must_use]
+pub fn host_display_is_main() -> bool {
+    HOST_DISPLAY_MAIN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Makes `primary`, a display just made for the Deck, the main display of a
+/// private desk (shared `plan_private_desk`, #1106). Called before the desk
+/// is darkened: a transaction resets the transfer tables that keep it dark,
+/// so one made later lights it until it is darkened again. Nothing is kept to give back: macOS puts the
+/// desk's displays back when the Deck's are gone, after a dead agent too, and
+/// `display_truth` proves it. A desk that could not be arranged keeps its
+/// main display, which the Deck is told ([`note_main_display`]).
+pub fn lead_private_desk(desk: DeskDisplays, primary: u32) {
+    match lead(desk, primary) {
+        Ok(None) => {}
+        Ok(Some(places)) => tracing::info!(
+            target: MEDIA,
+            main = primary,
+            ?places,
+            "the Deck's primary display is the main display beside the private desk"
+        ),
+        Err(reason) => tracing::warn!(
+            target: MEDIA,
+            %reason,
+            "the Deck's primary display could not be made the main display"
+        ),
+    }
+}
+
+fn lead(desk: DeskDisplays, primary: u32) -> Result<Option<Vec<(u32, i32, i32)>>, String> {
+    let displays = online()?
+        .into_iter()
+        .map(|id| {
+            let display = DeskDisplay {
+                id,
+                pier_virtual: crate::display_mirror::is_pier_display(id),
+                mirrors: master_of(id),
+            };
+            place(id).map(|(x, y)| (display, x, y))
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| "a display has no place to read".to_owned())?;
+    let Some(plan) = plan_private_desk(desk, &primary, &displays) else {
+        return Ok(None);
+    };
+    // macOS remembers the arrangement of a Deck it has seen.
+    if is_main(primary) && plan.released.is_empty() {
+        return Ok(Some(plan.origins));
+    }
+    // An earlier attachment's desk, unlocked behind its lock screen: moving
+    // it would light it.
+    if crate::desk_privacy::desk_is_dark() {
+        return Err("the desk is dark already, and moving it would light it".to_owned());
+    }
+    let released = plan.released.iter().map(|&display| (display, NO_DISPLAY));
+    configure(&plan.origins, released)?;
+    let deadline = Instant::now() + READ_BACK;
+    while !is_main(primary) || plan.released.iter().any(|&id| master_of(id).is_some()) {
+        if Instant::now() >= deadline {
+            return Err("the arrangement did not read back".to_owned());
+        }
+        std::thread::sleep(READ_BACK_POLL);
+    }
+    Ok(Some(plan.origins))
+}
 
 /// How long the arrangement may take to read back.
 const READ_BACK: Duration = Duration::from_secs(3);
@@ -119,8 +199,63 @@ impl DeskArrangement {
     /// # Errors
     ///
     /// Why the arrangement was not made or not read back; whatever was
-    /// applied is given back when this is dropped.
+    /// applied is given back, or still owed ([`Self::owes_desk`]).
     pub fn arrange(&mut self, cover: OwnerDeathCover) -> Result<(), String> {
+        let arranged = self.arrange_desk(cover);
+        if arranged.is_err() {
+            let _ = self.give_back();
+        }
+        arranged
+    }
+
+    /// [`Self::arrange`], then `place` takes the places from the window
+    /// server, all or none: a miss gives the desk back. After any failure
+    /// `place` reads again, where the displays are now. `Some` while the desk
+    /// is owed a give-back. `true`: it is owed and that reading failed too, so
+    /// nobody knows where the displays are and no input may start.
+    #[must_use]
+    pub fn arrange_and_place(
+        mut self,
+        cover: OwnerDeathCover,
+        mut place: impl FnMut() -> bool,
+    ) -> (Option<Self>, bool) {
+        let mut unread = false;
+        let arranged = self.arrange(cover).and_then(|()| {
+            if place() {
+                return Ok(());
+            }
+            let _ = self.give_back();
+            Err("a display's new place did not read back".to_owned())
+        });
+        if let Err(reason) = arranged {
+            tracing::warn!(
+                target: MEDIA,
+                %reason,
+                still_owed = self.owes_desk(),
+                "the desk could not be arranged"
+            );
+            if !place() {
+                // A desk given back is where the handshake read it.
+                unread = self.owes_desk();
+                tracing::warn!(
+                    target: MEDIA,
+                    still_owed = unread,
+                    "a display's place did not read back"
+                );
+            }
+        }
+        (self.owes_desk().then_some(self), unread)
+    }
+
+    /// Whether the desk is still arranged, or still owed its own mirror
+    /// sets after a give-back that failed: the owner keeps it for the
+    /// hand-back, which gives it to the lock guard's recovery.
+    #[must_use]
+    pub const fn owes_desk(&self) -> bool {
+        self.applied
+    }
+
+    fn arrange_desk(&mut self, cover: OwnerDeathCover) -> Result<(), String> {
         if !arcen_session::console_session::attached_desk::mirrors_desk(cover) {
             return Err(format!("no attachment record ({})", cover.token()));
         }
@@ -263,6 +398,8 @@ impl DeskArrangement {
         }
         if given_back.is_ok() {
             let _ = keep_mirrors(None);
+        } else {
+            self.applied = true;
         }
         given_back
     }
@@ -690,6 +827,87 @@ mod tests {
         DeskArrangement::apply(DeskDisplays::MirrorShown, PRIMARY, &[PRIMARY])
             .expect("read")
             .expect("planned")
+    }
+
+    fn primary_place() -> Option<(i32, i32)> {
+        fake::with(|desk| desk.displays[2].place)
+    }
+
+    #[test]
+    fn a_private_desk_gives_the_deck_the_main_display() {
+        let mut desk = b_mirrors_a();
+        desk.displays.push(Display {
+            id: 5,
+            pier: false,
+            master: Some(PRIMARY),
+            place: (2560, 0),
+        });
+        fake::install(Some(desk));
+        lead_private_desk(DeskDisplays::MirrorShown, PRIMARY);
+        assert_eq!(fake::with(|desk| desk.changes), Some(0));
+        lead_private_desk(DeskDisplays::MirrorDark, PRIMARY);
+        assert!(is_main(PRIMARY));
+        let after = fake::install(None).expect("desk");
+        assert_eq!(
+            after.masters(),
+            [(A, None), (B, Some(A)), (PRIMARY, None), (5, None)],
+            "a person's own mirror set stays, and nothing shows the Deck's display"
+        );
+        assert_eq!((after.changes, after.kept), (1, None));
+    }
+
+    // A failed arrangement whose give-back fails too is still owed, and
+    // input takes the places the displays really have.
+    #[test]
+    fn an_owed_desk_takes_the_places_it_really_has() {
+        fake::install(Some(b_mirrors_a()));
+        let mut places = Vec::new();
+        let (owed, unread) = planned().arrange_and_place(RECORDED, || {
+            places.push(primary_place());
+            fake::with(|desk| desk.failing = usize::MAX);
+            places.len() > 1
+        });
+        assert!(!unread);
+        let mut desk = owed.expect("still owed");
+        assert_eq!(places, [Some((0, 0)); 2], "read again after the failure");
+        assert!(desk.give_back().is_err(), "the hand-back sees it");
+        fake::with(|desk| desk.failing = 0);
+        drop(desk);
+        let after = fake::install(None).expect("desk");
+        assert_eq!(after.masters(), [(A, None), (B, Some(A)), (PRIMARY, None)]);
+    }
+
+    #[test]
+    fn a_desk_given_back_takes_its_old_places() {
+        fake::install(Some(b_mirrors_a()));
+        let mut places = Vec::new();
+        let (owed, unread) = planned().arrange_and_place(RECORDED, || {
+            places.push(primary_place());
+            places.len() > 1
+        });
+        assert!(owed.is_none() && !unread);
+        assert_eq!(places.last(), Some(&Some((2560, 0))));
+        let after = fake::install(None).expect("desk");
+        assert_eq!(after.masters(), [(A, None), (B, Some(A)), (PRIMARY, None)]);
+    }
+
+    // #1107: the handshake's places are stale on an owed desk, and right
+    // again on one given back.
+    #[test]
+    fn places_nobody_read_are_reported_only_while_the_desk_is_owed() {
+        for give_back_fails in [true, false] {
+            fake::install(Some(b_mirrors_a()));
+            let (owed, unread) = planned().arrange_and_place(RECORDED, || {
+                if give_back_fails {
+                    fake::with(|desk| desk.failing = usize::MAX);
+                }
+                false
+            });
+            assert_eq!((owed.is_some(), unread), (give_back_fails, give_back_fails));
+            fake::with(|desk| desk.failing = 0);
+            drop(owed);
+            fake::install(None);
+        }
     }
 
     // A3-06: no mirror set kept beside the record, no arrangement: a

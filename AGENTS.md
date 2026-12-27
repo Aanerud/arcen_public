@@ -84,14 +84,66 @@ The rules that come with the classes:
   shared path.
 - **Run it.** Nothing that changes session order, displays, privacy or deletes
   data merges without a native build, its tests and a lab run.
-- **Keep the record.** Every merged change gets a line in the maintainers'
-  ledger (kept with the maintainers, outside the published tree),
-  updated when the lab or the field shows whether it held: the track record of
-  fixes within their limit, regressions and reverts.
+- **Keep the record.** Every change to product code gets a line in the
+  maintainers' ledger (kept with the maintainers, outside the published tree).
+  Add it in the pull request itself, once it has a number. Update it when the lab
+  or a user shows whether the change held: the track record of fixes within
+  their limit, regressions and reverts. Where the ledger exists,
+  `scripts/ci/check-fix-budget.py` refuses the next commit while a merged
+  change is missing from it.
 
 `scripts/ci/check-fix-budget.py` enforces the limits in the pre-commit hook and
 in CI. `ARCEN_FIX_BUDGET_ALLOW=1` overrides it for one commit; say why in the
 commit message.
+
+---
+
+## When a user reports a problem
+
+Arcen is stable and people work on it every day, so most changes now start with
+a report from one of them. Handle every report the same way:
+
+1. **Open an issue with the user's own words**, before any code. Leave out
+   names, host names and addresses. One problem per issue.
+2. **Find the cause before you change anything.** Read the code and compare it
+   with the public release. Say what is proven and what is a guess.
+3. **Help the user now.** Offer a workaround if there is one, and say whether
+   you have tried it. Ask only for what is missing: the Deck and Pier versions,
+   both systems, the exact steps or key, whether it also happens at the host
+   itself, and a support bundle when the log would decide it.
+4. **Choose the smallest class that fits**, and get the maintainers' agreement
+   before you start anything above a Fix.
+5. **Fix only what was reported.** Anything else you find is a note in the
+   issue, not code. Nobody asked for the extra complexity.
+6. **Show the bug, then show it gone,** on the system the user has. A test alone
+   is not enough when the operating system decides the outcome. Say what you
+   did not try.
+7. **Merge, record it, and tell the user** which version has the fix and what
+   they must update. When they answer, write it in the ledger.
+
+Close a report without a fix only when the maintainers agree, and give the
+reason in the issue: not reproduced and no answer, works as intended, or not
+worth the change. Say plainly that it is not fixed, and what would reopen it.
+
+**Example, #1122.** A user on a MacBook said that holding Backspace on a Windows
+Pier deleted one character. The code showed why: the Deck dropped the key's
+repeats and Windows does not repeat an injected key. The first idea, a repeat
+timer in the Pier, could have kept deleting after a lost connection, so the Deck
+sends the repeats instead. It took 36 lines, a Repair agreed before it started.
+On a real Windows desktop a key held for two seconds arrived once; with the
+Deck's repeats it arrived 21 times and stopped on release.
+
+### Who reviews what
+
+| Change | Before it merges |
+| --- | --- |
+| Fix, or Repair of at most 100 lines | The maintainers' agreement. No separate review is needed. |
+| Larger Repair, or Rewrite | The maintainers' agreement and an independent review of the whole change. |
+| Release | An independent review of everything since the last public release. |
+
+Release/Security review is still required where "Hard boundaries" and
+"Ownership" ask for it, whatever the size. A review finding is held to the same
+rule as any change: if it is outside what was reported, it becomes a note.
 
 ---
 
@@ -148,7 +200,7 @@ including the local-only ones git ignores.
 | `hosts/windows/` | Windows Pier: WTS sessions, credential provider, capture |
 | `hosts/macos/` | macOS Pier (preview): Aqua/LoginWindow sessions, ScreenCaptureKit → VideoToolbox, input, virtual microphone |
 | `hosts/capenc/` | Capture and encode: NvFBC/XShm/PipeWire/DXGI/WGC → explicit conversion → NVENC/MF/OpenH264 |
-| `hosts/audiocap/`, `hosts/input-helper/` | Linux audio capture and input helpers |
+| `hosts/linux/audiocap/`, `hosts/linux/input-helper/` | Linux audio capture and input helpers |
 | `clients/macos/` | macOS Deck: VideoToolbox decode, egui window |
 | `clients/windows/` | Windows Deck (ADR 0024): D3D11 decode and presentation, Win32 window |
 | `packaging/` | Installers, signing, release metadata |
@@ -319,7 +371,7 @@ Other projects are for learning only: research them, never copy from them.
 | Role | Paths |
 | --- | --- |
 | Shared/Architecture | `shared/`, `docs/architecture/`, `docs/adr/`, `tests/` (with Release/Security) |
-| Linux Host | `hosts/linux/`, `hosts/capenc/`, `hosts/audiocap/`, `hosts/input-helper/`, `packaging/linux/` |
+| Linux Host | `hosts/linux/`, `hosts/capenc/`, `packaging/linux/` |
 | Windows Host | `hosts/windows/`, `packaging/windows/` |
 | macOS Pier | `hosts/macos/`, the Pier half of `packaging/macos/` |
 | macOS Client | `clients/macos/`, `packaging/macos/` |
@@ -434,5 +486,5 @@ through a dedicated Metal layer and enables EDR only for PQ. The macOS Pier
 ships as a signed preview package and serves a logged-in Aqua desktop to a
 real Deck, but it is not a supported host release: cold-boot LoginWindow
 operation, multi-monitor hardware qualification and Release/Security review
-remain open, and it has no committed-text route or cursor images yet. The Windows Deck (`clients/windows`, ADR 0024) ships from 0.20.0 as two
-unsigned MSIs; a Linux Deck does not exist. `README.md` is the current status in detail.
+remain open, and it has no committed-text route or cursor images yet. The Windows Deck (`clients/windows`, ADR 0024) ships as one
+signed MSI; a Linux Deck does not exist. `README.md` is the current status in detail.

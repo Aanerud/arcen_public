@@ -378,9 +378,32 @@ pub enum HostNotice {
     /// prompt is on the desktop the Deck shows: the person at the Deck can
     /// answer it there, and the next connection has sound.
     AudioPermissionPrompt,
+    /// The Deck's display is not the desktop's main one: the host kept a
+    /// display of its own as it (macOS, a private desk, or a desk that could
+    /// not be arranged), so windows may open there (ED-0020).
+    HostDisplayMain,
 }
 
+/// How long [`HostNotice::HostDisplayMain`] is told before a permission
+/// prompt that lasts with it.
+const HOST_MAIN_FIRST: std::time::Duration = std::time::Duration::from_secs(10);
+
 impl HostNotice {
+    /// The one notice to send `elapsed` into a macOS session in which the
+    /// permission `prompt` and the host's own main display (`host_main`) may
+    /// both hold. The wire carries one; a Deck shows each change once.
+    #[must_use]
+    pub fn for_session(
+        elapsed: std::time::Duration,
+        prompt: bool,
+        host_main: bool,
+    ) -> Option<Self> {
+        if host_main && (!prompt || elapsed < HOST_MAIN_FIRST) {
+            return Some(Self::HostDisplayMain);
+        }
+        prompt.then_some(Self::AudioPermissionPrompt)
+    }
+
     /// The wire token.
     #[must_use]
     pub const fn token(self) -> &'static str {
@@ -388,6 +411,7 @@ impl HostNotice {
             Self::SecurePrompt => "secure_prompt",
             Self::SecurePromptUnserved => "secure_prompt_unserved",
             Self::AudioPermissionPrompt => "audio_permission_prompt",
+            Self::HostDisplayMain => "host_display_main",
         }
     }
 
@@ -398,6 +422,7 @@ impl HostNotice {
             "secure_prompt" => Some(Self::SecurePrompt),
             "secure_prompt_unserved" => Some(Self::SecurePromptUnserved),
             "audio_permission_prompt" => Some(Self::AudioPermissionPrompt),
+            "host_display_main" => Some(Self::HostDisplayMain),
             _ => None,
         }
     }
@@ -410,6 +435,10 @@ impl HostNotice {
             Self::SecurePromptUnserved => {
                 "Windows is showing a secure prompt at the host that cannot be shown here; \
                  it can only be answered at the host, and the picture returns when it closes"
+            }
+            Self::HostDisplayMain => {
+                "The host kept its own display as the main one, so windows and menus may open \
+                 where you cannot see them"
             }
             Self::AudioPermissionPrompt => {
                 "No sound from the host yet: it is asking for permission to record its sound. \
@@ -495,10 +524,14 @@ pub const FEED_HEADER_BYTES: usize = 256;
 pub const FEED_MAGIC: u32 = 0x4644_5341;
 /// The feed layout version.
 pub const FEED_VERSION: u32 = 1;
-/// The largest frame side the feed carries.
-pub const FEED_MAX_SIDE: u32 = 16_384;
+/// The largest frame side the feed carries: the widest Windows desktop a
+/// layout may span (`arcen_outputs::windows_topology`).
+pub const FEED_MAX_SIDE: u32 = 32_767;
 /// Bytes per pixel: 8-bit BGRA, alpha opaque.
 pub const FEED_BYTES_PER_PIXEL: u32 = 4;
+/// Pixel bytes the feed reserves: the rectangle around any arrangement of
+/// four 5120x2880 displays. Memory is committed only for a frame written.
+pub const FEED_CAPACITY: u64 = 1 << 30;
 
 /// One frame of the secure desktop: the whole virtual screen, in desktop
 /// coordinates, as top-down BGRA rows of `stride` bytes.
@@ -1143,6 +1176,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_feed_carries_any_arrangement_of_four_displays() {
+        // A row and a grid of 4K, and portraits stacked between landscapes.
+        for (width, height) in [(15_360, 2_160), (7_680, 4_320), (9_840, 7_680)] {
+            let frame = FeedFrame {
+                left: 0,
+                top: 0,
+                width,
+                height,
+                stride: width * FEED_BYTES_PER_PIXEL,
+                counter: 1,
+            };
+            assert!(frame_fits(&frame, FEED_CAPACITY));
+        }
+    }
+
+    #[test]
     fn either_secure_desktop_ui_in_a_signed_in_session_puts_a_secure_desktop_up() {
         let mut found = SecureDesktopProcesses::default();
         assert!(!found.secure_desktop_up());
@@ -1454,6 +1503,24 @@ mod tests {
             pipe_object_name(4242),
             r"\\.\pipe\arcen-secure-desktop-4242"
         );
+    }
+
+    #[test]
+    fn both_notices_are_told_in_turn() {
+        let at = |seconds, prompt, host_main| {
+            HostNotice::for_session(std::time::Duration::from_secs(seconds), prompt, host_main)
+        };
+        let (prompt, main) = (
+            Some(HostNotice::AudioPermissionPrompt),
+            Some(HostNotice::HostDisplayMain),
+        );
+        assert_eq!(at(2, true, true), main);
+        assert_eq!(at(12, true, true), prompt);
+        for seconds in [2, 12] {
+            assert_eq!(at(seconds, true, false), prompt);
+            assert_eq!(at(seconds, false, true), main);
+            assert_eq!(at(seconds, false, false), None);
+        }
     }
 
     #[test]
