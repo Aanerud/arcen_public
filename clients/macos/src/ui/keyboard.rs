@@ -252,6 +252,13 @@ impl KeyboardInput {
         }
 
         if *repeat {
+            if let Some(edge) = self.translator.repeat(deck_key, keypad) {
+                return KeyboardAction::Emit {
+                    qt_key,
+                    pressed: true,
+                    edges: vec![edge],
+                };
+            }
             self.suppressed_count = self.suppressed_count.saturating_add(1);
             return KeyboardAction::Suppressed {
                 qt_key,
@@ -1132,6 +1139,32 @@ mod tests {
             )),
             vec![(0x35, true, u32::from(MODIFIER_BIT_KEYPAD))]
         );
+    }
+
+    // #1122: a Windows host does not repeat a key it was sent once.
+    #[test]
+    fn a_held_backspace_repeats_on_a_windows_host_until_it_is_let_go() {
+        let key = |pressed, repeat| {
+            key_event(
+                egui::Key::Backspace,
+                Some(egui::Key::Backspace),
+                pressed,
+                repeat,
+                egui::Modifiers::NONE,
+            )
+        };
+        let mut input = windows_input();
+        let pressed = edges(input.handle_event(&key(true, false)));
+        assert_eq!(pressed.len(), 1);
+        assert_eq!(edges(input.handle_event(&key(true, true))), pressed);
+        input.handle_event(&key(false, false));
+        assert!(matches!(
+            input.handle_event(&key(true, true)),
+            KeyboardAction::Suppressed {
+                reason: "repeat",
+                ..
+            }
+        ));
     }
 
     #[test]

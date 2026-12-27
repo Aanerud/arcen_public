@@ -8,9 +8,14 @@
 > meaning, ordering, timeout, spawn, `Drop`), with evidence, a test and the
 > platform build run. Anything larger stops until the maintainers agree. Rules:
 > root `AGENTS.md`, "Earned differences"; check: `scripts/ci/check-fix-budget.py`.
+> A user's report is handled as root `AGENTS.md`, "When a user reports a
+> problem", says.
 
 Own Linux capture, input injection, machine authentication integration, host
 session lifecycle, and Linux packaging coordination in this path.
+
+The helper crates `audiocap/` (`arcen-audiocap`) and `input-helper/`
+(`arcen-input-helper`) live under this path and are covered by this file.
 
 Validate on Linux with
 `cargo build --locked --release -p arcen-pier-linux`. The Pier embeds capenc,
@@ -508,10 +513,13 @@ older deployments may be removed from `/opt/arcen/bin/`.
   requester in. Advance the registry's attachment epoch on every attach and
   detach, and never attach anyone the ledger holds out.
 - Whoever connects gets their own layout (ADR 0025 §6): which layout a
-  console is asked to take is the shared `connect_layout::console_layout_ask`
-  (a one-display Deck that matches its layout too, on another product's
-  desktop). A sign-in joins a console afresh (the takeover hands a held
-  one back); never reattach a held console, or lay a journalled layout,
+  console is asked to take is the shared `connect_layout::console_layout_ask`:
+  the Deck's, one display as much as several, on every console, whatever is
+  plugged in (ED-0020). A console that cannot take one display is served as
+  one picture and the Deck is told (`host_layout_kept`), on a resume too:
+  the desk is proved private again before the unlock, and a Deck with
+  several displays is still refused. A sign-in joins a console afresh (the
+  takeover hands a held one back); never reattach a held console, or lay a journalled layout,
   for another Deck.
 - Remote seated sessions get polkit's `allow_any` answers only through
   Arcen's rule `05-arcen-remote-session.rules` (shared

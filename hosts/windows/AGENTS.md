@@ -8,6 +8,8 @@
 > meaning, ordering, timeout, spawn, `Drop`), with evidence, a test and the
 > platform build run. Anything larger stops until the maintainers agree. Rules:
 > root `AGENTS.md`, "Earned differences"; check: `scripts/ci/check-fix-budget.py`.
+> A user's report is handled as root `AGENTS.md`, "When a user reports a
+> problem", says.
 
 Own Windows capture, input injection, machine authentication integration, host
 session lifecycle, and Windows host packaging coordination in this path.
@@ -629,3 +631,23 @@ and the token book are shared (`arcen_session::paired_status`). Pairing on
 first sign-in (#1051) is one Pier, one broker; changing brokers needs
 `paired-peers revoke-all`. A status query never claims a session, displaces a
 user or disturbs one. Say "broker" or "paired peer" everywhere.
+
+## The Deck's displays are the desktop
+
+- One display or several, on every GPU and policy, every other display is
+  off while a Deck is attached (ADR 0025 §6, ED-0020). A single display goes
+  through `display::acquire_deck_desktop`: the exact desktop, else the
+  closest mode, then `own_desktop`. Only deskside protection still refuses
+  a desktop that is not exact.
+- Find a display made for a Deck by its identity
+  (`wait_for_provisioned_outputs`, shared `deck_desktop::made_outputs_ready`).
+  Never wait for, or refuse on, how many outputs the host has: a second
+  monitor or a virtual machine's basic display made every sign-in fail
+  (#1100).
+- Turning displays off renumbers the rest, at the start and at a resize.
+  After the lease, look the output up through `applied_output_selector`, never the index from before it.
+- A display that cannot be turned off is named to the Deck
+  (`DisplayReport::host_displays_left_on`), never only logged.
+- After a lease, a resize or its rollback the report is what Windows shows
+  now, never a stored copy. A resize may stay beside a host display only when
+  the Deck was already told of one (the hello): there is no notice later.

@@ -158,8 +158,8 @@ impl ShortcutTranslator {
     }
 
     /// One physical key edge, with the client's modifiers as held at it.
-    /// Repeats must not be passed (the caller drops them); a press of a key
-    /// already held, or a release of one not held, sends nothing.
+    /// Repeats go to [`Self::repeat`]; a press of a key already held, or a
+    /// release of one not held, sends nothing.
     pub fn key(
         &mut self,
         key: DeckKey,
@@ -171,6 +171,22 @@ impl ShortcutTranslator {
         self.sync_modifiers(key, modifiers, &mut out);
         self.edge(key, pressed, keypad, &mut out);
         out
+    }
+
+    /// A held key's automatic repeat: its press again, for a host that does
+    /// not repeat it itself ([`KeyboardPolicy::deck_repeats_keys`]), while
+    /// the host holds it. `None` otherwise, and for a modifier.
+    #[must_use]
+    pub fn repeat(&self, key: DeckKey, keypad: bool) -> Option<HostKeyEdge> {
+        let DeckKey::Other(qt_key) = key else {
+            return None;
+        };
+        let held = self.host_keys.contains(&(qt_key, keypad));
+        (self.policy.deck_repeats_keys && held).then(|| HostKeyEdge {
+            qt_key,
+            pressed: true,
+            modifiers: self.host_mask() | keypad_bit(keypad),
+        })
     }
 
     /// Records that the client consumed a Command shortcut itself (its
@@ -975,6 +991,38 @@ mod tests {
             keyboard.press(DeckKey::Control),
             vec![(KEY_META, true, MOD_META)]
         );
+    }
+
+    #[test]
+    fn only_a_windows_host_gets_the_repeats_of_a_key_it_holds() {
+        for (platform, repeats) in [
+            (HostPlatform::Windows, true),
+            (HostPlatform::Linux, false),
+            (HostPlatform::MacOs, false),
+            (HostPlatform::Unknown, false),
+        ] {
+            let mut keyboard = Keyboard::new(ShortcutTranslator::new(resolve_keyboard_policy(
+                platform,
+                true,
+                KeyboardSettings::default(),
+            )));
+            let key = DeckKey::Other(KEY_E);
+            assert_eq!(keyboard.translator.repeat(key, false), None, "not held");
+            keyboard.press(DeckKey::Shift);
+            keyboard.press(key);
+            assert_eq!(
+                keyboard.translator.repeat(key, false),
+                repeats.then_some(HostKeyEdge {
+                    qt_key: KEY_E,
+                    pressed: true,
+                    modifiers: MOD_SHIFT
+                }),
+                "{platform:?}"
+            );
+            assert_eq!(keyboard.translator.repeat(DeckKey::Shift, false), None);
+            keyboard.translator.release_all();
+            assert_eq!(keyboard.translator.repeat(key, false), None, "released");
+        }
     }
 
     #[test]

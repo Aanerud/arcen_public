@@ -176,6 +176,15 @@ pub(crate) struct SignOutSlot {
 }
 
 impl SignOutSlot {
+    /// Whether a notice is posted and not yet taken by the writer.
+    #[cfg(test)]
+    pub(crate) fn is_posted(&self) -> bool {
+        self.ack
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_some()
+    }
+
     /// Waits for the notice and hands back its acknowledgement.
     pub(crate) async fn next(&self) -> Option<std::sync::mpsc::SyncSender<()>> {
         self.wake.notified().await;
@@ -220,9 +229,9 @@ fn tell_broker() {
         .clone();
     let started = Instant::now();
     if send_notice(&slot, NOTICE_DEADLINE) {
-        tracing::info!(target: SESSION, elapsed_ms = started.elapsed().as_millis() as u64, "the sign-out notice reached the broker");
+        tracing::info!(target: SESSION, elapsed_ms = started.elapsed().as_millis() as u64, "sign-out notice write acknowledged");
     } else {
-        tracing::warn!(target: SESSION, "the sign-out notice was not delivered; the broker falls back to the session ending");
+        tracing::warn!(target: SESSION, "sign-out notice not acknowledged by deadline; the write may still complete, otherwise the broker falls back to the session ending");
     }
 }
 

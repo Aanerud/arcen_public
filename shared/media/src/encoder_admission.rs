@@ -32,8 +32,10 @@ const BASIS_POINTS: u32 = 10_000;
 const BASIS_POINTS_U16: u16 = 10_000;
 const MILLIFPS_SCALE: u128 = 1_000;
 const NANOS_PER_SECOND: u128 = 1_000_000_000;
-const MIN_ENCODER_STEPDOWN_FPS: u32 = 24;
-const FPS_STEPDOWN_LADDER: [u32; 6] = [60, 50, 45, 40, 30, 24];
+const MIN_ENCODER_STEPDOWN_FPS: u32 = 15;
+/// Steps below this are taken only when no candidate reaches it.
+const PREFERRED_STEPDOWN_FPS: u32 = 24;
+const FPS_STEPDOWN_LADDER: [u32; 8] = [60, 50, 45, 40, 30, 24, 20, 15];
 
 /// Shared degradation reason published when measured encoder capacity reduces
 /// a preset's requested frame-rate ceiling.
@@ -1098,7 +1100,7 @@ fn fps_stepdown_candidate(
     if requested_fps <= MIN_ENCODER_STEPDOWN_FPS {
         return None;
     }
-    attempts.iter().find_map(|attempt| {
+    let sustainable = |attempt: &EncoderSetAttempt| {
         let EncoderSetAttemptOutcome::ThresholdFailed {
             measurements,
             violations,
@@ -1112,7 +1114,15 @@ fn fps_stepdown_candidate(
         let admitted_fps =
             sustainable_ladder_fps(measurements, profiles, thresholds, requested_fps)?;
         Some((attempt.candidate_index, requested_fps, admitted_fps))
-    })
+    };
+    [PREFERRED_STEPDOWN_FPS, MIN_ENCODER_STEPDOWN_FPS]
+        .into_iter()
+        .find_map(|floor| {
+            attempts
+                .iter()
+                .filter_map(sustainable)
+                .find(|(_, _, admitted_fps)| *admitted_fps >= floor)
+        })
 }
 
 fn threshold_violations_can_step_down(
@@ -2079,6 +2089,49 @@ pub(crate) mod tests {
         assert_eq!(stepdown.admitted_fps, 30);
         assert_eq!(stepdown.reason, ENCODER_CAPACITY_FPS_DEGRADATION_REASON);
         assert_eq!(decision.selected_candidate_index(), Some(0));
+    }
+
+    #[test]
+    fn an_hdr_layout_just_too_slow_for_twenty_four_is_served_slower() {
+        // 4K HDR displays on an RTX A6000 vGPU: 48 ms at the 95th percentile.
+        let measured = latency_capacity_millifps(Duration::from_millis(48));
+        assert_eq!(snap_stepdown_fps(measured, 30), Some(20));
+        assert_eq!(snap_stepdown_fps(15_000, 30), Some(15));
+        assert_eq!(snap_stepdown_fps(14_999, 30), None);
+    }
+
+    #[test]
+    fn a_step_below_twenty_four_never_beats_a_candidate_that_reaches_it() {
+        let set = || candidate(&[(EncoderBackend::NativeNvenc, ChromaSubsampling::Yuv420, 60)]);
+        let profiles = profiles(vec![profile(
+            1,
+            ActivityClass::FullMotion,
+            60,
+            RegionAdmissionPriority::Standard,
+        )]);
+        let slow = ((0, 1), Behavior::DeliverQuarter);
+        let faster = ((1, 1), Behavior::LiveSpeedActive);
+        for (behavior, chosen) in [(vec![slow, faster], (1, 30)), (vec![slow, slow], (0, 15))] {
+            let sets = behavior
+                .iter()
+                .enumerate()
+                .map(|(index, (_, behavior))| ((index, 1), *behavior))
+                .collect();
+            let decision = admit_encoder_sets(
+                vec![set(), set()],
+                &profiles,
+                thresholds(),
+                &FakeAdapter::new(sets),
+            )
+            .expect("step");
+            assert_eq!(
+                (
+                    decision.selected_candidate_index(),
+                    decision.fps_stepdown().map(|step| step.admitted_fps)
+                ),
+                (Some(chosen.0), Some(chosen.1))
+            );
+        }
     }
 
     #[test]

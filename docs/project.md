@@ -250,7 +250,9 @@ scripts/ci/check-publication-hygiene.sh
 ```
 
 Releasing the macOS client requires signing and notarisation. The procedure is
-in [`docs/operations/macos-signing.md`](operations/macos-signing.md).
+in [`docs/operations/macos-signing.md`](operations/macos-signing.md). Releasing
+the Windows Pier and Deck requires Authenticode signing; the procedure is in
+[`docs/operations/windows-signing.md`](operations/windows-signing.md).
 
 ---
 

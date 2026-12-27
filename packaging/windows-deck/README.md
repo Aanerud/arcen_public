@@ -271,6 +271,10 @@ empty, which it is unless a Pier is installed.
 
 ## Signing
 
+Set `ARCEN_WINDOWS_SIGN_CMD` to have `build.ps1` sign the three executables
+through an external command before the MSI is built; see
+[Signing Windows builds](../../docs/operations/windows-signing.md).
+
 Arcen ships **unsigned**. The project has no code-signing certificate and
 does not plan to obtain one, so nothing here depends on one. `build.ps1`
 prints

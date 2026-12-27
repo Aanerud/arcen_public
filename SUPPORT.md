@@ -13,7 +13,9 @@ support is available separately from TUTTIFRUTTI AS.
   problems people actually hit.
 - **Bug reports** with enough detail to be actionable are welcome as issues.
   They are read, but there is **no response-time guarantee**, and some will
-  take a long time.
+  take a long time. Say which Deck and Pier versions you use, the exact steps,
+  and whether it also happens at the host itself. When a fix is out, the issue
+  names the version that has it.
 - **Pull requests** are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md). A good
   patch is far more likely to move than a request.
 - **Security reports** get real attention. Use the private process in

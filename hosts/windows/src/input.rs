@@ -234,6 +234,14 @@ fn qt_key_to_vk(qt_key: u32, modifiers: u32) -> Option<u16> {
     qt_key_to_windows(qt_key, modifiers).map(|(vk, _)| vk)
 }
 
+/// Whether a press of `key` while it is held is its repeat. Not a modifier's:
+/// the modifier mask of its own press has just injected it. Not a lock key's:
+/// it would toggle again.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn key_repeats(key: HostKey) -> bool {
+    key.lock_vk().is_none() && !modifier_targets(0).iter().any(|(held, _)| *held == key)
+}
+
 /// An unassigned Virtual-Key (AutoHotkey's "menu mask key"): a key event
 /// that types nothing and that no application handles, injected only to
 /// tell Windows a key went with the Windows key.
@@ -1432,6 +1440,12 @@ mod windows_impl {
             }
             self.sync_modifiers(msg.modifiers);
 
+            // The Deck's repeat of a held key: Windows does not repeat an
+            // injected one.
+            if msg.pressed && self.keys_down.contains(&key) && super::key_repeats(key) {
+                Self::send(&[Self::host_key_input(key, true)]);
+                return;
+            }
             if !self.inject_key_edge(key, msg.pressed) {
                 tracing::debug!(
                     target: INPUT,
@@ -2474,6 +2488,20 @@ mod tests {
             assert!(modifier_targets(mask)
                 .iter()
                 .all(|(key, _)| *key != HostKey::Scan(RIGHT_ALT)));
+        }
+    }
+
+    // Every modifier press carries itself in its mask, so it is held by the
+    // time its own edge is handled: it must not be injected twice.
+    #[test]
+    fn a_held_key_repeats_but_a_modifier_or_lock_key_does_not() {
+        use arcen_protocol::keys::{KEY_ALT, KEY_CONTROL, KEY_META, KEY_SHIFT};
+        let repeats = |qt_key| super::key_repeats(qt_key_to_host_key(qt_key, 0).expect("mapped"));
+        for key in [0x0100_0003, 0x0100_0007, 0x0100_0012, 0x41] {
+            assert!(repeats(key), "{key:#x}");
+        }
+        for key in [KEY_SHIFT, KEY_CONTROL, KEY_ALT, KEY_META, 0x0100_0024] {
+            assert!(!repeats(key), "{key:#x}");
         }
     }
 

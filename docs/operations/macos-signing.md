@@ -164,13 +164,12 @@ Because those locations are deliberately outside version control, they are
 **not backed up by git**. Make sure the certificate and its private key exist in
 a second place; losing the private key means revoking and reissuing.
 
-## Windows, for comparison
+## Windows
 
-The Windows Pier and its credential provider need Authenticode signing, and the
-credential provider is logon-path security-critical. That is a separate
-procedure and is not covered here. An unsigned Windows installer triggers
-SmartScreen rather than a hard refusal, so it is degraded but not blocked in
-the way an un-notarised macOS bundle is.
+Windows builds are Authenticode-signed with Azure Artifact Signing, in the same
+release as this page's macOS steps. The procedure is in
+[Signing Windows builds](windows-signing.md). A release is not publishable
+until both platforms are signed and verified.
 
 ## If you are not signing
 

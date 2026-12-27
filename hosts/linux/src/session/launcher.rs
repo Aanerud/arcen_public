@@ -286,11 +286,6 @@ struct OpenRequest {
     /// (`keep`).
     #[serde(default)]
     guest_layout: arcen_session::console_session::guest_layout::GuestLayoutSetting,
-    /// The Deck matches its layout (Match My Layout) with the one display
-    /// it is served: another product's desktop takes that display's layout
-    /// too (shared `connect_layout::console_layout_ask`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    match_layout: bool,
 }
 
 /// A served Deck display's facts, carried to the privileged launcher.
@@ -313,22 +308,18 @@ pub(crate) struct SessionDisplayMsg {
 }
 
 /// What a joined console is laid out for besides a committed plan: its one
-/// display's size and refresh, and whether the Deck matches its layout.
+/// display's size and refresh.
 /// Two sign-ins asking for the same one may share an attachment; any
 /// other is attached afresh (shared `session_handover::reattach_displays`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ConsoleDisplayRequest {
     display: Option<(u32, u32, u32)>,
-    match_layout: bool,
 }
 
 #[cfg(test)]
 impl ConsoleDisplayRequest {
-    pub(crate) const fn new(display: Option<(u32, u32, u32)>, match_layout: bool) -> Self {
-        Self {
-            display,
-            match_layout,
-        }
+    pub(crate) const fn new(display: Option<(u32, u32, u32)>) -> Self {
+        Self { display }
     }
 }
 
@@ -644,7 +635,6 @@ impl OpenRequest {
             desk_live: false,
             desk_required: false,
             guest_layout: arcen_session::console_session::guest_layout::GuestLayoutSetting::Deck,
-            match_layout: false,
         }
     }
 
@@ -1022,8 +1012,6 @@ pub struct AuthenticatedLauncher {
     /// A host that creates its own Wayland desktops found the account's own
     /// proven Wayland session: this sign-in joins it instead (S4b).
     joins_wayland_console: bool,
-    /// The Deck matches its layout with its one served display.
-    match_layout: bool,
 }
 
 impl AuthenticatedLauncher {
@@ -1089,13 +1077,6 @@ impl AuthenticatedLauncher {
         self.session_display = display;
     }
 
-    /// Whether the Deck matches its layout (Match My Layout) with its one
-    /// served display. Must be called before [`AuthenticatedLauncher::open`]
-    /// to take effect.
-    pub(crate) fn set_match_layout(&mut self, match_layout: bool) {
-        self.match_layout = match_layout;
-    }
-
     /// The one-display part of the request a joined console is laid out
     /// for ([`ConsoleDisplayRequest`]).
     pub(crate) fn console_display_request(&self) -> ConsoleDisplayRequest {
@@ -1104,7 +1085,6 @@ impl AuthenticatedLauncher {
                 .session_display
                 .as_ref()
                 .map(|display| (display.width, display.height, display.refresh_hz)),
-            match_layout: self.match_layout,
         }
     }
 
@@ -1344,7 +1324,6 @@ impl AuthenticatedLauncher {
                 desktop_mode: config.desktop_mode,
                 guest_layout: config.guest_layout,
                 joins_wayland_console: false,
-                match_layout: false,
             }),
             "rejected" => Err(LauncherError::Rejected),
             AUTH_UNAVAILABLE_STATUS => Err(LauncherError::AuthUnavailable),
@@ -1501,7 +1480,6 @@ impl AuthenticatedLauncher {
         request.desk_live = !desk_plan.protects();
         request.desk_required = desk_plan.fails_closed();
         request.guest_layout = self.guest_layout;
-        request.match_layout = self.match_layout;
         // A joined Wayland session's streams report the cursor as the
         // Deck asked.
         request.stream_cursor = self.stream_cursor;
@@ -1627,6 +1605,7 @@ impl AuthenticatedLauncher {
                 response.console_layout.as_deref(),
                 Some(CONSOLE_LAYOUT_APPLIED | CONSOLE_LAYOUT_SHOWN)
             ),
+            console_layout_kept: console_layout_kept(response.console_layout.as_deref()),
             console_guest: response.console_origin.as_deref()
                 == Some(arcen_session::console_session::ConsoleOrigin::OtherProduct.token()),
             console_shown_outputs: response
@@ -1890,6 +1869,7 @@ impl AuthenticatedLauncher {
             #[cfg(target_os = "linux")]
             _console_gate: None,
             console_layout_applied: false,
+            console_layout_kept: None,
             console_guest: false,
             console_shown_outputs: None,
             #[cfg(target_os = "linux")]
@@ -1976,6 +1956,9 @@ pub struct SessionLauncher {
     /// The joined console took the committed multi-monitor plan's layout,
     /// or showed it as it is (a guest console whose layout is the Deck's).
     console_layout_applied: bool,
+    /// Why the joined console did not take the Deck's layout, when it was
+    /// asked to and is shown as it is.
+    console_layout_kept: Option<String>,
     /// The joined console belongs to another remote-desktop product: it is
     /// shown as it is and never changed (ADR 0025 §8).
     console_guest: bool,
@@ -2182,15 +2165,19 @@ impl ConsoleDesk {
     }
 
     /// A returning Deck is attached with what its desk kept (`reported`):
-    /// nothing earlier was lost for it.
-    fn attached(&self, reported: Option<&str>) -> ConsoleAttachOutcome {
+    /// nothing earlier was lost for it. `layout` is the launcher's answer
+    /// about the Deck's layout now.
+    fn attached(&self, reported: Option<&str>, layout: Option<&str>) -> ConsoleAttachOutcome {
         let status = console_desk_status(self.plan(), reported)?;
         self.status.send_replace(ConsoleDeskNow {
             status: Some(status),
             lost: None,
             session_ended: false,
         });
-        Ok(status)
+        Ok(ConsoleAttached {
+            desk: status,
+            layout_kept: console_layout_kept(layout),
+        })
     }
 
     /// A required desk is no longer private (`cause`, its token; an
@@ -2217,7 +2204,10 @@ impl ConsoleDesk {
 fn console_desk_status(
     plan: arcen_session::console_session::desk_privacy::DeskPrivacyPlan,
     reported: Option<&str>,
-) -> ConsoleAttachOutcome {
+) -> Result<
+    arcen_session::console_session::desk_privacy::DeskPrivacyStatus,
+    arcen_session::console_session::ConsoleNotice,
+> {
     use arcen_session::console_session::desk_privacy::{DeskPrivacyPlan, DeskPrivacyStatus};
     let parsed = reported.and_then(DeskPrivacyStatus::from_token);
     let accepted = match plan {
@@ -2255,6 +2245,14 @@ const CONSOLE_LAYOUT_APPLIED: &str = "applied";
 /// captured from the output that shows it.
 const CONSOLE_LAYOUT_SHOWN: &str = "shown";
 
+/// Why the desktop is shown as it is, from a `console_layout` answer;
+/// `None` when it has the Deck's layout or none was asked for.
+fn console_layout_kept(answer: Option<&str>) -> Option<String> {
+    answer
+        .filter(|answer| !matches!(*answer, CONSOLE_LAYOUT_APPLIED | CONSOLE_LAYOUT_SHOWN))
+        .map(str::to_owned)
+}
+
 /// The layout a joined console takes while the Deck is attached (ADR 0025
 /// §6): a committed multi-monitor plan's monitors; on a host whose console
 /// runs the installer's forced virtual outputs, a single Deck display as
@@ -2262,26 +2260,17 @@ const CONSOLE_LAYOUT_SHOWN: &str = "shown";
 #[cfg(target_os = "linux")]
 fn console_layout_requests(
     open: &OpenRequest,
-    origin: arcen_session::console_session::ConsoleOrigin,
 ) -> Option<Vec<arcen_outputs::console_layout::ConsoleHeadRequest>> {
-    deck_console_layout(
-        open.multi_monitor.as_ref(),
-        open.display.as_ref(),
-        open.match_layout,
-        origin,
-    )
+    deck_console_layout(open.multi_monitor.as_ref(), open.display.as_ref())
 }
 
-/// The layout a joined console started by `origin` takes for a Deck that
-/// asked for `plan` (several monitors) or `display` (one), matching its
-/// layout or not: the shared `connect_layout::console_layout_ask`, in
-/// requests.
+/// The layout a joined console takes for a Deck that asked for `plan`
+/// (several monitors) or `display` (one): the shared
+/// `connect_layout::console_layout_ask`, in requests.
 #[cfg(target_os = "linux")]
 pub(super) fn deck_console_layout(
     plan: Option<&MultiHeadPlanMsg>,
     display: Option<&SessionDisplayMsg>,
-    match_layout: bool,
-    origin: arcen_session::console_session::ConsoleOrigin,
 ) -> Option<Vec<arcen_outputs::console_layout::ConsoleHeadRequest>> {
     use super::console_layout;
     use arcen_session::console_session::connect_layout::{
@@ -2297,10 +2286,9 @@ pub(super) fn deck_console_layout(
         // A plan for outputs that are not the console's never falls back to
         // one display.
         (Some(None), _) | (None, None) => DeckLayout::Nothing,
-        (None, Some(_)) if match_layout => DeckLayout::MatchOneDisplay,
         (None, Some(_)) => DeckLayout::OneDisplay,
     };
-    match console_layout_ask(origin, deck, console_layout::virtual_outputs_installed()) {
+    match console_layout_ask(deck) {
         ConsoleLayoutAsk::Monitors => console_layout::requests_from_plan(&plan??),
         ConsoleLayoutAsk::OneDisplay => display.map(|display| {
             vec![console_layout::request_for_display(
@@ -2391,14 +2379,20 @@ impl ConsoleCommand {
 /// screen 4 s) come first.
 const CONSOLE_ATTACH_TIMEOUT: Duration = Duration::from_secs(25);
 
-/// What a returning Deck's console attachment came to: attached, with what
-/// its desk shows (desk privacy as this Deck's choice and `privacy.desk`
-/// planned it, and what the launcher kept), or the typed refusal the Deck
-/// is shown.
-pub(crate) type ConsoleAttachOutcome = Result<
-    arcen_session::console_session::desk_privacy::DeskPrivacyStatus,
-    arcen_session::console_session::ConsoleNotice,
->;
+/// What a returning Deck's console attachment came to: attached, or the
+/// typed refusal the Deck is shown.
+pub(crate) type ConsoleAttachOutcome =
+    Result<ConsoleAttached, arcen_session::console_session::ConsoleNotice>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ConsoleAttached {
+    /// Desk privacy as this Deck's choice and `privacy.desk` planned it,
+    /// and what the launcher kept.
+    pub(crate) desk: arcen_session::console_session::desk_privacy::DeskPrivacyStatus,
+    /// Why the desktop is shown as it is now (`host_layout_kept`); replaces
+    /// what the sign-in was told.
+    pub(crate) layout_kept: Option<String>,
+}
 
 struct ConsoleRequest {
     command: ConsoleCommand,
@@ -2434,9 +2428,10 @@ fn console_attach_outcome(line: Option<&str>, desk: &ConsoleDesk) -> ConsoleAtta
     use arcen_session::console_session::{ConsoleNotice, ConsoleRefusal};
     let response = line.and_then(|line| serde_json::from_str::<LauncherResponse>(line).ok());
     match response {
-        Some(response) if response.status == CONSOLE_ATTACHED => {
-            desk.attached(response.desk_privacy.as_deref())
-        }
+        Some(response) if response.status == CONSOLE_ATTACHED => desk.attached(
+            response.desk_privacy.as_deref(),
+            response.console_layout.as_deref(),
+        ),
         Some(response) => Err(ConsoleNotice::from_status(
             &response.status,
             response.console_service,
@@ -2578,6 +2573,12 @@ impl SessionLauncher {
     /// the console took the plan's layout (otherwise it is one picture).
     pub(crate) fn serves_committed_monitors(&self) -> bool {
         self.console.is_none() || self.console_layout_applied
+    }
+
+    /// Why the joined console is shown as it is instead of as the Deck's
+    /// layout.
+    pub(crate) fn console_layout_kept(&self) -> Option<String> {
+        self.console_layout_kept.clone()
     }
 
     /// Whether this joined console belongs to another remote-desktop
@@ -2847,6 +2848,7 @@ impl SessionLauncher {
             #[cfg(target_os = "linux")]
             _console_gate: None,
             console_layout_applied: true,
+            console_layout_kept: None,
             console_guest: false,
             console_shown_outputs: None,
             #[cfg(target_os = "linux")]
@@ -4229,16 +4231,16 @@ async fn run_console(
     }
     // The Deck's layout, while the monitors are blank and the session not
     // yet open (ADR 0025 §6). A console that cannot take it is left as it
-    // is, and the Pier is told why (it ends the sign-in with the reason).
+    // is, and the Pier is told why: it ends a sign-in with several monitors
+    // with the reason, and serves one display the console as one picture.
     // Another product's desktop (§8) takes it only while that product has
     // no client attached, looked at again just before (shared
     // `guest_layout`), and keeps it when the Deck leaves; otherwise, or
     // when it cannot take it, it is shown as it is.
-    // Whoever connects is asked for their own Deck's layout, whatever an
-    // earlier connection left (shared `connect_layout`): on another
-    // product's desktop a Deck that matches its layout with one display
-    // too.
-    let layout_requests = console_layout_requests(open, origin);
+    // Whoever connects is asked for their own Deck's layout, whatever the
+    // host has plugged in or an earlier connection left, one display as much
+    // as several (shared `connect_layout`, ED-0020).
+    let layout_requests = console_layout_requests(open);
     if arcen_session::console_session::connect_layout::resizes_screen(origin) {
         privacy.size_screen_to_layout();
     }
@@ -4253,8 +4255,8 @@ async fn run_console(
                     foreign_client,
                     setting: open.guest_layout,
                 });
-            let laid_out = if policy == Some(model::guest_layout::GuestLayoutPolicy::ApplyOnAttach)
-            {
+            let because = policy.map_or("none", model::guest_layout::GuestLayoutPolicy::token);
+            let kept = if policy == Some(model::guest_layout::GuestLayoutPolicy::ApplyOnAttach) {
                 privacy.leave_layout_on_departure();
                 match privacy
                     .apply_layout(&session_display, &session_id, identity.uid, requests)
@@ -4266,7 +4268,7 @@ async fn run_console(
                             monitors = requests.len(),
                             "another product's desktop, with no client of its own attached, takes the Deck's layout; it stays when the Deck leaves"
                         );
-                        true
+                        None
                     }
                     Err(failure) => {
                         tracing::warn!(
@@ -4276,7 +4278,7 @@ async fn run_console(
                             monitors = requests.len(),
                             "another product's desktop cannot take the Deck's layout; it is shown as it is"
                         );
-                        false
+                        Some(failure.token)
                     }
                 }
             } else if foreign_client == model::guest_layout::ForeignClient::Leaving {
@@ -4287,28 +4289,28 @@ async fn run_console(
                 // (the launcher's errors reach the Pier's log at level 0).
                 tracing::error!(
                     target: target::SESSION,
-                    policy = policy.map_or("none", model::guest_layout::GuestLayoutPolicy::token),
+                    policy = because,
                     foreign_client = foreign_client.token(),
                     detail = detail.as_deref().unwrap_or(""),
                     "another product's desktop has no client of its own, but the product has not let go of it yet; it is shown as it is and its layout is not changed (the next connection lays it out)"
                 );
-                false
+                Some(because)
             } else {
                 tracing::info!(
                     target: target::SESSION,
-                    policy = policy.map_or("none", model::guest_layout::GuestLayoutPolicy::token),
+                    policy = because,
                     foreign_client = foreign_client.token(),
                     detail = detail.as_deref().unwrap_or(""),
                     "another product's desktop is shown as it is; its layout is not changed"
                 );
-                false
+                Some(because)
             };
-            if laid_out {
+            if kept.is_none() {
                 Some(CONSOLE_LAYOUT_APPLIED.to_owned())
             } else if open.multi_monitor.is_none() {
                 // One display left as it is is served as it always was:
-                // the output its primary maps to.
-                None
+                // the output its primary maps to, and the Deck is told.
+                kept.map(str::to_owned)
             } else {
                 let (token, shown) = show_guest_desktop(&session_display, requests).await;
                 if let Some(shown) = shown {
@@ -4584,6 +4586,8 @@ async fn run_console(
                                 .as_deref()
                                 .filter(|_| console_layout.as_deref() == Some(CONSOLE_LAYOUT_APPLIED))
                                 .map(|requests| (requests, identity.uid)),
+                            one_display: open.multi_monitor.is_none(),
+                            layout_kept: None,
                             layout_failed: false,
                         };
                         // The broker waits for this answer before it
@@ -4596,9 +4600,10 @@ async fn run_console(
                         )
                         .await
                         {
-                            // The returning Deck's layout could not be laid
-                            // again: the console is handed back (unlock) and
-                            // the Deck is not attached.
+                            // Several displays could not be laid again, or
+                            // the desk was not proved private afterwards: the
+                            // console is handed back (unlock) and the Deck is
+                            // not attached.
                             Ok(()) if desk.layout_failed => {
                                 let _ = write_response(&LauncherResponse::error(
                                     "console_layout_unproven",
@@ -4606,11 +4611,15 @@ async fn run_console(
                                 break;
                             }
                             Ok(()) => {
+                                let kept = desk.layout_kept;
                                 if desk_live {
                                     privacy.show_desk();
                                 }
                                 reported = privacy.desk_status();
-                                let _ = write_response(&LauncherResponse::attached(reported));
+                                let mut response = LauncherResponse::attached(reported);
+                                response.console_layout =
+                                    kept.map(str::to_owned).or_else(|| console_layout.clone());
+                                let _ = write_response(&response);
                             }
                             Err(refusal) => {
                                 let notice = console::notice_for(
@@ -8443,8 +8452,27 @@ mod tests {
         let desk = ConsoleDesk::new(DeskPrivacyPlan::BestEffort, DeskPrivacyStatus::Blanked);
         assert_eq!(
             console_attach_outcome(Some(r#"{"status":"attached"}"#), &desk),
-            Ok(DeskPrivacyStatus::NotPrivate)
+            Ok(ConsoleAttached {
+                desk: DeskPrivacyStatus::NotPrivate,
+                layout_kept: None,
+            })
         );
+        // Why the desktop is shown as it is now crosses with the answer; a
+        // layout it took again says nothing.
+        for (layout, kept) in [
+            ("console_layout_unproven", Some("console_layout_unproven")),
+            (CONSOLE_LAYOUT_APPLIED, None),
+            (CONSOLE_LAYOUT_SHOWN, None),
+        ] {
+            let mut attached = LauncherResponse::attached(None);
+            attached.console_layout = Some(layout.to_owned());
+            let attached = serde_json::to_string(&attached).unwrap();
+            assert_eq!(
+                console_attach_outcome(Some(&attached), &desk).map(|attached| attached.layout_kept),
+                Ok(kept.map(str::to_owned)),
+                "{layout}"
+            );
+        }
         assert_eq!(console_attach_outcome(Some(&line), &desk), Err(notice));
         for silent in [None, Some("garbage"), Some(r#"{"status":"agent_error"}"#)] {
             assert_eq!(
@@ -8578,7 +8606,7 @@ mod tests {
         )))
         .unwrap();
         assert_eq!(
-            console_attach_outcome(Some(&attached), &desk),
+            console_attach_outcome(Some(&attached), &desk).map(|attached| attached.desk),
             Ok(DeskPrivacyStatus::InputLive)
         );
         assert!(updates.has_changed().unwrap());
@@ -8644,7 +8672,7 @@ mod tests {
         )))
         .unwrap();
         assert_eq!(
-            console_attach_outcome(Some(&attached), &desk),
+            console_attach_outcome(Some(&attached), &desk).map(|attached| attached.desk),
             Ok(DeskPrivacyStatus::Required)
         );
         assert_eq!(updates.borrow_and_update().lost, None);
@@ -8830,8 +8858,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn another_products_desktop_is_asked_for_a_one_display_decks_own_layout() {
-        use arcen_session::console_session::ConsoleOrigin;
+    fn every_console_is_asked_for_the_decks_own_layout() {
         let laptop = SessionDisplayMsg {
             width: 2560,
             height: 1600,
@@ -8843,37 +8870,27 @@ mod tests {
             serial: 0,
             color: None,
         };
-        let guest = ConsoleOrigin::OtherProduct;
-        // Match My Layout with one display: that display, whatever layout an
-        // earlier client or Deck left on the desktop.
+        // One display: that display, in every Displays mode, whatever layout
+        // the desk has or an earlier client or Deck left (ED-0020).
         assert_eq!(
-            deck_console_layout(None, Some(&laptop), true, guest),
+            deck_console_layout(None, Some(&laptop)),
             Some(vec![crate::session::console_layout::request_for_display(
                 2560, 1600, 60
             )])
         );
-        // Primary Display Only: the desktop is shown as it is.
-        assert_eq!(deck_console_layout(None, Some(&laptop), false, guest), None);
+        // No display the console could take: it is shown as it is.
+        assert_eq!(deck_console_layout(None, None), None);
         // Several monitors: every one of them, never only the served display.
         let mut plan = sample_topology_plan();
         plan.backend = crate::display::topology::LinuxTopologyBackend::ConsoleOutputs;
-        let requests = deck_console_layout(
-            Some(&MultiHeadPlanMsg::from_plan(&plan)),
-            Some(&laptop),
-            true,
-            guest,
-        )
-        .expect("the plan's layout");
+        let requests =
+            deck_console_layout(Some(&MultiHeadPlanMsg::from_plan(&plan)), Some(&laptop))
+                .expect("the plan's layout");
         assert_eq!(requests.len(), 2);
         // A plan for outputs that are not the console's asks for nothing.
         plan.backend = crate::display::topology::LinuxTopologyBackend::DedicatedXorg;
         assert_eq!(
-            deck_console_layout(
-                Some(&MultiHeadPlanMsg::from_plan(&plan)),
-                Some(&laptop),
-                true,
-                guest
-            ),
+            deck_console_layout(Some(&MultiHeadPlanMsg::from_plan(&plan)), Some(&laptop),),
             None
         );
     }

@@ -125,10 +125,11 @@ const TRANSFORM_CONVENTION: TransformConvention = TransformConvention::AlreadyCo
 /// so a computed layout is never translated to a non-negative origin.
 const ORIGIN_POLICY: OriginPolicy = OriginPolicy::PreserveSigned;
 
-/// Matches the shared encoder dimension ceiling
-/// (`shared/media/src/video/plan.rs`'s `BackendLimits::max_width/max_height`
-/// of 8192), so a planned desktop never exceeds what this host can encode.
-pub const MAX_VIRTUAL_DESKTOP_DIMENSION_PX: u32 = 8_192;
+/// The widest Windows desktop a layout may span: window and pointer
+/// messages carry signed 16-bit desktop coordinates. The encoder's own
+/// ceiling is not a desktop limit: each display is captured and encoded on
+/// its own, and encoder admission checks each display's size.
+pub const MAX_VIRTUAL_DESKTOP_DIMENSION_PX: u32 = 32_767;
 
 /// One exact mode a physical output can be driven at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -743,6 +744,20 @@ impl PhysicalOutputInventory {
     pub fn with_bindings(mut self, bindings: Vec<MonitorOutputBinding>) -> Self {
         self.bindings = Some(bindings);
         self
+    }
+
+    /// The output bound to the monitor `client_display_id`
+    /// ([`Self::with_bindings`]); `None` when none is.
+    #[must_use]
+    pub fn bound_output(&self, client_display_id: &str) -> Option<&AvailableOutput> {
+        let binding = self
+            .bindings
+            .as_ref()?
+            .iter()
+            .find(|binding| binding.client_display_id == client_display_id)?;
+        self.outputs.iter().find(|output| {
+            (output.adapter_luid, output.target_id) == (binding.adapter_luid, binding.target_id)
+        })
     }
 
     /// The outputs in the order the planners give them to `requested`
@@ -4114,15 +4129,15 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn rejects_a_layout_that_exceeds_the_desktop_ceiling() {
+    fn a_desktop_wider_than_one_encoder_picture_is_planned() {
         let inventory = PhysicalOutputInventory::new(vec![
             output(luid(1), 0, 7_680, 4_320),
             output(luid(1), 1, 1_280, 720),
         ])
         .expect("inventory");
-        // The island right of a 7680-wide primary ends at 8960px, beyond the
-        // encode ceiling: the whole topology is rejected, never partially
-        // planned.
+        // The island right of a 7680-wide primary ends at 8960px. Each display
+        // is encoded on its own, so only its own size meets the encoder's
+        // 8192 px ceiling.
         let requested = RequestedMonitorTopology::new(vec![
             monitor_scaled(
                 "primary",
@@ -4144,14 +4159,8 @@ pub(crate) mod tests {
             ),
         ])
         .expect("requested topology");
-        let error = plan_topology(&requested, generation(), &inventory).expect_err("rejected");
-        assert_eq!(
-            error,
-            WindowsTopologyError::DesktopTooLarge {
-                width: 8_960,
-                height: 4_320,
-            }
-        );
+        let plan = plan_topology(&requested, generation(), &inventory).expect("planned");
+        assert_eq!((plan.desktop_width, plan.desktop_height), (8_960, 4_320));
     }
 
     #[test]

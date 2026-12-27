@@ -519,6 +519,27 @@ pub fn single_display_output(shown: &[ShownOutput]) -> Option<&ShownOutput> {
     (shown.len() > 1).then(|| &shown[host_primary_index(shown)])
 }
 
+/// The output a Deck with one display is served of a joined desktop whose X
+/// screen is `screen`; `None` serves the whole screen.
+///
+/// The Deck's own layout is one output: it alone is the picture when the
+/// screen reaches beyond it (a console another program owns keeps its
+/// screen's size, [`ScreenSizing::Keep`]). A desktop shown as it is with
+/// several outputs is one picture, except another product's (`guest`),
+/// which shows its primary ([`single_display_output`]).
+#[must_use]
+pub fn single_picture_output(
+    shown: &[ShownOutput],
+    screen: (u32, u32),
+    guest: bool,
+) -> Option<&ShownOutput> {
+    match shown {
+        [only] => (only.screen_extent() != screen).then_some(only),
+        _ if guest => single_display_output(shown),
+        _ => None,
+    }
+}
+
 /// The desktop's primary output, else the first shown.
 fn host_primary_index(shown: &[ShownOutput]) -> usize {
     shown.iter().position(|output| output.primary).unwrap_or(0)

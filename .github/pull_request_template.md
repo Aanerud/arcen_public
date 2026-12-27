@@ -2,6 +2,8 @@
 <!-- Copyright (C) 2026 TUTTIFRUTTI AS -->
 ## What and why
 
+<!-- For a user's report: the issue number, what the user said, and the cause. -->
+
 ## Change class
 
 The public release is the baseline; every difference from it is earned
@@ -21,6 +23,8 @@ the limits.
 CI does not build the platform crates, so this section is the evidence.
 Say what you built and ran, on which OS, and what you did not.
 
+For a reported bug, show it before the fix and show it gone after.
+
 - [ ] macOS (Deck / Pier): …
 - [ ] Linux Pier: …
 - [ ] Windows Pier: …
@@ -29,6 +33,8 @@ Say what you built and ran, on which OS, and what you did not.
 
 ## Checklist
 
+- [ ] It changes only what was reported or agreed; anything else found is a note.
+- [ ] Maintainers: the ledger has a line for this change.
 - [ ] Portable logic is in `shared/`; platform code is only what the OS forces.
 - [ ] New files carry the SPDX licence header (`reuse lint` passes).
 - [ ] This pull request contains no private data: no credentials or keys, no

@@ -4,6 +4,10 @@ The public release is the baseline, and every difference from it must be
 earned (root [`AGENTS.md`](../../AGENTS.md), "Earned differences"). A Fix or a
 Repair needs no record. A Rewrite (a whole path or a feature) does.
 
+A user's report is evidence. How one becomes a change, and which changes need an
+independent review, is in root [`AGENTS.md`](../../AGENTS.md), "When a user
+reports a problem".
+
 A Rewrite needs a record here, `ED-NNNN-short-name.md`, agreed with the
 maintainers before any code is written, and named in the change's
 `Earned-Difference:` trailer. Copy this template:

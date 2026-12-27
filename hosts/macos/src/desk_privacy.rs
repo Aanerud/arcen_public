@@ -754,6 +754,16 @@ fn give_back_displays(darkened: &BTreeSet<u32>) -> GivenBack {
     given
 }
 
+/// Whether a desk display is dark now, kept so by an earlier attachment.
+#[must_use]
+pub fn desk_is_dark() -> bool {
+    let displays = native::online_displays().unwrap_or_default();
+    displays.iter().any(|display| {
+        !is_pier_virtual_display(display.vendor, display.product)
+            && native::display_is_dark(display.id) == Some(true)
+    })
+}
+
 /// Keeps the transfer tables of every online desk display that is lit now,
 /// for a give-back in this process. The lock guard calls it when it starts,
 /// before the agent darkens the desk: it is a separate process, and when it

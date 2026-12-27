@@ -5902,7 +5902,8 @@ fn sent_offer_for_admission(
 /// (`served_display_refresh_hz`: Desktop Duplication and WGC deliver once
 /// per composition, so a 120 Hz Deck monitor's display runs at 120 Hz where
 /// an EDID timing at its size carries it), never below the mode the Deck
-/// asked for. Logged for each monitor it raises.
+/// asked for. Logged for each monitor it raises. An HDR10 display Arcen
+/// creates is lowered to a refresh its link carries, as a single one is.
 fn served_multi_monitor_request(
     cfg: &HostConfig,
     request: &arcen_protocol::messages::AuthMultiMonitorRequestMsg,
@@ -5910,9 +5911,18 @@ fn served_multi_monitor_request(
     let Some(ceiling) = created_display_refresh_ceiling(cfg) else {
         return Ok(request.clone());
     };
+    let hdr10 = resolved_display_hdr_intent(cfg);
+    if hdr10 && !cfg.multi_monitor.nvidia_headless_effective() {
+        return Ok(request.clone());
+    }
     request
         .with_monitor_refresh(|monitor| {
             let requested_hz = monitor.refresh_hz.max(1);
+            if hdr10 {
+                let (width, height) = (monitor.width_px, monitor.height_px);
+                return hdr10_display_refresh_hz(cfg.fps, width, height, requested_hz)
+                    .unwrap_or(requested_hz);
+            }
             let fps = cfg
                 .monitor_frame_rate(monitor.client_display_id.as_str(), cfg.fps)
                 .fps
@@ -6000,78 +6010,96 @@ fn hdr10_display_refresh_hz(
         .map_err(|error| arcen_session::setup_budget::HdrSetupRefusal::LinkExceeded.message(&error))
 }
 
-fn physical_topology_settled(
-    inventory: &arcen_outputs::windows_topology::PhysicalOutputInventory,
-    expected_outputs: usize,
-) -> Result<(), String> {
-    let actual_outputs = inventory.len();
-    let primary_count = inventory
-        .outputs()
-        .iter()
-        .filter(|output| output.primary)
-        .count();
-    if actual_outputs == expected_outputs && primary_count == 1 {
-        return Ok(());
-    }
-    let roster = inventory
-        .outputs()
-        .iter()
-        .map(|output| {
-            format!(
-                "{}:{}@{}x{}+{}+{} primary={}",
-                output.adapter_name,
-                output.device_name,
-                output.current_width,
-                output.current_height,
-                output.current_x,
-                output.current_y,
-                output.primary
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    Err(format!(
-        "expected {expected_outputs} settled output(s) with one primary, found \
-         {actual_outputs} output(s) and {primary_count} primary output(s): {roster}"
-    ))
-}
+/// The one monitor of a single-display session, as its provisioned output is
+/// bound.
+const SINGLE_DISPLAY: &str = "single display";
 
-async fn wait_for_previous_physical_topology_settle(
+/// The outputs Windows shows once every display provisioned for the Deck is
+/// among them, each bound to its monitor (shared
+/// `deck_desktop::made_outputs_ready`): judged by the NVIDIA display the EDID
+/// was written for, never by how many outputs the host has. A display of the
+/// host's own beside them is not waited for; the session turns it off when
+/// it applies its desktop (#1100). Two equal readings in a row, so an output
+/// still leaving after an earlier session is not planned on; a reading that
+/// is still changing when the time is up is planned on as it is (shared
+/// `deck_desktop::MadeOutputsSettle`).
+async fn wait_for_provisioned_outputs(
     allowed_adapters: Vec<String>,
-    expected_outputs: usize,
+    provisioned: Vec<crate::nvapi_headless::ProvisionedDisplay>,
 ) -> Result<arcen_outputs::windows_topology::PhysicalOutputInventory, String> {
     let deadline = Instant::now() + PREVIOUS_TOPOLOGY_SETTLE_TIMEOUT;
     let mut attempts = 0_u32;
+    let mut settle = arcen_outputs::deck_desktop::MadeOutputsSettle::default();
     loop {
         attempts = attempts.saturating_add(1);
         let adapters = allowed_adapters.clone();
-        let probed = signed_in_display_read("reading the outputs while they settle", move || {
-            Ok(crate::gpu_probe::physical_output_inventory(&adapters))
-        })
-        .await?;
-        let settle_error = match probed {
-            Ok(inventory) => match physical_topology_settled(&inventory, expected_outputs) {
-                Ok(()) => {
-                    tracing::info!(
-                        target: DISPLAY,
-                        expected_outputs,
-                        attempts,
-                        "previous Windows display restoration settled before topology planning"
-                    );
-                    return Ok(inventory);
-                }
-                Err(error) => error,
-            },
-            Err(error) => error,
-        };
-        if Instant::now() >= deadline {
-            return Err(format!(
-                "previous Windows display restoration did not settle within {} seconds before \
-                 topology planning: {settle_error}",
-                PREVIOUS_TOPOLOGY_SETTLE_TIMEOUT.as_secs()
-            ));
+        let displays = provisioned.clone();
+        // A slow card needs most of a read's whole limit (#1118), so the
+        // deadline bounds only when a reading starts, as in v0.25.1.
+        let limit = SIGNED_IN_DISPLAY_READ_DEADLINE;
+        let started = Instant::now();
+        let probed =
+            display_read_within("reading the outputs made for the Deck", limit, move || {
+                crate::gpu_probe::physical_output_inventory(&adapters).and_then(|inventory| {
+                    let bindings =
+                        crate::nvapi_headless::provisioned_bindings(&inventory, &displays)?;
+                    arcen_outputs::deck_desktop::made_outputs_ready(
+                        &inventory,
+                        &bindings,
+                        displays
+                            .iter()
+                            .map(|display| display.client_display_id.as_str()),
+                    )
+                    .map_err(|error| error.to_string())?;
+                    Ok(inventory.with_bindings(bindings))
+                })
+            })
+            .await;
+        let time_for_another = arcen_outputs::deck_desktop::time_for_another_reading(
+            probed.is_ok(),
+            started.elapsed(),
+            PREVIOUS_TOPOLOGY_SETTLE_INTERVAL,
+            deadline.saturating_duration_since(Instant::now()),
+        );
+        match settle.observe(probed, time_for_another) {
+            arcen_outputs::deck_desktop::NextReading::Plan(inventory) => {
+                tracing::info!(
+                    target: DISPLAY,
+                    made = provisioned.len(),
+                    outputs = inventory.len(),
+                    attempts,
+                    "the displays made for the Deck are on the desktop"
+                );
+                return Ok(inventory);
+            }
+            arcen_outputs::deck_desktop::NextReading::GiveUp(waiting_for) => {
+                return Err(format!(
+                    "the displays made for the Deck did not settle within {} seconds: \
+                     {waiting_for}",
+                    PREVIOUS_TOPOLOGY_SETTLE_TIMEOUT.as_secs()
+                ));
+            }
+            arcen_outputs::deck_desktop::NextReading::Again => {
+                tokio::time::sleep(PREVIOUS_TOPOLOGY_SETTLE_INTERVAL).await;
+            }
         }
-        tokio::time::sleep(PREVIOUS_TOPOLOGY_SETTLE_INTERVAL).await;
+    }
+}
+
+/// How the session's display is found on the desktop as it is applied now:
+/// turning displays off, at the start or by a later resize, renumbers what
+/// is left, so the index is always the report's.
+fn applied_output_selector(
+    selector: &crate::display::OutputSelector,
+    report: &DisplayReport,
+) -> crate::display::OutputSelector {
+    use crate::display::OutputSelector;
+    match selector {
+        OutputSelector::Adapter { name, .. } => OutputSelector::Adapter {
+            name: name.clone(),
+            output_index: report.adapter_output_index,
+        },
+        OutputSelector::GlobalIndex(_) => OutputSelector::GlobalIndex(report.capture_output_index),
     }
 }
 
@@ -6194,14 +6222,11 @@ where
             }
         }
     }
-    // Every SDR monitor's display is created at the rate it is served at,
-    // as a single display is; HDR10 keeps the exact refresh the Deck asked
-    // for (its 10-bit link is admitted at that refresh).
+    // Every monitor's display is created at the rate it is served at, as a
+    // single display is; an HDR10 one at a refresh its 10-bit link carries.
     let served_multi_monitor = match response.multi_monitor_v1.as_ref() {
-        Some(request) if !resolved_display_hdr_intent(&cfg) => {
-            Some(or_report!(ws, served_multi_monitor_request(&cfg, request)))
-        }
-        other => other.cloned(),
+        Some(request) => Some(or_report!(ws, served_multi_monitor_request(&cfg, request))),
+        None => None,
     };
     // Nor one the displays it would create cannot serve, refused before
     // this session changes, replays or reads any display (#744).
@@ -6298,24 +6323,14 @@ where
                 .map(|requested| {
                     let refresh_hz = requested.refresh_hz.max(1);
                     if hdr10 {
-                        // A multi-monitor topology is admitted at the exact
-                        // refresh the Deck asked for, so refuse rather than
-                        // change it.
-                        let fitted = hdr10_display_refresh_hz(
+                        // Already fitted (`served_multi_monitor_request`):
+                        // refuses a size no refresh of the stream carries.
+                        hdr10_display_refresh_hz(
                             cfg.fps,
                             requested.width_px,
                             requested.height_px,
                             refresh_hz,
                         )?;
-                        if fitted != refresh_hz {
-                            return Err(arcen_session::setup_budget::HdrSetupRefusal::LinkExceeded
-                                .message(&format!(
-                                    "HDR10 cannot be shown at {}x{}@{refresh_hz} on this \
-                                     host's virtual display link (it fits at {fitted} Hz); \
-                                     request a single display or a lower refresh",
-                                    requested.width_px, requested.height_px
-                                )));
-                        }
                     }
                     Ok(crate::nvapi_headless::HeadlessDisplayContract {
                         width: requested.width_px,
@@ -6373,61 +6388,49 @@ where
         if cfg.iddcx.enabled || cfg.multi_monitor.nvidia_headless_effective() {
             // These providers create the outputs they plan on: a plan that
             // fails there is a fault, not a host with fewer outputs.
-            let inventory = match if cfg.iddcx.enabled {
+            let inventory = if cfg.iddcx.enabled {
                 let iddcx = cfg.iddcx.clone();
                 signed_in_display_read("resolving the IddCx render adapter", move || {
                     crate::iddcx::planning_inventory(&iddcx)
                 })
                 .await
-            } else {
-                within_setup!(
+            } else if let Some(lease) = nvidia_headless_planning.as_ref() {
+                // Each monitor goes on the output whose EDID was written for
+                // it, not on the one Windows happens to list in its place
+                // (#968).
+                let provisioned = or_report!(
                     ws,
-                    SetupStep::DisplaySettle,
-                    wait_for_previous_physical_topology_settle(
-                        cfg.multi_monitor.allowed_adapters.clone(),
+                    crate::nvapi_headless::provisioned_displays(
                         requested_multi_monitor
                             .requested_topology()
                             .monitors()
-                            .len(),
+                            .iter()
+                            .map(|monitor| monitor.client_display_id.as_str()),
+                        lease.display_ids(),
+                    )
+                );
+                within_setup!(
+                    ws,
+                    SetupStep::DisplaySettle,
+                    wait_for_provisioned_outputs(
+                        cfg.multi_monitor.allowed_adapters.clone(),
+                        provisioned,
                     )
                 )
-            } {
+            } else {
+                let adapters = cfg.multi_monitor.allowed_adapters.clone();
+                signed_in_display_read("reading the outputs to plan on", move || {
+                    crate::gpu_probe::physical_output_inventory(&adapters)
+                })
+                .await
+            };
+            let inventory = match inventory {
                 Ok(inventory) => inventory,
                 Err(error) => {
                     let error = format!("probe multi-monitor outputs: {error}");
                     send_agent_failure(&mut ws, &error).await;
                     return Err(error);
                 }
-            };
-            // Each monitor goes on the output whose EDID was written for it,
-            // not on the one Windows happens to list in its place (#968).
-            let inventory = match nvidia_headless_planning.as_ref() {
-                Some(lease) if !cfg.iddcx.enabled => {
-                    let provisioned = or_report!(
-                        ws,
-                        crate::nvapi_headless::provisioned_displays(
-                            requested_multi_monitor
-                                .requested_topology()
-                                .monitors()
-                                .iter()
-                                .map(|monitor| monitor.client_display_id.as_str()),
-                            lease.display_ids(),
-                        )
-                    );
-                    let outputs = inventory.clone();
-                    let bindings = within_setup!(
-                        ws,
-                        SetupStep::DisplayPairing,
-                        signed_in_display_read(
-                            "pairing monitors with their NVIDIA displays",
-                            move || {
-                                crate::nvapi_headless::provisioned_bindings(&outputs, &provisioned)
-                            },
-                        )
-                    );
-                    inventory.with_bindings(or_report!(ws, bindings))
-                }
-                _ => inventory,
             };
             match crate::multi_monitor_gate::admit_requested_topology(
                 &multi_monitor_gate,
@@ -6794,27 +6797,42 @@ where
         );
         match single_display_reconciliation(reconciled) {
             SingleDisplayReconciliation::Reconciled(lease) => {
+                let provisioned = or_report!(
+                    ws,
+                    crate::nvapi_headless::provisioned_displays(
+                        std::iter::once(SINGLE_DISPLAY),
+                        lease.display_ids(),
+                    )
+                );
                 nvidia_headless_planning = Some(lease);
                 headless_edid_write = if desired_display_hdr {
                     arcen_outputs::windows_advanced_colour::EdidWrite::Hdr
                 } else {
                     arcen_outputs::windows_advanced_colour::EdidWrite::Sdr
                 };
-                or_report!(
+                // The Deck's display by identity, wherever Windows lists it:
+                // the host may still show others of its own beside it.
+                let made = within_setup!(
                     ws,
-                    wait_for_previous_physical_topology_settle(
+                    SetupStep::DisplaySettle,
+                    wait_for_provisioned_outputs(
                         cfg.multi_monitor.allowed_adapters.clone(),
-                        1
+                        provisioned,
                     )
-                    .await
+                );
+                let output_index = or_report!(
+                    ws,
+                    made.and_then(|inventory| {
+                        inventory
+                            .bound_output(SINGLE_DISPLAY)
+                            .map(|output| output.adapter_output_index)
+                            .ok_or_else(|| "its output is not bound".to_string())
+                    })
                     .map_err(|error| format!("settle single-monitor headless topology: {error}"))
                 );
-                // Reconciliation leaves exactly one requested head on the
-                // adapter. Freeze capture to its post-reconciliation ordinal
-                // rather than the stale ordinal from the pre-session inventory.
                 cfg.output_selector = crate::display::OutputSelector::Adapter {
                     name: adapter,
-                    output_index: 0,
+                    output_index,
                 };
             }
             SingleDisplayReconciliation::UseExistingDisplay(reason) => {
@@ -7100,6 +7118,7 @@ where
     };
     if multi_monitor_committed.is_none() {
         cfg.output_index = display.report().capture_output_index;
+        cfg.output_selector = applied_output_selector(&cfg.output_selector, display.report());
     }
     {
         // Contract part 2: what the Pier serves against what was asked, with
@@ -10755,6 +10774,8 @@ fn build_server_hello_with_aggregate(
         // `display_restore_pending` when an earlier session's displays could
         // not be put back (shared `display_note` words it for the Deck).
         "restore_notice": crate::display::restore_pending_notice(),
+        // The host's own displays that stayed on beside the Deck's.
+        "host_displays_left_on": display.host_displays_left_on,
         "backend": display.backend,
         "restore_backend": display.restore_backend,
         "device_name": display.device_name,
@@ -11614,27 +11635,33 @@ async fn signed_in_display_read<T: Send + 'static>(
     what: &'static str,
     read: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
-    bounded_display_read(
-        &AGENT_DISPLAY_READ_GATE,
-        SIGNED_IN_DISPLAY_READ_DEADLINE,
-        read,
-    )
-    .await
-    .map_err(|error| match error {
-        BoundedReadError::Failed(error) => error,
-        BoundedReadError::Overran => {
-            tracing::error!(
-                target: DISPLAY,
-                what,
-                deadline_ms = SIGNED_IN_DISPLAY_READ_DEADLINE.as_millis(),
-                "a display read overran its deadline; the session does not wait for it"
-            );
-            format!(
-                "{what} did not finish within {} seconds",
-                SIGNED_IN_DISPLAY_READ_DEADLINE.as_secs()
-            )
-        }
-    })
+    display_read_within(what, SIGNED_IN_DISPLAY_READ_DEADLINE, read).await
+}
+
+/// [`signed_in_display_read`] with a deadline of its own, never longer.
+async fn display_read_within<T: Send + 'static>(
+    what: &'static str,
+    deadline: Duration,
+    read: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let deadline = deadline.min(SIGNED_IN_DISPLAY_READ_DEADLINE);
+    bounded_display_read(&AGENT_DISPLAY_READ_GATE, deadline, read)
+        .await
+        .map_err(|error| match error {
+            BoundedReadError::Failed(error) => error,
+            BoundedReadError::Overran => {
+                tracing::error!(
+                    target: DISPLAY,
+                    what,
+                    deadline_ms = deadline.as_millis(),
+                    "a display read overran its deadline; the session does not wait for it"
+                );
+                format!(
+                    "{what} did not finish within {} seconds",
+                    deadline.as_secs_f32().ceil()
+                )
+            }
+        })
 }
 
 /// Why [`ApplyPrologue::begin`] did not start the apply.
@@ -13174,12 +13201,12 @@ async fn prepare_multi_monitor_media(
         cfg.multi_monitor.allow_software_fallback && cfg.exact_pins_allow_software_h264(),
     )
     .map_err(|error| format!("plan multi-monitor encoder set: {error}"))?;
-    // Off the executor and bounded, as a monitor's replacement re-probes
-    // (N-06): a hung output read ends the setup with a reason.
+    // Off the executor and bounded, as every read of the setup (N-06): a hung
+    // output read ends it with a reason, a slow card's does not (#1118).
     let inventory = MonitorInventorySource::for_config(cfg);
     let fresh_inventory = bounded_display_read(
         &AGENT_DISPLAY_READ_GATE,
-        MONITOR_REPROBE_DEADLINE,
+        SIGNED_IN_DISPLAY_READ_DEADLINE,
         move || inventory.read(),
     )
     .await
@@ -13189,7 +13216,7 @@ async fn prepare_multi_monitor_media(
         }
         BoundedReadError::Overran => format!(
             "re-probe multi-monitor capture outputs: no answer within {} seconds",
-            MONITOR_REPROBE_DEADLINE.as_secs()
+            SIGNED_IN_DISPLAY_READ_DEADLINE.as_secs()
         ),
     })?;
     let thresholds = arcen_media::EncoderAdmissionThresholds::from_qos_targets(cfg.qos_targets);
@@ -13214,7 +13241,9 @@ async fn prepare_multi_monitor_media(
         .zip(encoder_plan.selected_template(&decision).cloned())
         .map(|((specs, media), template)| (specs, media, template))
         .ok_or_else(|| {
-            "every exact multi-monitor encoder candidate failed measured admission".to_string()
+            "the host's encoder could not serve all these displays at this size and preset; \
+             use fewer or smaller displays, or the Auto preset"
+                .to_string()
         })?;
     if let Some(stepdown) = fps_stepdown {
         selected_template.fps = selected_template.fps.min(stepdown.admitted_fps);
@@ -13545,7 +13574,9 @@ async fn validate_held_output(
     display_encoder: arcen_media::video::EncoderRequest,
     display_report: &DisplayReport,
 ) -> Result<crate::display::ResolvedOutput, String> {
-    let selector = cfg.output_selector.clone();
+    // Where the display is now: a resize since the lease may have turned
+    // another display off.
+    let selector = applied_output_selector(&cfg.output_selector, display_report);
     let resolved_output = signed_in_display_read("validating the held display output", move || {
         crate::display::resolve_output_selector(&selector)
     })
@@ -21488,6 +21519,7 @@ mod tests {
             restore_backend: "none",
             device_name: r"\\.\DISPLAY1".to_string(),
             capture_output_index: 0,
+            adapter_output_index: 0,
             desktop_rect: crate::display::DesktopRect {
                 left: 0,
                 top: 0,
@@ -21495,6 +21527,8 @@ mod tests {
                 height: 1080,
             },
             effective_scale_reports: Vec::new(),
+            only_display: true,
+            host_displays_left_on: Vec::new(),
         };
         let resize = display_resize_capability(&report, Some(&limit));
         assert_eq!(resize["reason"], "exact_display_needs_professional_gpu");
@@ -21548,63 +21582,63 @@ mod tests {
         ));
     }
     use crate::ColorPolicy;
-    use arcen_outputs::windows_topology::{
-        AvailableOutput, OutputMode, OutputModeCapability, PhysicalOutputInventory,
-    };
     use arcen_protocol::messages::ClientMonitor;
     use std::pin::Pin;
     use std::sync::atomic::AtomicUsize;
     use std::sync::Mutex as StdMutex;
     use std::task::{Context, Poll};
 
-    fn settle_output(index: u32, primary: bool) -> AvailableOutput {
-        AvailableOutput {
-            adapter_luid: crate::nvapi::AdapterLuid {
-                low_part: 10,
-                high_part: 20,
-            },
-            target_id: index,
-            monitor_path: None,
-            adapter_output_index: index,
-            adapter_name: "adapter".to_string(),
-            global_index: index,
-            device_name: format!(r"\\.\DISPLAY{}", index + 1),
-            ccd_output_kind: arcen_outputs::WindowsCcdOutputKind::PhysicalPanel,
-            mode_capability: OutputModeCapability::FixedModes(vec![OutputMode {
-                width: 1920,
-                height: 1080,
-                refresh_hz: 60,
-            }]),
-            supported_rotations: vec![arcen_media::Rotation::Degrees0],
-            current_x: i32::try_from(index).expect("test index fits i32") * 1920,
-            current_y: 0,
-            current_width: 1920,
-            current_height: 1080,
-            current_refresh_hz: 60,
-            primary,
-        }
-    }
-
+    // Turning the host's displays off renumbers the outputs: capture and a
+    // resume must look the session's own up where it is now.
     #[test]
-    fn previous_topology_settle_requires_expected_count_and_one_primary() {
-        let settled =
-            PhysicalOutputInventory::new(vec![settle_output(0, true), settle_output(1, false)])
-                .expect("settled inventory");
-        assert!(physical_topology_settled(&settled, 2).is_ok());
-
-        let stale_extra = PhysicalOutputInventory::new(vec![
-            settle_output(0, true),
-            settle_output(1, false),
-            settle_output(2, false),
-        ])
-        .expect("stale inventory");
-        let error = physical_topology_settled(&stale_extra, 2).unwrap_err();
-        assert!(error.contains("expected 2 settled output"), "{error}");
-
-        let no_primary =
-            PhysicalOutputInventory::new(vec![settle_output(0, false)]).expect("inventory");
-        let error = physical_topology_settled(&no_primary, 1).unwrap_err();
-        assert!(error.contains("one primary"), "{error}");
+    fn a_single_display_is_looked_up_where_the_applied_desktop_put_it() {
+        use crate::display::OutputSelector;
+        let adapter = |output_index| OutputSelector::Adapter {
+            name: "NVIDIA RTX".to_string(),
+            output_index,
+        };
+        let size = DisplaySize {
+            width: 1800,
+            height: 1130,
+        };
+        let mut report = DisplayReport {
+            requested: size,
+            applied: size,
+            original: size,
+            original_refresh_hz: 60,
+            applied_refresh_hz: 60,
+            exact: true,
+            changed: true,
+            retarget_capable: false,
+            backend: "test",
+            restore_backend: "test",
+            device_name: r"\\.\DISPLAY6".to_string(),
+            capture_output_index: 0,
+            adapter_output_index: 0,
+            desktop_rect: crate::display::DesktopRect {
+                left: 0,
+                top: 0,
+                width: 1800,
+                height: 1130,
+            },
+            effective_scale_reports: Vec::new(),
+            only_display: true,
+            host_displays_left_on: Vec::new(),
+        };
+        assert_eq!(applied_output_selector(&adapter(1), &report), adapter(0));
+        assert_eq!(
+            applied_output_selector(&OutputSelector::GlobalIndex(2), &report),
+            OutputSelector::GlobalIndex(0)
+        );
+        // Another display stayed on: still where it is now.
+        report.only_display = false;
+        report.capture_output_index = 2;
+        report.adapter_output_index = 1;
+        assert_eq!(applied_output_selector(&adapter(2), &report), adapter(1));
+        assert_eq!(
+            applied_output_selector(&OutputSelector::GlobalIndex(1), &report),
+            OutputSelector::GlobalIndex(2)
+        );
     }
 
     fn tagged_outbound_video(tag: u8) -> OutboundVideo {
@@ -24199,6 +24233,13 @@ mod tests {
         // Physical outputs keep the modes they list.
         cfg.iddcx.enabled = false;
         assert_eq!(refreshes(&cfg), [60, 60, 60, 60]);
+
+        // HDR: only the display whose ten-bit link cannot carry 60 Hz is
+        // lowered, to a multiple of the stream's 30 fps.
+        cfg.multi_monitor.nvidia_headless_enabled = Some(true);
+        cfg.transfer = arcen_media::TransferCharacteristics::Pq;
+        cfg.active_pipeline = Some(arcen_protocol::messages::ServedStreamPipeline::Hdr);
+        assert_eq!(refreshes(&cfg), [60, 60, 60, 30]);
     }
 
     #[test]
@@ -24457,12 +24498,15 @@ mod tests {
             restore_backend: "set-display-config-plus-exact-devmode",
             device_name: r"\\.\DISPLAY6".to_string(),
             capture_output_index: 1,
+            adapter_output_index: 1,
             desktop_rect: crate::display::DesktopRect {
                 left: 1920,
                 top: 0,
                 width: 2560,
                 height: 1600,
             },
+            only_display: false,
+            host_displays_left_on: vec!["QEMU Monitor".to_string()],
             effective_scale_reports: vec![crate::display::DisplayScaleReport {
                 client_display_id: "philips-secondary".to_string(),
                 session_monitor_id: 2,
@@ -25198,6 +25242,7 @@ mod tests {
             restore_backend: "set-display-config-plus-exact-devmode",
             device_name: r"\\.\DISPLAY1".to_string(),
             capture_output_index: 0,
+            adapter_output_index: 0,
             desktop_rect: crate::display::DesktopRect {
                 left: 0,
                 top: 0,
@@ -25205,6 +25250,8 @@ mod tests {
                 height: 1080,
             },
             effective_scale_reports: Vec::new(),
+            only_display: true,
+            host_displays_left_on: Vec::new(),
         };
         assert!(!windows_display_update_supported(&report));
         let unavailable = windows_display_update_availability(&report);
@@ -25368,6 +25415,7 @@ mod tests {
             restore_backend: "set-display-config-plus-exact-devmode",
             device_name: r"\\.\DISPLAY6".to_string(),
             capture_output_index: 1,
+            adapter_output_index: 1,
             desktop_rect: crate::display::DesktopRect {
                 left: 1920,
                 top: 0,
@@ -25375,6 +25423,8 @@ mod tests {
                 height: 1600,
             },
             effective_scale_reports: Vec::new(),
+            only_display: true,
+            host_displays_left_on: Vec::new(),
         };
         let events = Arc::new(StdMutex::new(vec!["display-settled"]));
         let input_events = Arc::clone(&events);
@@ -25621,6 +25671,7 @@ mod tests {
             restore_backend: "set-display-config-plus-exact-devmode",
             device_name: r"\\.\DISPLAY6".to_string(),
             capture_output_index: 0,
+            adapter_output_index: 0,
             desktop_rect: crate::display::DesktopRect {
                 left: 0,
                 top: 0,
@@ -25628,6 +25679,8 @@ mod tests {
                 height: 1050,
             },
             effective_scale_reports: Vec::new(),
+            only_display: true,
+            host_displays_left_on: Vec::new(),
         };
 
         let error = start_capture_after_display(
@@ -25920,22 +25973,46 @@ mod tests {
         );
     }
 
-    /// A sink that takes each text after `delay` (forever when `None`), noting it.
+    /// Holds a sink's first write: the sink signals `started`, then waits for
+    /// `release` before it goes on.
+    #[derive(Default)]
+    struct FirstWriteGate {
+        started: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        taken: std::sync::atomic::AtomicBool,
+    }
+
+    const GATE_WAIT: Duration = Duration::from_secs(10);
+
+    /// A sink that takes each text after `delay` (forever when `None`), noting
+    /// it. With a `gate`, its first write is held until the gate is released.
     fn slow_sink(
         seen: Arc<StdMutex<Vec<String>>>,
         delay: Option<Duration>,
+        gate: Option<Arc<FirstWriteGate>>,
     ) -> std::pin::Pin<Box<impl futures_util::Sink<Message, Error = String>>> {
         Box::pin(futures_util::sink::unfold(
             seen,
-            move |seen, message: Message| async move {
-                match delay {
-                    Some(delay) => tokio::time::sleep(delay).await,
-                    None => std::future::pending::<()>().await,
+            move |seen, message: Message| {
+                let gate = gate.clone();
+                async move {
+                    if let Some(gate) = gate {
+                        if !gate.taken.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                            gate.started.notify_one();
+                            tokio::time::timeout(GATE_WAIT, gate.release.notified())
+                                .await
+                                .map_err(|_| "the first write was never released".to_owned())?;
+                        }
+                    }
+                    match delay {
+                        Some(delay) => tokio::time::sleep(delay).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                    if let Message::Text(text) = message {
+                        seen.lock().unwrap().push(text.to_string());
+                    }
+                    Ok::<_, String>(seen)
                 }
-                if let Message::Text(text) = message {
-                    seen.lock().unwrap().push(text.to_string());
-                }
-                Ok::<_, String>(seen)
             },
         ))
     }
@@ -25984,15 +26061,30 @@ mod tests {
     #[tokio::test]
     async fn the_sign_out_notice_is_taken_before_a_full_queue_and_acknowledged() {
         let seen = Arc::new(StdMutex::new(Vec::new()));
+        let gate = Arc::new(FirstWriteGate::default());
         let (writer, weak, _control) = busy_writer(slow_sink(
             Arc::clone(&seen),
             Some(Duration::from_millis(40)),
+            Some(Arc::clone(&gate)),
         ));
-        let sent = tokio::task::spawn_blocking(move || {
-            crate::session_end::send_notice(&weak, Duration::from_secs(1))
-        })
-        .await
-        .unwrap();
+        tokio::time::timeout(GATE_WAIT, gate.started.notified())
+            .await
+            .expect("the first write started");
+        let poster = weak.clone();
+        let sending = tokio::task::spawn_blocking(move || {
+            crate::session_end::send_notice(&poster, Duration::from_secs(5))
+        });
+        // The first write is held until the notice is posted behind it.
+        let deadline = std::time::Instant::now() + GATE_WAIT;
+        while !weak.upgrade().is_some_and(|slot| slot.is_posted()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the notice was never posted"
+            );
+            tokio::task::yield_now().await;
+        }
+        gate.release.notify_one();
+        let sent = sending.await.unwrap();
         assert!(sent, "the notice was written and acknowledged");
         let seen = seen.lock().unwrap().clone();
         let at = seen.iter().position(|text| text.contains("session_ending"));
@@ -26011,7 +26103,7 @@ mod tests {
     #[tokio::test]
     async fn a_blocked_or_dead_writer_cannot_hold_the_sign_out() {
         let seen = Arc::new(StdMutex::new(Vec::new()));
-        let (writer, weak, _control) = busy_writer(slow_sink(seen, None));
+        let (writer, weak, _control) = busy_writer(slow_sink(seen, None, None));
         let started = std::time::Instant::now();
         let blocked = weak.clone();
         let sent = tokio::task::spawn_blocking(move || {

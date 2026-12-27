@@ -272,7 +272,10 @@ what failed (`session guard`, `attachment could not be recorded`).
 after the password was proved). A Match My Layout request it cannot build is
 refused before the Deck is told it signed in, with `multi_monitor_refused`
 and the reason; a display capture or encoder that does not start closes the
-session with `capture_start_failed`, and a display of its own that stays a
+session with `capture_start_failed` (so does a shown desk that could be
+neither arranged nor given back while its displays' places are unreadable: the
+Pier log says "the displays' places could not be read for input"), and a
+display of its own that stays a
 mirror of another display with `display_mirrored`. "The host's sound system restarted;
 reconnect in a few seconds" means the desktop agent found its Core Audio
 connection stale (Core Audio was restarted, for example by an install) and
@@ -514,7 +517,7 @@ refused.
 | Code | Meaning | What to do |
 | --- | --- | --- |
 | `hdr_not_activated` | Windows did not activate HDR on a session display that reports HDR support, or one Arcen created or wrote an HDR EDID for, within the setup budget (25 s from the agent's start, 5 s short of the broker's wait). The Pier tries to restore the display and its HDR state; a failed restore is named in the error. | Connect with Grading, or try HDR again. If it persists, check that Windows HDR can be switched on for the display (Settings › Display) and read the agent log at `logging.level` 3 for `advanced colour state verification`. |
-| `hdr_link_exceeded` | The requested display size cannot carry ten-bit HDR10 at or above the HDR stream rate over the virtual display's link (550 MHz). A single display is instead created at a lower refresh; this refusal is for sizes no such refresh fits — at sign-in or on a live resize, which keeps the current size — and for a multi-monitor monitor whose exact refresh does not fit. | Use a smaller Deck size (turn off Retina streaming for this connection), a single display, or Grading. |
+| `hdr_link_exceeded` | The requested display size cannot carry ten-bit HDR10 at or above the HDR stream rate over the virtual display's link (550 MHz). Each display is created at a lower refresh when that fits; this refusal is for sizes no such refresh fits — at sign-in or on a live resize, which keeps the current size. | Use a smaller Deck size (turn off Retina streaming for this connection), a single display, or Grading. |
 
 ## Display restore and served displays
 
@@ -531,6 +534,8 @@ reports them. `arcen-pier diagnose displays --json` prints the same reading
 | `display_mode_unavailable` | The display offers no mode of the requested size, so the Pier serves the nearest one it offers, or the one it had. The log names the requested and served size and refresh. | Choose a Deck size the display offers, or use a display (or virtual display) that offers it. |
 | `display_not_created` | The macOS Pier could not create a virtual display of the requested size, so it serves its own display at the size that display has. | Read the reason in the Pier log next to this code. |
 | `display_mirrored` | The macOS Pier: the display it created for the Deck stayed a mirror of another display after it took it out of the mirror set three times, so there is nothing of its own to capture. macOS applies a Mirror chosen earlier in Displays settings to every display Arcen creates. The session is refused before anything is shown (a Match My Layout sign-in as `multi_monitor_refused` with this reason); at the capture start it ends with this reason and is locked, as every departure is. During a session the Pier undoes a Mirror and the session goes on; one it cannot undo is logged once. | In System Settings › Displays on the host, set the Arcen display to Extended (not Mirror), then reconnect. The Pier log names the display and the one it mirrors. |
+| `host_displays_left_on` | Windows Pier: one or more of the host's own displays could not be turned off, so they are part of the desktop beside the Deck's. The session goes on, and the Deck names them. A window may open where the Deck does not show it. | The Pier log gives the names and Windows' reason. Disconnect or disable that display on the host (a virtual machine's extra display adapter, for example), then reconnect. |
+| `host_layout_kept` | Linux Pier: the joined desktop could not take the Deck's one display, so it is shown as it is and the Deck says so. The `why` field is the layout's reason (`guest_layout_keep`: the operator's setting; `foreign_client_…`: another product's client; `console_…`: the layout was not applied), and the Deck shows it. `console_layout_unavailable` means the host's own layout could not be read or saved (also on an X server without the NVIDIA driver). | Read `why` in the Pier log. Disconnect the other product's client, or use a Deck size the host's outputs can show, then reconnect. |
 
 ## Linux installer refusals
 

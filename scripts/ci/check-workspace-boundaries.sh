@@ -27,8 +27,8 @@ root=$(jq -r '.workspace_root' <<< "$metadata")
 # "<dependent manifest dir> <dependency manifest dir>", relative to the root.
 allowed_edges='
 hosts/linux hosts/capenc
-hosts/linux hosts/audiocap
-hosts/linux hosts/input-helper
+hosts/linux hosts/linux/audiocap
+hosts/linux hosts/linux/input-helper
 hosts/windows hosts/capenc
 hosts/windows hosts/windows/cp-ipc
 hosts/windows hosts/windows/iddcx-provider

@@ -23,6 +23,10 @@ resume-registry = [
     "dep:zeroize",
 ]
 
+# The `pier.json` migration to the QUIC product port (`pier_config_migration`),
+# which the installers run. Opt-in, so the default surface links no JSON.
+pier-config-migration = ["dep:serde_json"]
+
 # A Pier's status for the peers it paired with (`paired_status`, ADR 0033).
 paired-status = [
     "dep:arcen-protocol",

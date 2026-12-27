@@ -635,7 +635,11 @@
         "wayland_qualification",
         "wayland_session",
         "console_session",
-        "pier_config"
+        "pier_config",
+        "pier_config_migration"
+      ],
+      "features": [
+        "pier-config-migration"
       ],
       "production_uses": [
         {
@@ -667,6 +671,11 @@
           "gate": 4,
           "symbol": "from_document",
           "reason": "The Linux installer reads pier.json's USB passthrough policy with the shared typed reader, as the Pier reads it (a key written twice is refused, a written restriction counts whatever its value), and derives both what it reports and whether it may install kernel-modules-internal from that one parse, so it never acts on a policy the Pier would refuse or resolve differently."
+        },
+        {
+          "id": "linux-config-migration",
+          "symbol": "migrate_quic_product_config",
+          "reason": "The Linux installer moves an older pier.json to the QUIC product port and TLS 1.3 floor with the shared migration, so an upgrade never leaves a configuration the Pier refuses."
         }
       ],
       "paths": [
@@ -1202,7 +1211,11 @@
       "dependency_kind": "normal",
       "contracts": [
         "host_shutdown",
-        "install_lifecycle"
+        "install_lifecycle",
+        "pier_config_migration"
+      ],
+      "features": [
+        "pier-config-migration"
       ],
       "production_uses": [
         {
@@ -1228,6 +1241,11 @@
           "id": "windows-preshutdown-grant",
           "reason": "The installer gives the Pier's service the shared shutdown grant as its preshutdown timeout on every install and upgrade, the time inside which the Pier records a session Windows ends and its own stop.",
           "symbol": "SHUTDOWN_GRANT"
+        },
+        {
+          "id": "windows-config-migration",
+          "symbol": "migrate_quic_product_config",
+          "reason": "The Windows installer moves an older pier.json to the QUIC product port and TLS 1.3 floor with the shared migration, so an upgrade never leaves a configuration the Pier refuses."
         }
       ],
       "paths": [

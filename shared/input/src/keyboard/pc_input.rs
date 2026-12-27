@@ -180,6 +180,7 @@ pub fn resolve_pc_keyboard_policy(
         intl_backslash: extended_keys,
         host_masks_meta_release: false,
         pc_print_keys: false,
+        deck_repeats_keys: matches!(platform, HostPlatform::Windows),
     }
 }
 
@@ -595,8 +596,8 @@ enum HeldKey {
 ///
 /// Physical modifiers are tracked from the keyboard's own edges, because
 /// under the keyboard grab the system's key state never sees the keys the
-/// hook takes. Repeats never reach the host (it repeats keys itself), and a
-/// key the Deck took for a shortcut keeps its release too.
+/// hook takes. Repeats reach only a host that does not repeat keys itself
+/// ([`KeyboardPolicy::deck_repeats_keys`]), and a key the Deck took for a shortcut keeps its release too.
 #[derive(Debug, Default)]
 pub struct PcKeyboardInput {
     translator: ShortcutTranslator,
@@ -881,7 +882,14 @@ impl PcKeyboardInput {
             }
         }
         if event.repeat {
-            return self.suppress("repeat");
+            let HeldKey::Position { qt_key, keypad } = held else {
+                return self.suppress("repeat");
+            };
+            let key = DeckKey::Other(self.wire_key(qt_key));
+            return match self.translator.repeat(key, keypad) {
+                Some(edge) => PcKeyAction::Host(vec![edge]),
+                None => self.suppress("repeat"),
+            };
         }
         let changed = if event.pressed {
             self.held.insert(held)
@@ -1321,7 +1329,19 @@ mod tests {
     }
 
     #[test]
-    fn repeats_never_reach_the_host() {
+    fn repeats_reach_only_a_host_that_does_not_repeat_keys() {
+        let mut windows = PcKeyboardInput::new(resolve_pc_keyboard_policy(
+            HostPlatform::Windows,
+            true,
+            PcKeyboardSettings::default(),
+        ));
+        let held = press(position(0x41));
+        let pressed = host_edges(&mut windows, &[held]);
+        let again = PcKeyEvent {
+            repeat: true,
+            ..held
+        };
+        assert_eq!(windows.key(again), PcKeyAction::Host(pressed));
         let mut input = PcKeyboardInput::default();
         let a = position(0x41);
         assert_eq!(host_edges(&mut input, &[press(a)]).len(), 1);

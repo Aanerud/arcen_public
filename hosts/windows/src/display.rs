@@ -327,8 +327,15 @@ pub struct DisplayReport {
     pub restore_backend: &'static str,
     pub device_name: String,
     pub capture_output_index: u32,
+    /// The display's place on its own adapter once the desktop is applied.
+    pub adapter_output_index: u32,
     pub desktop_rect: DesktopRect,
     pub effective_scale_reports: Vec<DisplayScaleReport>,
+    /// The session's display is the whole desktop: no other display is on.
+    pub only_display: bool,
+    /// The host's own displays that could not be turned off, by name
+    /// (shared `deck_desktop::displays_left_on`); told to the Deck.
+    pub host_displays_left_on: Vec<String>,
 }
 
 impl DisplayReport {
@@ -353,6 +360,8 @@ struct ModeState {
     size: DisplaySize,
     refresh_hz: u32,
     output_index: u32,
+    /// The output's place on its own adapter, as DXGI lists it now.
+    adapter_output_index: u32,
     desktop_rect: DesktopRect,
     active_outputs: u32,
 }
@@ -404,7 +413,8 @@ pub enum DisplayPolicy {
     /// refuse. No fallback modes.
     ExactIsolated,
     /// The pre-existing negotiation ladder: exact, then safe driver
-    /// fallbacks, then the healthy current mode. Topology is left as-is.
+    /// fallbacks, then the healthy current mode. The session's display is
+    /// made the only one afterwards ([`acquire_deck_desktop`]).
     ///
     /// Every mode the driver offers is a candidate. The software encoder
     /// (OpenH264) pads its picture to whole macroblocks itself and crops it
@@ -471,6 +481,10 @@ trait DisplayBackend {
     /// Make the target the only active output, positioned at (0, 0) (the GDI
     /// primary). Only invoked under `DisplayPolicy::ExactIsolated`.
     fn isolate_topology(&mut self, target: &DisplayTarget) -> Result<ModeState, String>;
+    /// Every display the desktop is shown on now, the target included.
+    fn shown_displays(&mut self) -> Result<Vec<arcen_outputs::deck_desktop::ShownDisplay>, String> {
+        Ok(Vec::new())
+    }
     fn restore(
         &mut self,
         target: &DisplayTarget,
@@ -533,6 +547,10 @@ struct DisplayTransaction<B: DisplayBackend> {
     /// also when the mode was never changed: the desk gets its scale back
     /// as it was (ADR 0025).
     ui_scale_restore: Option<UiScaleRestore>,
+    /// A resize and its rollback both failed, and Windows no longer showed
+    /// the desktop the Deck was told of. Every later resize is refused, so
+    /// that media recovery cannot take `report` for the desktop.
+    desktop_lost: bool,
 }
 
 #[derive(Debug)]
@@ -561,6 +579,59 @@ impl RetargetError {
 enum ArmedApplyError {
     RecoveryNotReady(String),
     MutationFailed(String),
+}
+
+/// The Deck's one display as the whole desktop (ADR 0025 §6, ED-0020),
+/// whatever displays the host has: the requested mode under `policy`, every
+/// other display off, and the closest result when a step cannot be done.
+///
+/// An exact desktop the host cannot present is served by the negotiation
+/// ladder instead of refused; only `pinned` (deskside protection, which
+/// proves the exact display) still refuses. A display that cannot be turned
+/// off is named in the report.
+fn acquire_deck_desktop<B: DisplayBackend>(
+    mut backend: impl FnMut() -> B,
+    selector: &OutputSelector,
+    requested: DisplaySize,
+    policy: DisplayPolicy,
+    pinned: bool,
+    restore_state: &Arc<Mutex<RestoreJournal>>,
+) -> Result<DisplayTransaction<B>, String> {
+    let made = DisplayTransaction::acquire_observed(
+        backend(),
+        selector,
+        requested,
+        policy,
+        Some(Arc::clone(restore_state)),
+    );
+    let mut transaction = match made {
+        // A rollback that failed is never built upon.
+        Err(error)
+            if policy == DisplayPolicy::ExactIsolated
+                && !pinned
+                && !matches!(
+                    lock_restore_state(restore_state).state,
+                    RestoreState::Failed { .. }
+                ) =>
+        {
+            tracing::warn!(
+                target: DISPLAY,
+                requested = %requested,
+                %error,
+                "the Deck's exact display could not be presented alone; serving the closest result"
+            );
+            DisplayTransaction::acquire_observed(
+                backend(),
+                selector,
+                requested,
+                DisplayPolicy::Negotiated,
+                Some(Arc::clone(restore_state)),
+            )?
+        }
+        made => made?,
+    };
+    transaction.own_desktop()?;
+    Ok(transaction)
 }
 
 impl<B: DisplayBackend> DisplayTransaction<B> {
@@ -620,6 +691,7 @@ impl<B: DisplayBackend> DisplayTransaction<B> {
             ),
             restore_state,
             ui_scale_restore: None,
+            desktop_lost: false,
         };
 
         let already_satisfied = original.serves(requested, requested_refresh)
@@ -994,6 +1066,9 @@ impl<B: DisplayBackend> DisplayTransaction<B> {
     }
 
     fn retarget_exact(&mut self, requested: DisplaySize) -> Result<(), String> {
+        if self.desktop_lost {
+            return Err("an earlier resize could not be undone".to_string());
+        }
         if self.report.applied == requested {
             return Ok(());
         }
@@ -1004,26 +1079,41 @@ impl<B: DisplayBackend> DisplayTransaction<B> {
             );
         }
         let previous = self.report.clone();
-        match self.retarget_exact_once(requested) {
+        // Only beside displays the Deck was already told of.
+        let beside_others = !previous.only_display;
+        match self.retarget_exact_once(requested, beside_others) {
             Ok(()) => Ok(()),
             Err(error) if !error.mutation_attempted => Err(error.message),
-            Err(error) => match self.retarget_exact_once(previous.applied) {
+            Err(error) => match self.retarget_exact_once(previous.applied, beside_others) {
                 Ok(()) => {
-                    self.report = previous;
+                    self.report.effective_scale_reports = previous.effective_scale_reports;
                     Err(format!(
                         "{}; previous display mode was restored",
                         error.message
                     ))
                 }
-                Err(rollback_error) => Err(format!(
-                    "{}; restoring the previous display mode also failed: {}",
-                    error.message, rollback_error.message
-                )),
+                Err(rollback_error) => {
+                    // A driver can refuse the way back without having moved.
+                    self.desktop_lost = !self.backend.current(&self.target).is_ok_and(|now| {
+                        now.is_settled_at(previous.applied)
+                            && (beside_others || now.is_isolated_primary_at(previous.applied))
+                    });
+                    Err(format!(
+                        "{}; restoring the previous display mode also failed: {}",
+                        error.message, rollback_error.message
+                    ))
+                }
             },
         }
     }
 
-    fn retarget_exact_once(&mut self, requested: DisplaySize) -> Result<(), RetargetError> {
+    /// `beside_others`: the desktop may keep a host display that will not
+    /// turn off; it is then named in the report.
+    fn retarget_exact_once(
+        &mut self,
+        requested: DisplaySize,
+        beside_others: bool,
+    ) -> Result<(), RetargetError> {
         if self.snapshot.is_none() {
             let current = self
                 .backend
@@ -1058,38 +1148,47 @@ impl<B: DisplayBackend> DisplayTransaction<B> {
                 }
             })?;
         let retarget_failure = if !applied.is_settled_at(requested) {
-            Some(format!(
+            format!(
                 "display retarget settled at {} with rect {:?}, expected {requested}",
                 applied.size, applied.desktop_rect
-            ))
+            )
         } else {
-            match self.backend.isolate_topology(&self.target) {
+            let failure = match self.backend.isolate_topology(&self.target) {
                 Ok(isolated) if isolated.is_isolated_primary_at(requested) => {
-                    self.report = report(
-                        requested,
-                        self.original,
-                        isolated,
-                        true,
-                        isolated != self.original,
-                        self.backend.applied_backend(true),
-                        self.backend.restore_backend(),
-                        &self.target,
-                    );
-                    self.record_restore_active();
+                    self.report_retarget(requested, isolated);
                     return Ok(());
                 }
-                Ok(isolated) => Some(isolation_mismatch(isolated, requested)),
-                Err(error) => Some(error),
+                Ok(isolated) => isolation_mismatch(isolated, requested),
+                Err(error) => error,
+            };
+            match self.backend.current(&self.target) {
+                Ok(now) if beside_others && now.is_settled_at(requested) => {
+                    self.report_retarget(requested, now);
+                    if now.active_outputs > 1 {
+                        self.note_displays_left_on(&failure);
+                    }
+                    return Ok(());
+                }
+                _ => failure,
             }
-        };
-        let Some(retarget_failure) = retarget_failure else {
-            return Err(RetargetError::after_mutation(
-                "media fallback retarget reached an invalid success state",
-            ));
         };
         Err(RetargetError::after_mutation(format!(
             "display retarget failed: {retarget_failure}"
         )))
+    }
+
+    fn report_retarget(&mut self, requested: DisplaySize, now: ModeState) {
+        self.report = report(
+            requested,
+            self.original,
+            now,
+            true,
+            now != self.original,
+            self.backend.applied_backend(true),
+            self.backend.restore_backend(),
+            &self.target,
+        );
+        self.record_restore_active();
     }
 
     fn arm_for_mutation(&mut self) -> Result<(), ArmedApplyError> {
@@ -1130,6 +1229,129 @@ impl<B: DisplayBackend> DisplayTransaction<B> {
             .map_err(ArmedApplyError::MutationFailed)
     }
 
+    /// Turns every display but the session's off, so the Deck's display is
+    /// the whole desktop: no window, taskbar or sign-in prompt is on one the
+    /// Deck does not see. Under the same armed recovery journal as the mode,
+    /// so the lease's restore, or the watchdog after a crash, brings the
+    /// host's displays back.
+    ///
+    /// A display that cannot be turned off costs neither the session nor its
+    /// mode: it stays on and is named in the report. Only a session display
+    /// that no longer runs its mode is rolled back, to the host's own mode.
+    fn own_desktop(&mut self) -> Result<(), String> {
+        let current = self.backend.current(&self.target)?;
+        if current.active_outputs <= 1 {
+            return Ok(());
+        }
+        let served = current.size;
+        let fresh = self.snapshot.is_none();
+        let isolated = if fresh {
+            self.snapshot = Some(self.backend.snapshot(&self.target)?);
+            self.original = current;
+            self.isolate_armed()
+        } else {
+            self.backend
+                .isolate_topology(&self.target)
+                .map_err(ArmedApplyError::MutationFailed)
+        };
+        let failure = match isolated {
+            Ok(isolated) if isolated.active_outputs == 1 && isolated.is_settled_at(served) => {
+                self.report_desktop(isolated, fresh);
+                return Ok(());
+            }
+            Ok(isolated) => isolation_mismatch(isolated, served),
+            Err(ArmedApplyError::MutationFailed(error)) => error,
+            Err(ArmedApplyError::RecoveryNotReady(error)) => {
+                // Nothing was changed, so there is nothing to put back.
+                self.snapshot = None;
+                self.record_restore_success();
+                self.note_displays_left_on(&format!("display recovery was not ready: {error}"));
+                return Ok(());
+            }
+        };
+        match self.backend.current(&self.target) {
+            Ok(now) if now.is_settled_at(served) => {
+                self.report_desktop(now, fresh);
+                if !self.report.only_display {
+                    self.note_displays_left_on(&failure);
+                }
+            }
+            _ => {
+                self.restore_keeping_armed().map_err(|restore| {
+                    format!(
+                        "turning the host's other displays off failed ({failure}); rollback also \
+                         failed: {restore}"
+                    )
+                })?;
+                self.disarm_after_rollback()?;
+                self.snapshot = None;
+                self.record_restore_success();
+                let now = self.backend.current(&self.target)?;
+                self.report = report(
+                    self.report.requested,
+                    self.original,
+                    now,
+                    now.size == self.report.requested,
+                    false,
+                    "unchanged-current-mode-fallback",
+                    "none",
+                    &self.target,
+                );
+                self.note_displays_left_on(&failure);
+            }
+        }
+        Ok(())
+    }
+
+    /// The report once the desktop around the session's display changed
+    /// (`fresh`: it was the first change this session made).
+    fn report_desktop(&mut self, now: ModeState, fresh: bool) {
+        let backend = if fresh {
+            "set-display-config-topology-isolation"
+        } else {
+            self.report.backend
+        };
+        let scale = std::mem::take(&mut self.report.effective_scale_reports);
+        self.report = report(
+            self.report.requested,
+            self.original,
+            now,
+            self.report.exact,
+            true,
+            backend,
+            self.backend.restore_backend(),
+            &self.target,
+        );
+        self.report.effective_scale_reports = scale;
+        self.record_restore_active();
+    }
+
+    fn note_displays_left_on(&mut self, failure: &str) {
+        let left_on = match self.backend.shown_displays() {
+            Ok(shown) => arcen_outputs::deck_desktop::displays_left_on(
+                &shown,
+                &[self.target.device_name.as_str()],
+            ),
+            Err(error) => {
+                tracing::warn!(target: DISPLAY, %error, "the displays left on could not be named");
+                Vec::new()
+            }
+        };
+        tracing::warn!(
+            target: DISPLAY,
+            reason_code = arcen_outputs::display_truth::DisplayTruthReason::HostDisplaysLeftOn.code(),
+            left_on = ?left_on,
+            %failure,
+            "a display of the host's own stays on beside the Deck's"
+        );
+        // Unnamed is still said: the Deck must know its display is not all.
+        self.report.host_displays_left_on = if left_on.is_empty() {
+            vec!["another display".to_owned()]
+        } else {
+            left_on
+        };
+    }
+
     /// Desk privacy on a host that cannot darken a monitor: the target
     /// becomes the only active output, so every monitor at the desk is
     /// detached from the desktop while the Deck is attached. The detach is a
@@ -1142,6 +1364,11 @@ impl<B: DisplayBackend> DisplayTransaction<B> {
         let current = self.backend.current(&self.target)?;
         if current.active_outputs <= 1 {
             return Ok(false);
+        }
+        if !self.report.host_displays_left_on.is_empty() {
+            // Tried as the desktop was built ([`Self::own_desktop`]). Trying
+            // again would roll the session's own mode back with it.
+            return Err("the host's other displays could not be turned off".to_owned());
         }
         let isolated = if self.snapshot.is_some() {
             // The mode was already changed under the armed journal.
@@ -1642,8 +1869,11 @@ fn report(
         restore_backend,
         device_name: target.device_name.clone(),
         capture_output_index: applied.output_index,
+        adapter_output_index: applied.adapter_output_index,
         desktop_rect: applied.desktop_rect,
         effective_scale_reports: Vec::new(),
+        only_display: applied.active_outputs == 1,
+        host_displays_left_on: Vec::new(),
     }
 }
 
@@ -1801,12 +2031,13 @@ impl DisplayManager {
         let requested_ui_scale = requested_ui_scale_from_request(request)?;
         let mut session_windows =
             crate::window_layout::SessionWindows::capture(&crate::recovery::default_path());
-        let mut inner = DisplayTransaction::acquire_observed(
-            NativeBackend::new(request, session_log_id, deskside),
+        let mut inner = acquire_deck_desktop(
+            || NativeBackend::new(request, session_log_id.clone(), deskside.clone()),
             &selector,
             requested,
             policy,
-            Some(Arc::clone(&self.restore_state)),
+            deskside.is_some(),
+            &self.restore_state,
         )?;
         let report = inner.report().clone();
         if !report.changed {
@@ -2265,18 +2496,8 @@ impl HeadlessPlanningLease {
     ) -> Result<DisplayLease, String> {
         #[cfg(windows)]
         let mut headless = None;
-        let selector = if self.preparation.is_some() {
-            OutputSelector::Adapter {
-                name: self.adapter_name.clone(),
-                // Reconciliation leaves exactly one requested head on this
-                // adapter for the single-display path, so its live DXGI
-                // ordinal is necessarily zero regardless of which stale head
-                // the pre-provision configuration named.
-                output_index: 0,
-            }
-        } else {
-            selector
-        };
+        #[cfg(windows)]
+        let mut selector = selector;
         #[cfg(windows)]
         let adopting_headless_recovery = self.preparation.is_some();
         #[cfg(windows)]
@@ -2291,21 +2512,42 @@ impl HeadlessPlanningLease {
             let mut isolator =
                 NativeBackend::new(request, session_log_id.clone(), deskside.clone());
             let target = isolator.select_target(&selector)?;
-            let isolated = isolator.isolate_topology(&target)?;
-            if !isolated.is_isolated_primary_at(request.size) {
-                return Err(format!(
-                    "NVIDIA headless single-display topology did not isolate the requested \
-                     display: mode={} rect={:?} active_outputs={}",
-                    isolated.size, isolated.desktop_rect, isolated.active_outputs
-                ));
-            }
+            let isolated = match isolator.isolate_topology(&target) {
+                Ok(isolated) if isolated.is_isolated_primary_at(request.size) => Ok(isolated),
+                Ok(isolated) => Err(isolation_mismatch(isolated, request.size)),
+                Err(error) => Err(error),
+            };
             headless = Some(preparation);
-            tracing::info!(
-                target: DISPLAY,
-                device = target.device_name,
-                requested = %request.size,
-                "single requested NVIDIA head isolated with pre-session EDID rollback armed"
-            );
+            match isolated {
+                Ok(isolated) => {
+                    // The only output left is the adapter's first.
+                    selector = OutputSelector::Adapter {
+                        name: self.adapter_name.clone(),
+                        output_index: 0,
+                    };
+                    tracing::info!(
+                        target: DISPLAY,
+                        device = target.device_name,
+                        requested = %request.size,
+                        output_index = isolated.output_index,
+                        "single requested NVIDIA head isolated with pre-session EDID rollback armed"
+                    );
+                }
+                Err(error) if deskside.is_some() => {
+                    return Err(format!(
+                        "NVIDIA headless single-display topology did not isolate the requested \
+                         display: {error}"
+                    ));
+                }
+                // Tried again, and settled for the closest result, below.
+                Err(error) => tracing::warn!(
+                    target: DISPLAY,
+                    device = target.device_name,
+                    requested = %request.size,
+                    %error,
+                    "the requested NVIDIA head is not alone on the desktop yet"
+                ),
+            }
         }
         #[cfg(not(windows))]
         {
@@ -2313,22 +2555,31 @@ impl HeadlessPlanningLease {
             return Err("NVIDIA headless provisioning is only available on Windows".to_string());
         }
         #[cfg(windows)]
-        let backend = if adopting_headless_recovery {
-            NativeBackend::adopting_headless_recovery(request, session_log_id, deskside)
-        } else {
-            NativeBackend::new(request, session_log_id, deskside)
+        let pinned = deskside.is_some();
+        #[cfg(windows)]
+        let backend = || {
+            if adopting_headless_recovery {
+                NativeBackend::adopting_headless_recovery(
+                    request,
+                    session_log_id.clone(),
+                    deskside.clone(),
+                )
+            } else {
+                NativeBackend::new(request, session_log_id.clone(), deskside.clone())
+            }
         };
         #[cfg(not(windows))]
         let backend = {
             let _ = (&selector, request, policy, &session_log_id, &deskside);
             return Err("NVIDIA headless provisioning is only available on Windows".to_string());
         };
-        let mut inner = DisplayTransaction::acquire_observed(
+        let mut inner = acquire_deck_desktop(
             backend,
             &selector,
             request.size,
             policy,
-            Some(Arc::clone(&self.restore_state)),
+            pinned,
+            &self.restore_state,
         )?;
         inner.serve_ui_scale(requested_ui_scale_from_request(request)?)?;
         let mut session_windows = self.windows.take();
@@ -4708,6 +4959,7 @@ mod windows_backend {
                 },
                 refresh_hz: primary.refresh_hz,
                 output_index: primary.global_index,
+                adapter_output_index: primary.adapter_output_index,
                 desktop_rect: DesktopRect {
                     left: primary.x,
                     top: primary.y,
@@ -4725,6 +4977,7 @@ mod windows_backend {
                 },
                 refresh_hz: primary.refresh_hz,
                 output_index: primary.global_index,
+                adapter_output_index: primary.adapter_output_index,
                 desktop_rect: DesktopRect {
                     left: primary.x,
                     top: primary.y,
@@ -6655,6 +6908,23 @@ mod windows_backend {
             isolate_session_output(&mut self.dxgi, target, size)
         }
 
+        fn shown_displays(
+            &mut self,
+        ) -> Result<Vec<arcen_outputs::deck_desktop::ShownDisplay>, String> {
+            query_active_topology()?
+                .paths
+                .iter()
+                .map(|path| {
+                    Ok(arcen_outputs::deck_desktop::ShownDisplay {
+                        device: source_gdi_name(path)?,
+                        monitor: target_device_name(path)
+                            .ok()
+                            .map(|name| utf16(&name.monitorFriendlyDeviceName)),
+                    })
+                })
+                .collect()
+        }
+
         fn restore(
             &mut self,
             target: &DisplayTarget,
@@ -8405,6 +8675,7 @@ mod windows_backend {
             },
             refresh_hz: devmode_refresh_hz(&target.device_name, mode),
             output_index: output.output_index,
+            adapter_output_index: output.adapter_output_index,
             desktop_rect: output.desktop_rect,
             active_outputs,
         })
@@ -8439,7 +8710,9 @@ mod windows_backend {
         Ok(utf16(&request.viewGdiDeviceName))
     }
 
-    fn target_monitor_device_path(path: &DISPLAYCONFIG_PATH_INFO) -> Result<String, String> {
+    fn target_device_name(
+        path: &DISPLAYCONFIG_PATH_INFO,
+    ) -> Result<DISPLAYCONFIG_TARGET_DEVICE_NAME, String> {
         let mut request = DISPLAYCONFIG_TARGET_DEVICE_NAME {
             header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
                 r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
@@ -8458,7 +8731,11 @@ mod windows_backend {
                 path.targetInfo.id
             ));
         }
-        let value = utf16(&request.monitorDevicePath);
+        Ok(request)
+    }
+
+    fn target_monitor_device_path(path: &DISPLAYCONFIG_PATH_INFO) -> Result<String, String> {
+        let value = utf16(&target_device_name(path)?.monitorDevicePath);
         if value.is_empty() {
             return Err(format!(
                 "active target {} has no stable monitor device path",
@@ -12472,6 +12749,7 @@ mod tests {
         current_results: VecDeque<Result<(), String>>,
         /// The refresh the display offers at the requested size.
         offered_refresh: Option<u32>,
+        shown: Vec<arcen_outputs::deck_desktop::ShownDisplay>,
     }
 
     impl FakeBackend {
@@ -12498,6 +12776,7 @@ mod tests {
                 topology_restores: VecDeque::new(),
                 current_results: VecDeque::new(),
                 offered_refresh: None,
+                shown: Vec::new(),
             }
         }
 
@@ -12626,6 +12905,12 @@ mod tests {
             result
         }
 
+        fn shown_displays(
+            &mut self,
+        ) -> Result<Vec<arcen_outputs::deck_desktop::ShownDisplay>, String> {
+            Ok(self.shown.clone())
+        }
+
         fn restore(
             &mut self,
             _target: &DisplayTarget,
@@ -12676,6 +12961,7 @@ mod tests {
             size,
             refresh_hz: 60,
             output_index,
+            adapter_output_index: output_index,
             desktop_rect: DesktopRect {
                 left: 0,
                 top: 0,
@@ -12690,6 +12976,7 @@ mod tests {
         ModeState {
             active_outputs: 1,
             output_index: 0,
+            adapter_output_index: 0,
             ..mode(size, 0)
         }
     }
@@ -12856,6 +13143,7 @@ mod tests {
                 ui_scale_restore: Some(Box::new(move || {
                     *observed.lock().unwrap() = Some(test_support::held());
                 })),
+                desktop_lost: false,
             },
             headless: None,
             windows: None,
@@ -13204,6 +13492,230 @@ mod tests {
                 Call::Disarm,
             ]
         );
+    }
+
+    fn clean_journal() -> Arc<Mutex<RestoreJournal>> {
+        Arc::new(Mutex::new(RestoreJournal {
+            state: RestoreState::Clean,
+            last_failure: None,
+        }))
+    }
+
+    /// The session's display beside a virtual machine's basic display.
+    fn beside_a_basic_display() -> FakeBackend {
+        let display = |device: &str, monitor: &str| arcen_outputs::deck_desktop::ShownDisplay {
+            device: device.to_string(),
+            monitor: Some(monitor.to_string()),
+        };
+        let mut backend = FakeBackend::new(size(1920, 1080));
+        backend.shown = vec![
+            display(r"\\.\DISPLAY6", "Arcen"),
+            display(r"\\.\DISPLAY1", "QEMU Monitor"),
+        ];
+        backend
+    }
+
+    // ED-0020: whatever the host has plugged in, the Deck's one display is
+    // the whole desktop, on every GPU and policy, and the host's displays
+    // come back when it leaves.
+    #[test]
+    fn the_decks_display_is_the_only_one_and_the_hosts_come_back() {
+        for policy in [DisplayPolicy::ExactIsolated, DisplayPolicy::Negotiated] {
+            for requested in [size(1800, 1130), size(1920, 1080)] {
+                let journal = clean_journal();
+                let mut backend = Some(beside_a_basic_display());
+                let calls = Arc::clone(&backend.as_ref().unwrap().calls);
+                let mut transaction = acquire_deck_desktop(
+                    || backend.take().expect("one attempt"),
+                    &OutputSelector::GlobalIndex(0),
+                    requested,
+                    policy,
+                    false,
+                    &journal,
+                )
+                .unwrap();
+                assert!(transaction.report.exact && transaction.report.changed);
+                assert!(transaction.report.only_display, "{policy:?} {requested}");
+                assert!(transaction.report.host_displays_left_on.is_empty());
+                transaction.restore().unwrap();
+                assert!(calls.lock().unwrap().contains(&Call::Restore));
+                assert_eq!(lock_restore_state(&journal).state, RestoreState::Clean);
+            }
+        }
+    }
+
+    #[test]
+    fn a_display_that_cannot_be_turned_off_is_named_and_the_mode_is_kept() {
+        let journal = clean_journal();
+        let mut attempts = 0;
+        let mut transaction = acquire_deck_desktop(
+            || {
+                attempts += 1;
+                let mut backend = beside_a_basic_display();
+                backend
+                    .isolates
+                    .push_back(Err("SetDisplayConfig returned 31".to_string()));
+                backend
+            },
+            &OutputSelector::GlobalIndex(0),
+            size(1800, 1130),
+            DisplayPolicy::ExactIsolated,
+            false,
+            &journal,
+        )
+        .unwrap();
+        assert_eq!(attempts, 2, "the exact desktop, then the closest result");
+        assert_eq!(transaction.report.applied, size(1800, 1130));
+        assert!(!transaction.report.only_display);
+        assert_eq!(transaction.report.host_displays_left_on, ["QEMU Monitor"]);
+        // Desk privacy says so too, and leaves the session's mode alone.
+        assert!(transaction.isolate_for_desk().is_err());
+        assert_eq!(transaction.report.applied, size(1800, 1130));
+        assert!(matches!(
+            lock_restore_state(&journal).state,
+            RestoreState::Active { .. }
+        ));
+    }
+
+    #[test]
+    fn deskside_protection_still_refuses_a_desktop_that_is_not_exact() {
+        let journal = clean_journal();
+        let result = acquire_deck_desktop(
+            || {
+                let mut backend = beside_a_basic_display();
+                backend
+                    .isolates
+                    .push_back(Err("SetDisplayConfig returned 31".to_string()));
+                backend
+            },
+            &OutputSelector::GlobalIndex(0),
+            size(1800, 1130),
+            DisplayPolicy::ExactIsolated,
+            true,
+            &journal,
+        );
+        assert!(result.is_err());
+        assert_eq!(lock_restore_state(&journal).state, RestoreState::Clean);
+    }
+
+    /// A retargetable session at 1920x1080, built with `backend`.
+    fn deck_session(backend: FakeBackend) -> DisplayTransaction<FakeBackend> {
+        let mut backend = Some(backend);
+        let mut transaction = acquire_deck_desktop(
+            || backend.take().expect("one attempt"),
+            &OutputSelector::GlobalIndex(0),
+            size(1920, 1080),
+            DisplayPolicy::Negotiated,
+            false,
+            &clean_journal(),
+        )
+        .unwrap();
+        transaction.report.retarget_capable = true;
+        transaction
+    }
+
+    /// A session at output index 1, beside a display that would not turn off.
+    fn session_beside_a_left_on_display() -> DisplayTransaction<FakeBackend> {
+        let mut backend = beside_a_basic_display();
+        backend.current = mode(size(1920, 1080), 1);
+        backend
+            .isolates
+            .push_back(Err("SetDisplayConfig returned 31".to_string()));
+        let transaction = deck_session(backend);
+        assert!(!transaction.report.only_display);
+        assert_eq!(transaction.report.capture_output_index, 1);
+        transaction
+    }
+
+    fn session_alone() -> DisplayTransaction<FakeBackend> {
+        let mut backend = beside_a_basic_display();
+        backend.current = isolated(size(1920, 1080));
+        let transaction = deck_session(backend);
+        assert!(transaction.report.only_display);
+        transaction
+    }
+
+    #[test]
+    fn a_failed_resize_reports_the_outputs_its_rollback_left() {
+        let mut transaction = session_beside_a_left_on_display();
+        transaction.backend.applies = VecDeque::from([
+            Err("NVAPI topology commit rejected".to_string()),
+            Ok(mode(size(1920, 1080), 1)),
+        ]);
+
+        assert!(transaction.retarget_exact(size(1800, 1130)).is_err());
+
+        assert_eq!(transaction.report.capture_output_index, 0);
+        assert_eq!(transaction.report.adapter_output_index, 0);
+        assert!(transaction.report.only_display);
+        assert!(transaction.report.host_displays_left_on.is_empty());
+    }
+
+    #[test]
+    fn a_resize_beside_a_display_that_stays_on_is_served() {
+        let mut transaction = session_beside_a_left_on_display();
+        transaction.backend.applies = VecDeque::from([Ok(mode(size(1800, 1130), 1))]);
+        transaction
+            .backend
+            .isolates
+            .push_back(Err("SetDisplayConfig returned 31".to_string()));
+
+        transaction.retarget_exact(size(1800, 1130)).unwrap();
+
+        assert_eq!(transaction.report.applied, size(1800, 1130));
+        assert!(!transaction.report.only_display);
+        assert_eq!(transaction.report.host_displays_left_on, ["QEMU Monitor"]);
+    }
+
+    // The Deck was told nothing stayed on, so the session does not go on
+    // beside a host display that came back.
+    #[test]
+    fn a_rollback_that_is_not_alone_fails_a_session_that_was() {
+        let mut transaction = session_alone();
+        transaction.backend.applies = VecDeque::from([
+            Err("NVAPI topology commit rejected".to_string()),
+            Ok(mode(size(1920, 1080), 1)),
+        ]);
+        transaction
+            .backend
+            .isolates
+            .push_back(Err("SetDisplayConfig returned 31".to_string()));
+
+        let error = transaction.retarget_exact(size(1800, 1130)).unwrap_err();
+
+        assert!(error.contains("also failed"), "{error}");
+        // Media recovery asks for the size the stale report still holds.
+        assert!(transaction.retarget_exact(size(1920, 1080)).is_err());
+    }
+
+    #[test]
+    fn a_refused_way_back_that_moved_nothing_keeps_the_session() {
+        let mut transaction = session_alone();
+        transaction.backend.applies = VecDeque::from([
+            Err("NVAPI topology commit rejected".to_string()),
+            Err("NVAPI topology commit rejected".to_string()),
+        ]);
+
+        let error = transaction.retarget_exact(size(1800, 1130)).unwrap_err();
+
+        assert!(error.contains("also failed"), "{error}");
+        transaction.retarget_exact(size(1920, 1080)).unwrap();
+    }
+
+    #[test]
+    fn a_resize_that_brings_a_host_display_back_is_rolled_back() {
+        let mut transaction = session_alone();
+        transaction.backend.applies =
+            VecDeque::from([Ok(mode(size(1800, 1130), 0)), Ok(mode(size(1920, 1080), 0))]);
+        transaction
+            .backend
+            .isolates
+            .push_back(Err("SetDisplayConfig returned 31".to_string()));
+
+        assert!(transaction.retarget_exact(size(1800, 1130)).is_err());
+
+        assert_eq!(transaction.report.applied, size(1920, 1080));
+        assert!(transaction.report.only_display);
     }
 
     #[test]

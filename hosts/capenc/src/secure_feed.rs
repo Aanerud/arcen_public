@@ -42,6 +42,7 @@ use windows::Win32::Storage::FileSystem::READ_CONTROL;
 use windows::Win32::System::Memory::{
     MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS,
 };
+use windows::Win32::System::Memory::{VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT};
 use windows::Win32::System::StationsAndDesktops::{
     CloseDesktop, OpenInputDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS,
 };
@@ -174,7 +175,13 @@ impl FeedView {
             close(section);
             return None;
         }
-        Some(Self { section, view })
+        let feed = Self { section, view };
+        // The section is reserved: until the bridge commits the header, a
+        // read of it faults. The next poll opens it again.
+        let mut page = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: the view is mapped; the out-parameter is its stated size.
+        unsafe { VirtualQuery(Some(feed.view.Value), &mut page, size_of_val(&page)) };
+        (page.State == MEM_COMMIT).then_some(feed)
     }
 
     fn base(&self) -> *const u8 {

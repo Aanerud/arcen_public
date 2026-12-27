@@ -13,7 +13,8 @@ use arcen_protocol::messages::{ServerHelloMsg, ServerMultiMonitorMsg};
 
 /// One line naming every Deck display the host shows at another size (the
 /// picture is scaled, letterboxed when the shapes differ) or does not show
-/// at all; `None` when every display is shown exactly as asked or the host
+/// at all, or serves slower because its encoder cannot keep up; `None` when
+/// every display is shown exactly as asked or the host
 /// applied no layout. It says "Host layout kept" for a host that keeps its
 /// desktop's own layout and "Closest fit" otherwise.
 ///
@@ -39,6 +40,13 @@ pub fn applied_layout_note(
             ));
             continue;
         };
+        let media = &shown.media_plan;
+        if media.degradation_reason == arcen_media::ENCODER_CAPACITY_FPS_DEGRADATION_REASON {
+            parts.push(format!(
+                "display {display}: {} pictures per second, the most the host's encoder manages",
+                media.fps
+            ));
+        }
         let (width, height) = (shown.width_px, shown.height_px);
         let (deck_width, deck_height) = (monitor.width_px, monitor.height_px);
         if (width, height) == (deck_width, deck_height) {
@@ -198,6 +206,27 @@ mod tests {
             false,
         );
         assert_eq!(applied_layout_note(&requested, &shown), None);
+    }
+
+    #[test]
+    fn a_display_the_encoder_serves_slower_is_named_with_its_rate() {
+        let requested = RequestedMonitorTopology::new(vec![
+            wanted("a", 0, (3840, 2160), true),
+            wanted("b", 3840, (3840, 2160), false),
+        ])
+        .expect("requested");
+        let mut slow = shown("b", 2, 3840, (3840, 2160), false);
+        slow.media_plan.fps = 15;
+        slow.media_plan.degraded = true;
+        slow.media_plan.degradation_reason =
+            arcen_media::ENCODER_CAPACITY_FPS_DEGRADATION_REASON.to_owned();
+        let shown = capability(vec![shown("a", 1, 0, (3840, 2160), true), slow], false);
+        assert_eq!(
+            applied_layout_note(&requested, &shown).as_deref(),
+            Some(
+                "Closest fit: display 2: 15 pictures per second, the most the host's encoder manages"
+            )
+        );
     }
 
     #[test]

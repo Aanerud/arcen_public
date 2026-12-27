@@ -3,7 +3,7 @@
 
 [package]
 name = "arcen-pier-linux"
-version = "0.25.1"
+version = "0.25.2"
 edition = "2021"
 description = "Arcen Pier (Linux) — native Rust QUIC control plane, PAM auth, session/display management, and capenc supervision."
 publish.workspace = true
@@ -71,11 +71,11 @@ wayland-provider = ["dep:reis", "dep:xkbcommon-dl", "dep:xkeysym", "arcen-capenc
 lossless-refine = ["arcen-capenc/lossless-refine"]
 
 [dependencies]
-arcen-audiocap = { path = "../audiocap" }
+arcen-audiocap = { path = "audiocap" }
 # Both encoders are compiled in so `encoder = "auto"` can actually degrade at
 # runtime. The fused Pier exposes the engine through its `capenc` subcommand.
 arcen-capenc = { path = "../capenc", features = ["nvenc", "software-h264"] }
-arcen-input-helper = { path = "../input-helper" }
+arcen-input-helper = { path = "input-helper" }
 arcen-input.workspace = true
 arcen-media = { workspace = true, features = ["audio-opus"] }
 arcen-protocol = { path = "../../shared/protocol", default-features = false }

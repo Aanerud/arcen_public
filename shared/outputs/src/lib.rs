@@ -57,6 +57,9 @@
 //!   display the local user can see; and whether an in-session restore of a
 //!   served display's mode succeeded and may be tried again
 //!   (`RestoreAttempts`), the calls and pauses staying the Pier's.
+//! - [`deck_desktop`]: the Deck's displays are the desktop: whether the
+//!   outputs made for a Deck are up, by identity and never by how many the
+//!   host has, and which of the host's own displays stayed on beside them.
 //! - [`display_truth`]: what a Pier's displays are as the OS reads them
 //!   back, and the three-part display contract judged on it: a Deck's
 //!   departure leaves exactly what was there before it attached, a display
@@ -121,6 +124,7 @@ pub mod atomic_start;
 pub mod closest_fit;
 pub mod composed_desktop;
 pub mod console_layout;
+pub mod deck_desktop;
 pub mod desk_layout;
 pub mod display_authority;
 pub mod display_lease;

@@ -17,7 +17,7 @@
       "paths": [
         {
           "id": "linux-audio",
-          "entry_points": ["hosts/audiocap/src/lib.rs"],
+          "entry_points": ["hosts/linux/audiocap/src/lib.rs"],
           "build_profiles": ["linux-audiocap"],
           "validation": ["linux-audiocap-test"],
           "owner": "Linux Host"

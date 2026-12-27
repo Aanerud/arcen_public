@@ -31,9 +31,6 @@ const SOURCE_OFFER: &str = "Arcen is free software under the GNU AGPL-3.0. It co
      You may redistribute it under the terms of that licence. If you run a modified version \
      that others connect to over a network, you must offer them its corresponding source.";
 
-#[path = "../../../quic_config_migration.rs"]
-mod quic_config_migration;
-
 /// Forced virtual outputs for a headless console (`--console-outputs`,
 /// ADR 0025 §6).
 mod console_outputs;
@@ -521,7 +518,9 @@ fn migrate_existing_config(options: &Options) -> Result<(), String> {
     let Some((original, kept)) = read_site_file(&target)? else {
         return Ok(());
     };
-    let Some(migrated) = quic_config_migration::migrate_quic_product_config(&original)? else {
+    let Some(migrated) =
+        arcen_session::pier_config_migration::migrate_quic_product_config(&original)?
+    else {
         return Ok(());
     };
     // The rollback copy holds the same settings as the file it copies, so it

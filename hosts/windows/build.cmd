@@ -99,6 +99,9 @@ if errorlevel 1 exit /b %errorlevel%
 if errorlevel 1 exit /b %errorlevel%
 python "%ROOT%\scripts\verify_quic_product_binary.py" "%PACKAGE_TARGET%\release\arcen-pier.exe"
 if errorlevel 1 exit /b %errorlevel%
+rem Optional inner signing (ARCEN_WINDOWS_SIGN_CMD), before the installer embeds these two files.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\packaging\windows\sign-hook.ps1" "%PACKAGE_TARGET%\release\arcen-pier.exe" "%PACKAGE_TARGET%\release\arcen_credential_provider.dll"
+if errorlevel 1 exit /b %errorlevel%
 rem The installer embeds the pinned, signed usbip-win2 installer (USB device
 rem forwarding, ADR 0030). fetch.ps1 downloads it once into a git-ignored cache,
 rem verifies its size, SHA-256 and signature, and prints its path; build.rs

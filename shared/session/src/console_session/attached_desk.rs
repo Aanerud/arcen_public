@@ -196,6 +196,57 @@ pub fn plan_desk<K: Clone + PartialEq>(
     })
 }
 
+/// Past every layout: a system that closes gaps puts the desk beside it.
+const BESIDE_THE_DECK: i32 = 1 << 16;
+
+/// A private desk made room for the Deck: where each display goes, and the
+/// desk displays taken out of a mirror set of a Pier display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivateDesk<K> {
+    pub origins: Vec<(K, i32, i32)>,
+    pub released: Vec<K>,
+}
+
+/// The arrangement that makes the Deck's `primary` main while the desk is
+/// private ([`DeskDisplays::MirrorDark`]), or `None` when the desk is not.
+/// `displays` is every online display with its place. The Pier's displays go
+/// to the origin as in [`plan_desk`]; the desk's go beside them as one block,
+/// off the origin, which one left there keeps (LF-M01). None mirrors a Pier
+/// display, so none can show the Deck's desktop, lit or dark (F-01); one that
+/// mirrors another desk display follows it and is not moved.
+#[must_use]
+pub fn plan_private_desk<K: Clone + PartialEq>(
+    desk: DeskDisplays,
+    primary: &K,
+    displays: &[(DeskDisplay<K>, i32, i32)],
+) -> Option<PrivateDesk<K>> {
+    if desk != DeskDisplays::MirrorDark {
+        return None;
+    }
+    let pier = |id: &K| displays.iter().any(|(d, ..)| d.pier_virtual && d.id == *id);
+    let &(_, main_x, main_y) = displays.iter().find(|(d, ..)| d.id == *primary)?;
+    let own = displays
+        .iter()
+        .filter(|(d, ..)| !d.pier_virtual && d.mirrors.as_ref().is_none_or(pier))
+        .collect::<Vec<_>>();
+    let left = own.iter().map(|&&(_, x, _)| x).min().unwrap_or(0);
+    let piers = displays.iter().filter(|(d, ..)| d.pier_virtual);
+    Some(PrivateDesk {
+        origins: piers
+            .map(|(d, x, y)| (d.id.clone(), x - main_x, y - main_y))
+            .chain(
+                own.iter()
+                    .map(|(d, x, y)| (d.id.clone(), BESIDE_THE_DECK + x - left, *y)),
+            )
+            .collect(),
+        released: own
+            .iter()
+            .filter(|(d, ..)| d.mirrors.is_some())
+            .map(|(d, ..)| d.id.clone())
+            .collect(),
+    })
+}
+
 /// What each mirrored desk display that is still `online` goes back to:
 /// the display it mirrored before, when that one is online too, else
 /// nothing.
@@ -393,6 +444,36 @@ mod tests {
             ),
             None
         );
+    }
+
+    // #1106: a laptop left of and below the main monitor, which a third
+    // mirrors, and a fourth that mirrors the Deck's display.
+    #[test]
+    fn a_private_desk_moves_beside_the_deck_and_mirrors_nothing_of_it() {
+        let displays = [
+            (desk(3, None), 0, 0),
+            (desk(1, None), -1800, 832),
+            (desk(4, Some(3)), 0, 0),
+            (desk(5, Some(20)), 2560, 0),
+            (pier(20), 2560, 0),
+            (pier(21), 4480, -120),
+        ];
+        let plan = plan_private_desk(DeskDisplays::MirrorDark, &20, &displays).expect("private");
+        let right = BESIDE_THE_DECK;
+        assert_eq!(
+            plan.origins,
+            [
+                (20, 0, 0),
+                (21, 1920, -120),
+                (3, right + 1800, 0),
+                (1, right, 832),
+                (5, right + 4360, 0),
+            ]
+        );
+        assert_eq!(plan.released, [5]);
+        for other in [DeskDisplays::MirrorShown, DeskDisplays::LeaveAlone] {
+            assert_eq!(plan_private_desk(other, &20, &displays), None);
+        }
     }
 
     #[test]

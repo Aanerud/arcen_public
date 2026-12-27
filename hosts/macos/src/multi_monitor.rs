@@ -750,6 +750,7 @@ fn create_virtual_displays(
         .zip(&displays)
         .find(|(spec, _)| spec.requested_wire.is_primary)
         .and_then(|(_, primary)| {
+            crate::attached_desk::lead_private_desk(desk, primary.display_id);
             let session = displays
                 .iter()
                 .map(|display| display.display_id)

@@ -6,6 +6,71 @@ All notable changes to Arcen are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.25.2] — 2026-12-27
+
+On Windows and Xorg hosts your displays are the desktop, whatever is plugged
+into the host. Every connection now rebuilds the host's desktop as the
+connecting Deck's displays, for one display as well as several, and puts the
+host's own displays back when the Deck leaves.
+
+Decks and Piers from 0.25.1 and 0.25.2 work together, so you can update them in
+any order. Holding a key on a Windows host repeats it once both are 0.25.2.
+
+### Windows Pier
+
+- You can sign in to a host that has an extra display, such as a second
+  monitor or a virtual machine's own display.
+- When the graphics card cannot encode every display of your layout at full
+  speed, you now get them all at a lower frame rate, down to 15 pictures a
+  second, and the Deck says so.
+- A Deck with one display is now the host's only display while you are
+  connected, so windows no longer open where you cannot see them.
+- Windows permission prompts now reach the Deck on very large desktops, such as
+  four 4K displays.
+- When a resize fails and the desktop cannot be put back, the session ends
+  instead of carrying on with the wrong displays.
+- Match my layout now works in HDR with 4K and large Retina displays instead of
+  refusing the connection.
+- When a host display cannot be turned off, you are connected anyway and the
+  Deck names that display.
+- Match my layout can now be wider than 8192 pixels, such as three 4K displays
+  side by side.
+- Holding a key such as Backspace or an arrow key now repeats it. Update both the
+  Deck and the host.
+- The Pier's programs are signed by TUTTIFRUTTI AS, not only its installer.
+
+### Linux Pier
+
+- An Xorg desktop now takes the size of your Deck's one display while you are
+  connected.
+- When the desktop cannot change size, you see it as it is and the Deck says
+  why.
+- Reconnecting to a desktop that cannot change size now shows it as it is
+  instead of ending the session.
+- A Deck whose display is too large for the host now gets the closest size
+  that works instead of being refused.
+
+### macOS Pier (preview)
+
+- The Deck now tells you when the Mac's own display is still the main one, so
+  windows and menus may open where you cannot see them.
+- When the Mac's displays cannot be put back at once, the Mac tries again
+  after you disconnect.
+- When the Mac cannot tell where its displays are, the connection ends and the
+  Mac is locked, so a click cannot land in the wrong place.
+- With desk privacy on, your Deck's screen becomes the main display, so menus
+  and new windows open where you can see them. After a sign-in at the lock
+  screen the Mac's own display can still stay the main one.
+
+### Windows Deck
+
+- The Deck's programs are signed by TUTTIFRUTTI AS, not only its installer.
+
+### macOS Deck and Windows Deck
+
+- When the host serves a display of your layout more slowly because its encoder
+  cannot keep up, the Deck names the display and its rate.
+
 ## [0.25.1] — 2026-12-21
 
 A fixes release for the display share. A share now ends with the right
@@ -3806,7 +3871,8 @@ exist.
   and SmartScreen prompts.
 - The macOS Pier, a Linux Deck and a Windows Deck do not exist yet.
 
-[Unreleased]: https://github.com/Aanerud/arcen_public/compare/v0.25.1...HEAD
+[Unreleased]: https://github.com/Aanerud/arcen_public/compare/v0.25.2...HEAD
+[0.25.2]: https://github.com/Aanerud/arcen_public/compare/v0.25.1...v0.25.2
 [0.25.1]: https://github.com/Aanerud/arcen_public/compare/v0.25.0...v0.25.1
 [0.25.0]: https://github.com/Aanerud/arcen_public/compare/v0.24.2...v0.25.0
 [0.24.2]: https://github.com/Aanerud/arcen_public/compare/v0.24.1...v0.24.2

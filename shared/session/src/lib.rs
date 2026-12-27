@@ -33,6 +33,8 @@ pub mod operator_policy;
 #[cfg(feature = "paired-status")]
 pub mod paired_status;
 pub mod pier_config;
+#[cfg(feature = "pier-config-migration")]
+pub mod pier_config_migration;
 pub mod polkit_remote;
 pub mod preauth_snapshot;
 pub mod restore_lease;

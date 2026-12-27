@@ -5936,11 +5936,15 @@ async fn run_ws(
                     let served = display_plan
                         .served_monitor_id
                         .and_then(|id| response.monitors.iter().find(|monitor| monitor.id == id));
-                    // A Wayland host that serves software only creates the
-                    // output at a size OpenH264 encodes; the Deck is told the
-                    // served size like any fitted session.
+                    // A joined console and a software-only Wayland host take a
+                    // size the session can capture and encode; the Deck is told
+                    // the served size like any fitted session.
                     let (session_width, session_height) = authenticated_config
-                        .wayland_session_size(display_plan.width, display_plan.height);
+                        .session_display_size(
+                            launcher.joins_console(),
+                            display_plan.width,
+                            display_plan.height,
+                        );
                     if (session_width, session_height) != (display_plan.width, display_plan.height)
                     {
                         info!(
@@ -5949,16 +5953,10 @@ async fn run_ws(
                             requested_h = display_plan.height,
                             session_w = session_width,
                             session_h = session_height,
-                            "Wayland session output fitted to the software encoder's limits"
+                            "the session's display is fitted to what this session can capture and encode"
                         );
                     }
                     let mut xorg_head_refresh_hz = None;
-                    // A Deck that matches its layout with one display: a
-                    // joined console another product owns takes that
-                    // display's layout too (shared `connect_layout`).
-                    launcher.set_match_layout(
-                        display_plan.mode == auth::SessionDisplayMode::MatchLayout,
-                    );
                     launcher.set_session_display(served.map(|monitor| {
                         let served_display = crate::session::launcher::SessionDisplayMsg::served(
                             monitor,
@@ -6458,13 +6456,11 @@ async fn run_ws(
         .as_ref()
         .is_some_and(|lease| lease.metadata.console)
     {
-        // The user's own console keeps its monitors' modes (ADR 0025): a
-        // resize would move the windows the person at the desk left, and
-        // outlive the attachment. Capture serves the screen at its size;
-        // the Deck scales it.
+        // The launcher owns the console's layout and its restore (ADR 0025).
+        // Capture serves the screen at its size; the Deck scales it.
         info!(
             target: DISPLAY,
-            "console session: served at its monitors' own size; the console's resolution is never changed"
+            "console session: the launcher already settled its layout; no resize here"
         );
         session_config.width = 0;
         session_config.height = 0;
@@ -7092,12 +7088,11 @@ fn aligns_outputs_at_attach(resumed: bool) -> bool {
 ///
 /// Relative motion is unaffected by any of this: it uses a separate device
 /// with no raster dependency.
-/// The output a single-display Deck is shown of another product's desktop
-/// (`session_lease` a joined guest console without a multi-monitor plan),
-/// with the X screen's size; `None` when the desktop shows one output (or
-/// cannot be read: the whole screen is served, as before, and that is
-/// logged).
-async fn guest_single_picture(
+/// The output a single-display Deck is shown of a joined console
+/// (`session_lease` without a multi-monitor plan), with the X screen's size
+/// (shared `console_layout::single_picture_output`); `None` when the whole
+/// screen is the picture (or the desktop cannot be read, which is logged).
+async fn console_single_picture(
     lease: &SessionLease,
 ) -> Option<(arcen_outputs::console_layout::ShownOutput, (u32, u32))> {
     match crate::session::console_layout::shown_desktop(
@@ -7107,7 +7102,12 @@ async fn guest_single_picture(
     .await
     {
         Ok((shown, screen)) => {
-            let output = arcen_outputs::console_layout::single_display_output(&shown)?.clone();
+            let output = arcen_outputs::console_layout::single_picture_output(
+                &shown,
+                screen,
+                lease.metadata.console_guest,
+            )?
+            .clone();
             info!(
                 target: SESSION,
                 output = %output.name,
@@ -7115,7 +7115,7 @@ async fn guest_single_picture(
                 at = ?(output.x, output.y),
                 screen = ?screen,
                 shown = shown.len(),
-                "another product's desktop shows several outputs; a single-display Deck is shown the one its primary maps to"
+                "the joined desktop's screen is more than one output; a single-display Deck is shown the output its primary maps to"
             );
             Some((output, screen))
         }
@@ -7123,7 +7123,7 @@ async fn guest_single_picture(
             warn!(
                 target: SESSION,
                 %error,
-                "another product's desktop outputs could not be read; a single-display Deck is shown the whole screen"
+                "the joined desktop's outputs could not be read; a single-display Deck is shown the whole screen"
             );
             None
         }
@@ -7610,8 +7610,12 @@ async fn run_resumable_session(
                                 Err(arcen_session::console_session::ConsoleRefusal::SessionUnreachable
                                     .into())
                             });
-                            if let Ok(status) = outcome {
-                                lease.metadata.console_desk_privacy = Some(status);
+                            if let Ok(attached) = &outcome {
+                                lease.metadata.console_desk_privacy = Some(attached.desk);
+                                lease
+                                    .metadata
+                                    .console_layout_kept
+                                    .clone_from(&attached.layout_kept);
                             }
                             if let Err(notice) = outcome {
                                 let service = notice.service();
@@ -8264,14 +8268,17 @@ async fn run_attachment(
         initial_capenc.width = stream.width;
         initial_capenc.height = stream.height;
     }
-    // Another product's desktop with several outputs, and a Deck that asked
-    // for one display: the output its primary maps to, as it is, never the
-    // whole screen squeezed into one picture (the layout is never changed).
+    // A joined console and a Deck that asked for one display: the output
+    // laid out for it when the X screen reaches beyond it, and on another
+    // product's desktop shown as it is the output its primary maps to, never
+    // the whole screen squeezed into one picture.
     let single_picture = match session_lease {
         Some(lease)
-            if lease.metadata.console_guest && lease.metadata.multi_monitor_plan.is_none() =>
+            if lease.metadata.console
+                && lease.metadata.wayland.is_none()
+                && lease.metadata.multi_monitor_plan.is_none() =>
         {
-            guest_single_picture(lease).await
+            console_single_picture(lease).await
         }
         _ => None,
     };
@@ -8996,6 +9003,22 @@ async fn run_attachment(
     );
     if let Some(status) = hello_desk {
         hello.desk_privacy = Some(status.token().to_owned());
+    }
+    // The desktop could not take the Deck's display and is shown as it is:
+    // the Deck says so (shared `display_note`).
+    if let Some(why) = session_lease.and_then(|lease| lease.metadata.console_layout_kept.as_deref())
+    {
+        let notice = arcen_outputs::display_truth::DisplayTruthReason::HostLayoutKept.code();
+        warn!(
+            target: SESSION,
+            reason_code = notice,
+            why,
+            "the joined desktop is shown as it is; the Deck is told"
+        );
+        hello.device_capabilities.insert(
+            "display_resolution".to_owned(),
+            serde_json::json!({ "layout_notice": notice, "why": why }),
+        );
     }
     let mut desk_told = hello_desk;
     // The hello names what is served: a capture source that decided
@@ -20133,6 +20156,7 @@ mod tests {
                 native_seat: None,
                 console: false,
                 console_guest: false,
+                console_layout_kept: None,
                 console_shown_outputs: None,
                 console_desk_privacy: None,
                 wayland: Some(ready.clone()),
